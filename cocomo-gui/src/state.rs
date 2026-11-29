@@ -3513,7 +3513,7 @@ impl AppState {
     }
 
     /// Root-relative paths of every visible file row, in display order
-    /// (the Files ▸ Export filenames command writes these).
+    /// (the Sessions ▸ Export filenames command writes these).
     pub fn visible_file_paths(&self) -> Vec<String> {
         (0..self.tree_rows.len())
             .filter_map(|i| self.entry_at(i))

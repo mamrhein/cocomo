@@ -114,6 +114,7 @@ actions!(
         CompareUsingTable,
         CompareUsingHex,
         CompareUsingPicture,
+        ExportFilenames,
         SessionReport,
         SessionInfo,
         MergeFiles,
@@ -479,6 +480,12 @@ fn build_app_menus(
             }),
         ]),
         items([
+            // Export writes the visible file rows of the active folder
+            // compare; the other views have no file table to export.
+            show(hidden, "session.export_filenames", || {
+                MenuItem::action("Export filenames…", ExportFilenames)
+                    .disabled(!state.is_folder)
+            }),
             // Report and Info describe the active compare: the folder
             // report needs a loaded comparison to have content, the
             // folder info always has the pair paths to show.
@@ -1656,6 +1663,38 @@ pub fn register_menu_handlers(cx: &mut App) {
         }
     });
 
+    // Sessions menu — export the visible file rows of the active
+    // folder session to a text file the user picks. An empty table is
+    // not an error: the info line tells the user why nothing happened.
+    cx.on_action(move |_action: &ExportFilenames, cx: &mut App| {
+        let Some(mgr) = active_manager(cx) else {
+            return;
+        };
+        let Some(state) = mgr.read(cx).active_folder_session(cx) else {
+            return;
+        };
+        let (paths, dir) = {
+            let session = state.read(cx);
+            (
+                session.visible_file_paths(),
+                session.left().path().to_path_buf(),
+            )
+        };
+        if paths.is_empty() {
+            log::push(LogLevel::Info, "No visible files to export", cx);
+            return;
+        }
+        let mut text = paths.join("\n");
+        text.push('\n');
+        crate::chrome::write_export(
+            text,
+            dir,
+            "filenames.txt",
+            "Filename list",
+            cx,
+        );
+    });
+
     // Sessions menu — report and info describe the active compare:
     // the text view's diff report and stats, or the folder session's
     // cocomo-lib comparison report and summary dialog.
@@ -2364,6 +2403,67 @@ mod tests {
         );
     }
 
+    /// Export filenames… sits directly before Report… in the Sessions
+    /// menu and is only enabled while a folder tab is active: the
+    /// command exports the folder table's visible file rows.
+    #[test]
+    fn sessions_menu_offers_export_filenames_before_report() {
+        let folder_menus = build_app_menus(
+            MenuState {
+                is_folder: true,
+                ..MenuState::empty()
+            },
+            &HashSet::new(),
+        );
+        let plain_menus = build_app_menus(MenuState::empty(), &HashSet::new());
+        fn sessions_items(menus: &[Menu]) -> &[MenuItem] {
+            menus
+                .iter()
+                .find(|m| m.name == "Sessions")
+                .unwrap()
+                .items
+                .as_slice()
+        }
+        let action_at = |items: &[MenuItem], name: &str| {
+            items.iter().position(|item| {
+                matches!(
+                    item,
+                    MenuItem::Action { name: item_name, .. }
+                        if item_name == name
+                )
+            })
+        };
+        let folder_items = sessions_items(&folder_menus);
+        let export = action_at(folder_items, "Export filenames…")
+            .expect("Sessions menu must carry Export filenames…");
+        let report = action_at(folder_items, "Report…")
+            .expect("Sessions menu must carry Report…");
+        assert_eq!(
+            export + 1,
+            report,
+            "Export filenames… must sit directly before Report…"
+        );
+        assert!(
+            matches!(
+                &folder_items[export],
+                MenuItem::Action {
+                    disabled: false,
+                    ..
+                }
+            ),
+            "Export filenames… must be enabled on a folder tab"
+        );
+        let plain_items = sessions_items(&plain_menus);
+        let export = action_at(plain_items, "Export filenames…").unwrap();
+        assert!(
+            matches!(
+                &plain_items[export],
+                MenuItem::Action { disabled: true, .. }
+            ),
+            "Export filenames… must be disabled without a folder tab"
+        );
+    }
+
     /// Home has no file pair, no folder pair, and nothing to search,
     /// so only the always-present menus appear in the bar.
     #[test]
@@ -2902,6 +3002,28 @@ mod tests {
         assert!(
             dialog_is_open(cx, window),
             "Info… must open the folder summary dialog"
+        );
+    }
+
+    /// Export filenames… on a folder session whose table holds no
+    /// visible files logs the info line instead of opening the save
+    /// prompt over an empty list.
+    #[gpui::test]
+    fn export_filenames_logs_when_no_files_are_visible(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, _manager, _rt) =
+            setup_folder_window(cx, "cocomo-menus-export-filenames");
+        dispatch_menu_action(cx, window, ExportFilenames);
+        let logged = cx.update(|cx| {
+            cx.global::<crate::log::LogBuffer>().entries().any(|entry| {
+                entry.level == LogLevel::Info
+                    && entry.message.as_str() == "No visible files to export"
+            })
+        });
+        assert!(
+            logged,
+            "an empty export must log the info line instead of prompting"
         );
     }
 

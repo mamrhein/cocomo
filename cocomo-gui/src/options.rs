@@ -939,7 +939,7 @@ mod tests {
             },
         );
         assert!(!options.command_visible("toolbar.home"));
-        assert!(options.command_visible("toolbar.rules"));
+        assert!(options.command_visible("toolbar.refresh"));
     }
 
     #[test]
