@@ -210,7 +210,7 @@ pub struct MenuState {
     /// Whether any entry is selected (enables the folder commands that
     /// act on the selection: Copy/Move to folder, Open with ▸).
     pub has_selection: bool,
-    /// Whether a comparison is loaded (enables the Synchronize submenu
+    /// Whether a comparison is loaded (enables the Sync menu's items
     /// and the folder tab's Report…).
     pub can_sync: bool,
     /// Whether the active folder session displays a comparison
@@ -566,8 +566,8 @@ fn build_app_menus(
     ]));
 
     // File: one bar entry whose groups vary with the active view. The
-    // open and save groups serve text and merge tabs, the reconcile,
-    // to-folder, and sync groups serve folder tabs.
+    // open and save groups serve text and merge tabs, the reconcile and
+    // to-folder groups serve folder tabs.
     let file_items = has_file_view.then(|| {
         groups(vec![
             // Open file… retargets the focused pane of a text compare;
@@ -668,42 +668,6 @@ fn build_app_menus(
                         MenuItem::action("Move to folder…", MoveToFolder)
                             .disabled(!state.has_selection)
                     }),
-                ])
-            }),
-            // Whole-comparison sync runs; each confirms first because
-            // mirror deletes the target side's extras.
-            when(state.is_folder, || {
-                items([
-                    submenu(
-                        "Update",
-                        items([
-                            show(hidden, "file.sync_update_left", || {
-                                MenuItem::action("Left", SyncUpdateLeft)
-                                    .disabled(!state.can_sync)
-                            }),
-                            show(hidden, "file.sync_update_right", || {
-                                MenuItem::action("Right", SyncUpdateRight)
-                                    .disabled(!state.can_sync)
-                            }),
-                            show(hidden, "file.sync_update_both", || {
-                                MenuItem::action("Both", SyncUpdateBoth)
-                                    .disabled(!state.can_sync)
-                            }),
-                        ]),
-                    ),
-                    submenu(
-                        "Mirror",
-                        items([
-                            show(hidden, "file.sync_mirror_left", || {
-                                MenuItem::action("Left", SyncMirrorLeft)
-                                    .disabled(!state.can_sync)
-                            }),
-                            show(hidden, "file.sync_mirror_right", || {
-                                MenuItem::action("Right", SyncMirrorRight)
-                                    .disabled(!state.can_sync)
-                            }),
-                        ]),
-                    ),
                 ])
             }),
             // Text-sync commands: copy this pair's file and step the
@@ -928,6 +892,50 @@ fn build_app_menus(
                 }),
             ]),
         ])));
+    }
+
+    // Sync: whole-comparison sync runs; each confirms first because
+    // mirror deletes the target side's extras. Labels state the
+    // direction of the transfer (matching the Copy and Move submenus),
+    // so "Left to right" updates or mirrors the right side from the
+    // left one. The menu hides itself entirely when every sync command
+    // is hidden, keeping an empty entry off the bar.
+    if state.is_folder {
+        let sync_items = items([
+            submenu(
+                "Update",
+                items([
+                    show(hidden, "file.sync_update_left", || {
+                        MenuItem::action("Right to left", SyncUpdateLeft)
+                            .disabled(!state.can_sync)
+                    }),
+                    show(hidden, "file.sync_update_right", || {
+                        MenuItem::action("Left to right", SyncUpdateRight)
+                            .disabled(!state.can_sync)
+                    }),
+                    show(hidden, "file.sync_update_both", || {
+                        MenuItem::action("Both", SyncUpdateBoth)
+                            .disabled(!state.can_sync)
+                    }),
+                ]),
+            ),
+            submenu(
+                "Mirror",
+                items([
+                    show(hidden, "file.sync_mirror_left", || {
+                        MenuItem::action("Right to left", SyncMirrorLeft)
+                            .disabled(!state.can_sync)
+                    }),
+                    show(hidden, "file.sync_mirror_right", || {
+                        MenuItem::action("Left to right", SyncMirrorRight)
+                            .disabled(!state.can_sync)
+                    }),
+                ]),
+            ),
+        ]);
+        if !sync_items.is_empty() {
+            menus.push(Menu::new("Sync").items(sync_items));
+        }
     }
 
     // The Search menu hides itself on merge and home views; the
@@ -2537,6 +2545,64 @@ mod tests {
         assert_eq!(
             names,
             ["Sessions", "File", "Merge", "View", "Options", "Help"]
+        );
+    }
+
+    /// A folder tab gains the Sync menu between Edit and Search, and its
+    /// Update and Mirror submenus state the transfer direction in their
+    /// labels (matching the Copy and Move submenus) instead of a bare
+    /// side name.
+    #[test]
+    fn folder_tab_inserts_the_sync_menu_with_direction_labels() {
+        let menus = build_app_menus(
+            MenuState {
+                is_folder: true,
+                can_sync: true,
+                ..MenuState::empty()
+            },
+            &HashSet::new(),
+        );
+        let names: Vec<String> =
+            menus.iter().map(|m| m.name.to_string()).collect();
+        assert_eq!(
+            names,
+            [
+                "Sessions", "File", "Edit", "Sync", "Search", "View",
+                "Options", "Help"
+            ]
+        );
+        let sync = menus
+            .iter()
+            .find(|m| m.name == "Sync")
+            .expect("no Sync menu");
+        let labels = |title: &str| -> Vec<String> {
+            sync.items
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Submenu(menu) if menu.name == title => Some(
+                        menu.items
+                            .iter()
+                            .filter_map(|item| match item {
+                                MenuItem::Action { name, .. } => {
+                                    Some(name.to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Sync menu misses {title} submenu"))
+        };
+        assert_eq!(
+            labels("Update"),
+            ["Right to left", "Left to right", "Both"],
+            "Update submenu must carry the direction labels"
+        );
+        assert_eq!(
+            labels("Mirror"),
+            ["Right to left", "Left to right"],
+            "Mirror submenu must carry the direction labels"
         );
     }
 
