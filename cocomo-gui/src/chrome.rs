@@ -287,6 +287,23 @@ fn preset_icon(preset: FilterPreset, size: Pixels) -> AnyElement {
         .into_any_element()
 }
 
+/// Transfer-op glyph for the toolbar ops group, at a fixed icon size.
+///
+/// The copy glyphs are amber and the move glyphs red: the stroke color
+/// is what distinguishes the two operations, so they must render
+/// through `img`, which keeps the SVG's own palette. The tinted
+/// `Icon`/`svg` path rasterizes the glyph as an alpha mask and paints
+/// it in a single color, collapsing both operations into the same
+/// white silhouette. A tinted icon would fade with the button's
+/// disabled foreground, so a dimmed `img` approximates that state.
+fn op_icon(path: &'static str, size: Pixels, dimmed: bool) -> AnyElement {
+    img(SharedString::from(path))
+        .flex_shrink_0()
+        .size(size)
+        .when(dimmed, |this| this.opacity(0.5))
+        .into_any_element()
+}
+
 /// Build toolbar row 1 using `gpui-component`'s [`Toolbar`].
 ///
 /// Row 1 is shared across all views: Home, the Sessions dropdown, the
@@ -464,7 +481,7 @@ pub fn toolbar_element(
         state.read(cx).can_transfer(TransferAction::MoveLeft)
     });
     let copy_right_btn = Button::new("toolbar_copy_right")
-        .icon(Icon::default().path("icons/copy-right.svg"))
+        .child(op_icon("icons/copy-right.svg", px(14.), !can_copy_right))
         .ghost()
         .small()
         .disabled(!can_copy_right)
@@ -484,7 +501,7 @@ pub fn toolbar_element(
             }
         });
     let move_right_btn = Button::new("toolbar_move_right")
-        .icon(Icon::default().path("icons/move-right.svg"))
+        .child(op_icon("icons/move-right.svg", px(14.), !can_move_right))
         .ghost()
         .small()
         .disabled(!can_move_right)
@@ -504,7 +521,7 @@ pub fn toolbar_element(
             }
         });
     let copy_left_btn = Button::new("toolbar_copy_left")
-        .icon(Icon::default().path("icons/copy-left.svg"))
+        .child(op_icon("icons/copy-left.svg", px(14.), !can_copy_left))
         .ghost()
         .small()
         .disabled(!can_copy_left)
@@ -524,7 +541,7 @@ pub fn toolbar_element(
             }
         });
     let move_left_btn = Button::new("toolbar_move_left")
-        .icon(Icon::default().path("icons/move-left.svg"))
+        .child(op_icon("icons/move-left.svg", px(14.), !can_move_left))
         .ghost()
         .small()
         .disabled(!can_move_left)
