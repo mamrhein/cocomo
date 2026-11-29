@@ -222,18 +222,19 @@ const fn item(label: &'static str, cmd: Cmd, views: MenuViews) -> MenuEntry {
     MenuEntry::Item(MenuItemDef { label, cmd, views })
 }
 
-/// Every menu, in bar order: Sessions, File, Search, View, Options,
-/// Help.
+/// Every menu, in bar order: Sessions, File, Sync, Search, View,
+/// Options, Help.
 ///
 /// The File menu groups the per-entry reconcile transfers
-/// (Copy, Move, Delete) and the whole-comparison sync commands (Update,
-/// Mirror) in submenus; the sync commands each plan a dry-run and show a
-/// confirmation dialog before anything changes on disk, while the
-/// transfers act on the current selection directly, with the same
-/// enablement rules as the accelerators of the copy/delete/move dialogs.
-/// Reconcile items are view-independent (a text session transfers its
-/// compared file pair the same way), the sync commands and the View and
-/// Options menus belong to the folder comparison view only.
+/// (Copy, Move, Delete) in submenus; the Sync menu carries the
+/// whole-comparison sync commands (Update, Mirror), which each plan a
+/// dry-run and show a confirmation dialog before anything changes on
+/// disk, while the transfers act on the current selection directly,
+/// with the same enablement rules as the accelerators of the
+/// copy/delete/move dialogs. Reconcile items are view-independent (a
+/// text session transfers its compared file pair the same way), the
+/// sync commands and the View and Options menus belong to the folder
+/// comparison view only.
 pub const MENUS: &[MenuDef] = &[
     MenuDef {
         title: "Sessions",
@@ -352,22 +353,34 @@ pub const MENUS: &[MenuDef] = &[
                     ),
                 ],
             },
-            MenuEntry::Separator,
-            // Whole-comparison sync commands; labeled by their
-            // destination side, matching the GUI's File menu.
+        ],
+    },
+    MenuDef {
+        title: "Sync",
+        accel: 'y',
+        views: MenuViews::DIR,
+        entries: &[
+            // Whole-comparison sync commands; labels state the transfer
+            // direction (matching the Copy and Move sub-menus), so
+            // "Left to right" updates or mirrors the right panel from
+            // the left one.
             MenuEntry::SubMenu {
                 label: "Update",
                 children: &[
-                    item("Left", Cmd::SyncUpdateLeft, MenuViews::DIR),
-                    item("Right", Cmd::SyncUpdateRight, MenuViews::DIR),
+                    item("Right to left", Cmd::SyncUpdateLeft, MenuViews::DIR),
+                    item(
+                        "Left to right",
+                        Cmd::SyncUpdateRight,
+                        MenuViews::DIR,
+                    ),
                     item("Both", Cmd::SyncBoth, MenuViews::DIR),
                 ],
             },
             MenuEntry::SubMenu {
                 label: "Mirror",
                 children: &[
-                    item("Left", Cmd::SyncRightLeft, MenuViews::DIR),
-                    item("Right", Cmd::SyncLeftRight, MenuViews::DIR),
+                    item("Right to left", Cmd::SyncRightLeft, MenuViews::DIR),
+                    item("Left to right", Cmd::SyncLeftRight, MenuViews::DIR),
                 ],
             },
         ],
@@ -1005,24 +1018,27 @@ mod tests {
     }
 
     #[test]
-    fn file_menu_lists_the_sync_submenus() {
-        let file = MENUS
+    fn sync_menu_lists_the_direction_labeled_submenus() {
+        let sync = MENUS
             .iter()
-            .find(|m| m.title == "File")
-            .expect("no File menu");
-        let update = submenu(file.entries, "Update");
+            .find(|m| m.title == "Sync")
+            .expect("no Sync menu");
+        let update = submenu(sync.entries, "Update");
         for cmd in [Cmd::SyncUpdateLeft, Cmd::SyncUpdateRight, Cmd::SyncBoth] {
             assert!(
                 lists(update, cmd),
                 "Update submenu misses the command {cmd:?}",
             );
         }
-        // Sync submenu items are labeled by their destination side
-        // (matching the GUI's File menu): Mirror "Left" mirrors the
-        // right panel onto the left.
-        let mirror = submenu(file.entries, "Mirror");
-        assert_eq!(leaf(mirror, Cmd::SyncRightLeft).label, "Left");
-        assert_eq!(leaf(mirror, Cmd::SyncLeftRight).label, "Right");
+        // Sync submenu items state the transfer direction (matching
+        // the Copy and Move sub-menus): "Left to right" updates or
+        // mirrors the right panel from the left one.
+        assert_eq!(leaf(update, Cmd::SyncUpdateRight).label, "Left to right");
+        assert_eq!(leaf(update, Cmd::SyncUpdateLeft).label, "Right to left");
+        assert_eq!(leaf(update, Cmd::SyncBoth).label, "Both");
+        let mirror = submenu(sync.entries, "Mirror");
+        assert_eq!(leaf(mirror, Cmd::SyncLeftRight).label, "Left to right");
+        assert_eq!(leaf(mirror, Cmd::SyncRightLeft).label, "Right to left");
     }
 
     #[test]
@@ -1343,7 +1359,7 @@ mod tests {
         let full: Vec<usize> = (0..MENUS.len()).collect();
         assert_eq!(bar_indices(None), full);
         assert_eq!(bar_indices(Some(MenuView::Dir)), full);
-        assert_eq!(bar_indices(Some(MenuView::Text)), vec![0, 1, 2, 5]);
+        assert_eq!(bar_indices(Some(MenuView::Text)), vec![0, 1, 3, 6]);
     }
 
     #[test]

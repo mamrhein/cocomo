@@ -182,10 +182,10 @@ pub enum Cmd {
     /// confirmation dialog.
     SyncBoth,
     /// Update the left panel from the right (no deletions), after a
-    /// confirmation dialog (menu-only; the File submenu).
+    /// confirmation dialog (menu-only; the Sync submenu).
     SyncUpdateLeft,
     /// Update the right panel from the left (no deletions), after a
-    /// confirmation dialog (menu-only; the File submenu).
+    /// confirmation dialog (menu-only; the Sync submenu).
     SyncUpdateRight,
     /// Toggle the visibility of one entry-status class (dropdown item).
     ToggleStatusFilter(StatusFilter),
@@ -1001,31 +1001,38 @@ const KEYMAP: &[KeyBinding] = &[
         help: Some(("Esc f", "file menu")),
     },
     KeyBinding {
-        key: KeyCode::Char('/'),
+        key: KeyCode::Char('y'),
         modifiers: ALT,
         scope: KeyScope::Global,
         cmd: Cmd::MenuOpen(2),
+        help: Some(("Esc y", "sync menu")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('/'),
+        modifiers: ALT,
+        scope: KeyScope::Global,
+        cmd: Cmd::MenuOpen(3),
         help: Some(("Esc /", "search menu")),
     },
     KeyBinding {
         key: KeyCode::Char('v'),
         modifiers: ALT,
         scope: KeyScope::Global,
-        cmd: Cmd::MenuOpen(3),
+        cmd: Cmd::MenuOpen(4),
         help: Some(("Esc v", "view menu")),
     },
     KeyBinding {
         key: KeyCode::Char('o'),
         modifiers: ALT,
         scope: KeyScope::Global,
-        cmd: Cmd::MenuOpen(4),
+        cmd: Cmd::MenuOpen(5),
         help: Some(("Esc o", "options menu")),
     },
     KeyBinding {
         key: KeyCode::Char('h'),
         modifiers: ALT,
         scope: KeyScope::Global,
-        cmd: Cmd::MenuOpen(5),
+        cmd: Cmd::MenuOpen(6),
         help: Some(("Esc h", "help menu")),
     },
     KeyBinding {
