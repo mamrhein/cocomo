@@ -13,6 +13,9 @@
 //! lines that describe the change before it is approved: one totals line
 //! per distinct action (`move left → right: 3 files, 1 dir`) followed by
 //! one row per item (colored action label and root-relative path). The
+//! list is complete — nothing is collapsed — and the entries to be
+//! deleted lead the item rows, so the irreversible deletions are always
+//! the first rows the user reviews. The
 //! transfer dialog feeds it the preview of the option under the cursor and
 //! the sync approval modal the whole planned batch, so both answer the same
 //! question — "what will change?" — with the same rendering. Action labels
@@ -23,10 +26,6 @@ use cocomo_lib::{TransferAction, TransferItem};
 use ratatui_kit::ratatui::text::{Line, Span};
 
 use super::theme::CocomoTheme;
-
-/// Maximum number of per-item rows a summary lists before collapsing the
-/// rest into a dim `+N more` line.
-const MAX_ITEM_LINES: usize = 5;
 
 /// The actions the totals are grouped by, in display order: copies, moves,
 /// then deletes, each pointing right-to-left-last so the dominant
@@ -45,6 +44,11 @@ const ACTION_ORDER: [TransferAction; 6] = [
 /// Empty for an empty item list, so a caller can render the summary
 /// unconditionally and simply gets nothing when the highlighted option
 /// would not change anything.
+///
+/// Every item gets a row; [`TransferAction::DeleteRight`] and
+/// [`TransferAction::DeleteLeft`] items lead the item rows (stable within
+/// each group) so the destructive entries are never hidden behind the
+/// rest of the plan.
 pub(super) fn change_summary(
     items: &[TransferItem],
     theme: &CocomoTheme,
@@ -78,32 +82,40 @@ pub(super) fn change_summary(
         })
         .collect();
 
-    // Then the individual rows, labels padded to a common width so the
-    // paths form a column, with the tail collapsed.
+    // Then one row per item, labels padded to a common width so the
+    // paths form a column. The deletes lead, in plan order, so the
+    // entries the user must review most carefully are never buried
+    // behind the copies and moves.
+    let is_delete = |item: &&TransferItem| {
+        matches!(
+            item.action,
+            TransferAction::DeleteRight | TransferAction::DeleteLeft
+        )
+    };
     let label_width = items
         .iter()
         .map(|item| item.action.label().chars().count())
         .max()
         .unwrap_or(0);
-    lines.extend(items.iter().take(MAX_ITEM_LINES).map(|item| {
-        let label = item.action.label();
-        let pad = " ".repeat(label_width - label.chars().count());
-        let dir = if item.is_dir { "\u{1F4C4} " } else { "" };
-        Line::from(vec![
-            Span::styled(
-                format!("{label}{pad}"),
-                theme.transfer_action_style(item.action),
-            ),
-            Span::raw("  "),
-            Span::raw(format!("{dir}{}", item.rel_path)),
-        ])
-    }));
-    if let Some(more) = items.len().checked_sub(MAX_ITEM_LINES) {
-        lines.push(Line::from(Span::styled(
-            format!("+{more} more"),
-            theme.dim,
-        )));
-    }
+    lines.extend(
+        items
+            .iter()
+            .filter(is_delete)
+            .chain(items.iter().filter(|item| !is_delete(item)))
+            .map(|item| {
+                let label = item.action.label();
+                let pad = " ".repeat(label_width - label.chars().count());
+                let dir = if item.is_dir { "\u{1F4C4} " } else { "" };
+                Line::from(vec![
+                    Span::styled(
+                        format!("{label}{pad}"),
+                        theme.transfer_action_style(item.action),
+                    ),
+                    Span::raw("  "),
+                    Span::raw(format!("{dir}{}", item.rel_path)),
+                ])
+            }),
+    );
     lines
 }
 
@@ -150,9 +162,11 @@ mod tests {
             lines.iter().map(ToString::to_string).collect();
         assert!(texts[0].contains("copy left \u{2192} right: 2 files, 1 dir"));
         assert!(texts[1].contains("delete left: 1 file"));
-        // After the two totals lines come the per-item rows.
-        assert!(texts[2].contains("dir/a.txt"));
-        assert!(texts[4].contains("\u{1F4C4} dir/sub"));
+        // After the two totals lines the delete row leads the item rows,
+        // then the copies follow in plan order.
+        assert!(texts[2].contains("dir/gone.txt"));
+        assert!(texts[3].contains("dir/a.txt"));
+        assert!(texts[5].contains("\u{1F4C4} dir/sub"));
     }
 
     #[test]
