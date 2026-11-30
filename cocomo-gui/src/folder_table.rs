@@ -1632,14 +1632,6 @@ struct Connector {
     span: ConnectorSpan,
 }
 
-impl IntoElement for Connector {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Connector {
     type RequestLayoutState = ();
     type PrepaintState = ();

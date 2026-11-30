@@ -4,9 +4,9 @@
 
 [package]
 name = "cocomo-gui"
-description = "GUI-App: COmpare, COpy & MOve directories and files."
 version.workspace = true
 edition.workspace = true
+description = "GUI-App: COmpare, COpy & MOve directories and files."
 readme.workspace = true
 repository.workspace = true
 license-file.workspace = true
@@ -22,9 +22,6 @@ icon = ["resources/icons/app-icon.icns"]
 short_description = "COmpare, COpy & MOve directories and files."
 category = "public.app-category.utilities"
 
-[target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
-
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
@@ -33,19 +30,19 @@ cocomo-lib.workspace = true
 dirs.workspace = true
 fs-err.workspace = true
 gpui = {
-    package = "gpui-kit",
-    version = "0.10",
-    features = [
-        "tree-sitter",
-        "tree-sitter-rust",
-        "tree-sitter-python",
-        "tree-sitter-c",
-    ],
+  package = "gpui-kit",
+  version = "0.11",
+  features = [
+    "tree-sitter",
+    "tree-sitter-c",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+  ],
 }
 image = {
-    version = "0.25",
-    default-features = false,
-    features = ["png", "jpeg", "gif", "webp", "bmp"],
+  version = "0.25",
+  default-features = false,
+  features = ["bmp", "gif", "jpeg", "png", "webp"],
 }
 log = "0.4"
 regex.workspace = true
@@ -55,5 +52,8 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-gpui = { package = "gpui-kit", version = "0.10", features = ["test-support"] }
+gpui = { package = "gpui-kit", version = "0.11", features = ["test-support"] }
 tempfile.workspace = true
+
+[target."cfg(windows)".build-dependencies]
+winresource = "0.1"

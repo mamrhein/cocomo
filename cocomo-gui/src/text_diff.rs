@@ -2598,14 +2598,6 @@ struct ThumbnailStrip {
 /// the display list.
 type NavigateFn = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 
-impl IntoElement for ThumbnailStrip {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for ThumbnailStrip {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -2751,14 +2743,6 @@ struct Hatch {
     id: ElementId,
     background: Hsla,
     line: Hsla,
-}
-
-impl IntoElement for Hatch {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for Hatch {
