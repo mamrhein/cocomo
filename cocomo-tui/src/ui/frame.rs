@@ -18,7 +18,8 @@
 //! The module also hosts [`tabs_hit_item`] and [`tabs_item_x`], the click
 //! mapping and title anchor shared by the menu and tab bars, which both
 //! render through ratatui's `Tabs`, [`hint_line`], the shared bottom hint
-//! of every modal, and the busy indicator ([`use_busy_tick`] plus
+//! of every modal, [`MIN_CAPPED_ROWS`], the shared guard on capping a
+//! modal's height, and the busy indicator ([`use_busy_tick`] plus
 //! [`busy_indicator`]) the two comparison views prepend to their status
 //! bar while background tasks run.
 
@@ -119,6 +120,12 @@ pub(super) fn hint_line(hints: &[(&str, &str)]) -> Line<'static> {
     }
     Line::from(spans)
 }
+
+/// The terminal height from which the reported size is trusted to cap a
+/// modal at 9/10 of the screen. Smaller (or unavailable) sizes — offscreen
+/// test renders, degenerate terminals — skip the cap; the `Modal` layout
+/// then clamps an over-tall box at the screen edge on its own.
+pub(super) const MIN_CAPPED_ROWS: u16 = 20;
 
 /// Map an x coordinate local to a [`ratatui::widgets::Tabs`] row to the
 /// index of the item it hits, `None` on a divider or past the last item.

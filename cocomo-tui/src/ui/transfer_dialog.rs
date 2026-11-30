@@ -29,20 +29,26 @@
 //! The dialog is the confirmation for destructive work, so a single
 //! deliberate key press stands between the selection and the filesystem.
 //!
+//! The dialog grows with the change summary up to 9/10 of the terminal
+//! height. A longer summary clips into a `ScrollView` with a scrollbar
+//! that `PageUp`/`PageDown` and the mouse wheel scroll; the deletes lead
+//! the summary rows, so the irreversible entries are visible on open
+//! without scrolling.
+//!
 //! The component lives in the App shell (not in a session view) so one
 //! implementation serves both comparison views. Like `AlertModal` it owns an
 //! exclusive input layer while open: the dialog's handler runs in that layer
 //! with `EventPriority::High` and owns the accelerator keys (the
-//! `KeyScope::Dialog` bindings), while `j`/`k`/`Enter` reach the `OptionList`
-//! child in the same layer. Every other key is swallowed by the layer,
-//! which is what keeps the table and the shell from reacting behind the
-//! dialog.
+//! `KeyScope::Dialog` bindings) plus the scroll keys while the summary is
+//! clipped, while `j`/`k`/`Enter` reach the `OptionList` child in the same
+//! layer. Every other key is swallowed by the layer, which is what keeps
+//! the table and the shell from reacting behind the dialog.
 
 use cocomo_lib::{
     DirEntry, EntryInfo, TransferItem, format_date, format_size,
 };
 use ratatui_kit::{
-    crossterm::event::{Event, KeyEventKind},
+    crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind},
     prelude::*,
     ratatui::{
         layout::{Constraint, Direction},
@@ -53,7 +59,7 @@ use ratatui_kit::{
 };
 
 use super::{
-    frame::hint_line,
+    frame::{MIN_CAPPED_ROWS, hint_line},
     option_list::{OptionItem, OptionList},
     summary::{change_summary, count_totals},
     theme::CocomoTheme,
@@ -98,6 +104,17 @@ pub(super) fn TransferDialog(
     let mut highlighted =
         hooks.use_state(|| None::<(TransferOp, TransferChoice)>);
 
+    // Terminal height caps the dialog at 9/10 of the screen; the hook
+    // re-renders on resize and must stay above the early return below
+    // (stable hook order).
+    let (_term_cols, term_rows) = hooks.use_terminal_size();
+    // Scroll position of the (possibly clipped) change summary. The
+    // `ScrollView` runs with `active: false`, so this state is the only
+    // scroll driver; it lives across frames and is reset whenever the
+    // dialog opens.
+    let scroll_state = hooks.use_state(ScrollViewState::default);
+    let mut was_open = hooks.use_state(|| false);
+
     // Resolve the dialog from the active session. While the dialog is open
     // its input layer blocks every lower handler, so the selection cannot
     // move underneath it.
@@ -139,6 +156,60 @@ pub(super) fn TransferDialog(
         });
     let open = dialog.is_some();
 
+    // Every open starts at the top of the summary, where the deletes are.
+    if open != was_open.get() {
+        was_open.set(open);
+        if open {
+            scroll_state.write().scroll_to_top();
+        }
+    }
+
+    // The change summary describes the option under the cursor; until the
+    // list reports its seeded cursor it falls back to the first enabled
+    // option, the same row the list seeds to.
+    let changes: Vec<Line<'static>> = match dialog.as_ref() {
+        Some(data) => match highlighted.get() {
+            Some((op, choice)) if op == data.op => {
+                change_summary(&choice.preview(data.op, &data.targets), &theme)
+            }
+            _ => data
+                .items
+                .iter()
+                .find(|item| !item.disabled)
+                .map(|item| {
+                    change_summary(
+                        &item.value.preview(data.op, &data.targets),
+                        &theme,
+                    )
+                })
+                .unwrap_or_default(),
+        },
+        None => Vec::new(),
+    };
+
+    // Two border rows plus the padding around the content: the summary,
+    // then one row per option, then the change summary of the highlighted
+    // option. The dialog shows the whole summary until it would reach 9/10
+    // of the terminal height; from there the summary clips into the scroll
+    // view.
+    let summary_rows =
+        dialog.as_ref().map_or(0, |d| d.summary.len().max(1)) as u16;
+    let option_rows = dialog.as_ref().map_or(0, |d| d.items.len()) as u16;
+    let change_rows = changes.len() as u16;
+    let desired_height = 4 + summary_rows + option_rows + change_rows;
+    // Only a realistically tall terminal is trusted for the cap (see
+    // `MIN_CAPPED_ROWS`); the floor keeps the border, the summary, and the
+    // option rows, and the scroll view gets whatever is left. Ignoring
+    // small sizes also keeps the offscreen render tests deterministic
+    // regardless of the terminal the test run happens to sit in.
+    let max_height = if term_rows >= MIN_CAPPED_ROWS {
+        (term_rows * 9 / 10).max(9)
+    } else {
+        u16::MAX
+    };
+    let clipped = desired_height > max_height;
+    let height = desired_height.min(max_height);
+
     // All hooks must run on every frame, open or not, so the layer is
     // minted unconditionally and simply inactive while `open` is false.
     let layer = hooks.use_input_layer(open, true);
@@ -146,11 +217,42 @@ pub(super) fn TransferDialog(
         EventScope::Layer(layer),
         EventPriority::High,
         move |event| {
-            let Event::Key(key) = event else {
-                return EventResult::Ignored;
-            };
-            if key.kind != KeyEventKind::Press {
-                return EventResult::Ignored;
+            // While the change summary is clipped the dialog owns the
+            // scroll keys and the mouse wheel; the `ScrollView` itself is
+            // inactive because `j`/`k` drive the `OptionList` cursor and
+            // `l`/`r`/`b` are dialog accelerators elsewhere.
+            if clipped {
+                let mut state = scroll_state.write();
+                let scrolled = match event {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        match key.code {
+                            KeyCode::PageUp => {
+                                state.scroll_page_up();
+                                true
+                            }
+                            KeyCode::PageDown => {
+                                state.scroll_page_down();
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    Event::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            state.scroll_up();
+                            true
+                        }
+                        MouseEventKind::ScrollDown => {
+                            state.scroll_down();
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if scrolled {
+                    return EventResult::Consumed;
+                }
             }
 
             // The dialog owns `l`/`r`/`b`/`a`/`Esc` (via the keymap); an
@@ -158,6 +260,12 @@ pub(super) fn TransferDialog(
             // in the same layer gets `j`/`k`/`Enter`, and the layer's
             // `blocks_lower` swallows everything else before it can reach
             // the table.
+            let Event::Key(key) = event else {
+                return EventResult::Ignored;
+            };
+            if key.kind != KeyEventKind::Press {
+                return EventResult::Ignored;
+            }
             if dispatch_dialog_key(key) {
                 EventResult::Consumed
             } else {
@@ -174,33 +282,11 @@ pub(super) fn TransferDialog(
         return element!(Modal(open: false)).into_any();
     };
 
-    // Two border rows plus the padding around the content: the summary,
-    // then one row per option, then the change summary of the highlighted
-    // option.
-    //
-    // The change summary describes the option under the cursor; until the
-    // list reports its seeded cursor it falls back to the first enabled
-    // option, the same row the list seeds to.
-    let changes = match highlighted.get() {
-        Some((op, choice)) if op == data.op => {
-            change_summary(&choice.preview(data.op, &data.targets), &theme)
-        }
-        _ => data
-            .items
-            .iter()
-            .find(|item| !item.disabled)
-            .map(|item| {
-                change_summary(
-                    &item.value.preview(data.op, &data.targets),
-                    &theme,
-                )
-            })
-            .unwrap_or_default(),
-    };
-    let summary_rows = data.summary.len().max(1) as u16;
-    let option_rows = data.items.len() as u16;
-    let change_rows = changes.len() as u16;
-    let height = 4 + summary_rows + option_rows + change_rows;
+    let mut hints =
+        vec![("j/k", "select"), ("Enter", "confirm"), ("Esc", "cancel")];
+    if clipped {
+        hints.push(("PgUp/PgDn", "scroll"));
+    }
 
     element!(
         Modal(
@@ -217,18 +303,15 @@ pub(super) fn TransferDialog(
                 top_title: Line::from(format!(" {} ", data.op.title()))
                     .style(theme.title)
                     .centered(),
-                bottom_title: hint_line(&[
-                    ("j/k", "select"),
-                    ("Enter", "confirm"),
-                    ("Esc", "cancel"),
-                ])
-                .style(theme.dim)
-                .centered(),
+                bottom_title: hint_line(&hints)
+                    .style(theme.dim)
+                    .centered(),
                 padding: Padding::uniform(1),
             ) {
-                // Both children state their row count, so the summary keeps
-                // its lines and the list below gets exactly one row per
-                // option instead of sharing the remaining space.
+                // The summary and the option list state their row count,
+                // so they keep their rows; the change summary below fills
+                // the remaining rows, scrolling (with its scrollbar) only
+                // while clipped, driven externally from the handler above.
                 View(height: Constraint::Length(summary_rows)) {
                     Text(text: RataText::from(data.summary))
                 }
@@ -243,7 +326,15 @@ pub(super) fn TransferDialog(
                     default_index: Some(0),
                     height: Constraint::Length(option_rows),
                 )
-                if change_rows > 0 {
+                if clipped {
+                    ScrollView(
+                        state: scroll_state,
+                        active: false,
+                        height: Constraint::Fill(1),
+                    ) {
+                        Text(text: RataText::from(changes))
+                    }
+                } else if change_rows > 0 {
                     View(height: Constraint::Length(change_rows)) {
                         Text(text: RataText::from(changes))
                     }
