@@ -169,13 +169,67 @@ mod tests {
     }
 
     #[test]
-    fn item_rows_collapse_beyond_the_cap() {
-        let items: Vec<TransferItem> = (0..MAX_ITEM_LINES + 3)
+    fn all_item_rows_are_listed_never_collapsed() {
+        // Regression test for issue #48: the summary used to cap the item
+        // rows at five and collapse the tail into a dim `+N more` line.
+        // Every planned operation must be reviewable before approval.
+        let item_count = 9;
+        let items: Vec<TransferItem> = (0..item_count)
             .map(|i| item(CopyRight, &format!("f{i}.txt"), false))
             .collect();
         let lines = change_summary(&items, &CocomoTheme::default());
-        // 1 totals line + the capped item rows + the collapse line.
-        assert_eq!(lines.len(), 1 + MAX_ITEM_LINES + 1);
-        assert!(lines.last().unwrap().to_string().contains("+3 more"));
+        // 1 totals line + one row per item.
+        assert_eq!(lines.len(), 1 + item_count);
+        let texts: Vec<String> =
+            lines.iter().map(ToString::to_string).collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("more")),
+            "item rows were collapsed: {texts:?}"
+        );
+        for i in 0..item_count {
+            let path = format!("dir/f{i}.txt");
+            assert!(
+                texts.iter().any(|t| t.contains(&path)),
+                "missing item row for {path}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_rows_lead_a_mirror_style_plan() {
+        // Regression test for issue #48: in a mirror-style plan the copies
+        // come first and the deletes last in plan order, so the old cap
+        // hid exactly the destructive entries the user needs to review.
+        // The delete rows must render before all copy/move rows.
+        let mut items: Vec<TransferItem> = (0..6)
+            .map(|i| item(CopyRight, &format!("keep{i}.txt"), false))
+            .collect();
+        items.push(item(DeleteRight, "gone1.txt", false));
+        items.push(item(DeleteLeft, "gone2.txt", false));
+
+        let lines = change_summary(&items, &CocomoTheme::default());
+        let texts: Vec<String> =
+            lines.iter().map(ToString::to_string).collect();
+
+        // 3 totals lines (copy, delete right, delete left) + one row per
+        // item, nothing collapsed.
+        assert_eq!(lines.len(), 3 + 8);
+        assert!(
+            !texts.iter().any(|t| t.contains("more")),
+            "item rows were collapsed: {texts:?}"
+        );
+
+        let first_copy = texts
+            .iter()
+            .position(|t| t.contains("dir/keep0.txt"))
+            .expect("missing first copy row");
+        let last_delete = texts
+            .iter()
+            .rposition(|t| t.contains("dir/gone2.txt"))
+            .expect("missing last delete row");
+        assert!(
+            last_delete < first_copy,
+            "delete rows must lead the item rows: {texts:?}"
+        );
     }
 }
