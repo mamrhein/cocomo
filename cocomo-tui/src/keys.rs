@@ -97,9 +97,10 @@ pub enum KeyScope {
     /// neither is labelled in the keymap, as the modal's own hint line
     /// documents them.
     SessionInfo,
-    /// The sync approval modal is open. `y` executes the planned batch, `n`
-    /// and `Esc` reject it; `j`/`k`/`Enter` are owned by its `OptionList`
-    /// child and deliberately not listed.
+    /// The sync approval modal is open. `y`/`Enter` execute the planned
+    /// batch, `n` and `Esc` reject it; the scroll keys (`j`/`k`, the arrow
+    /// keys, `PageUp`/`PageDown`, `Home`/`End`) are owned by its
+    /// `ScrollView` child and deliberately not listed.
     SyncConfirm,
     /// The save-overwrite prompt is open. `y` replaces the saved session,
     /// `n` and `Esc` take the name back to the input instead; `j`/`k`/
@@ -796,8 +797,8 @@ const KEYMAP: &[KeyBinding] = &[
         cmd: Cmd::PanelClose,
         help: None,
     },
-    // -- Sync approval modal (its own input layer; the `OptionList` inside
-    //    owns j/k/Enter, so only the decision keys are listed). --
+    // -- Sync approval modal (its own input layer; the `ScrollView` inside
+    //    owns the scroll keys, so only the decision keys are listed). --
     KeyBinding {
         key: KeyCode::Char('y'),
         modifiers: NONE,
@@ -807,6 +808,13 @@ const KEYMAP: &[KeyBinding] = &[
     },
     KeyBinding {
         key: KeyCode::Char('Y'),
+        modifiers: NONE,
+        scope: KeyScope::SyncConfirm,
+        cmd: Cmd::SyncExecute,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Enter,
         modifiers: NONE,
         scope: KeyScope::SyncConfirm,
         cmd: Cmd::SyncExecute,
@@ -1822,9 +1830,9 @@ fn handle_session_info_key(
 
 /// Handle a key for the open sync approval modal.
 ///
-/// The modal owns `y` (execute) and `n`/`Esc` (reject, i.e. close and keep
-/// the preview); `j`/`k`/`Enter` pass through to its `OptionList` child,
-/// which confirms the highlighted option.
+/// The modal owns `y`/`Enter` (execute) and `n`/`Esc` (reject, i.e. close
+/// and keep the preview); the scroll keys pass through to its `ScrollView`
+/// child, which scrolls the plan list.
 fn handle_sync_confirm_key(
     session: &mut SessionView,
     key: KeyEvent,
@@ -3186,14 +3194,15 @@ mod tests {
 
     #[test]
     fn sync_confirm_scope_owns_only_its_keys() {
-        // While the approval modal is open it claims `y`/`Y` (execute) and
-        // `n`/`N`/`Esc` (reject); `j` stays unbound so the `OptionList`
-        // child in the same input layer navigates, and the table behind the
-        // modal cannot move.
+        // While the approval modal is open it claims `y`/`Y`/`Enter`
+        // (execute) and `n`/`N`/`Esc` (reject); `j` stays unbound so the
+        // `ScrollView` child in the same input layer scrolls the plan list,
+        // and the table behind the modal cannot move.
         let mut session = dir_session();
         for (code, action) in [
             (KeyCode::Char('y'), SessionAction::ExecuteSync),
             (KeyCode::Char('Y'), SessionAction::ExecuteSync),
+            (KeyCode::Enter, SessionAction::ExecuteSync),
             (KeyCode::Char('n'), SessionAction::None),
             (KeyCode::Char('N'), SessionAction::None),
             (KeyCode::Esc, SessionAction::None),

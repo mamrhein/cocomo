@@ -1407,45 +1407,6 @@ pub(crate) fn dispatch_save_overwrite_key(key: KeyEvent) -> bool {
     )
 }
 
-/// Approve the planned sync: close the confirmation modal and execute.
-///
-/// Bound to the modal's confirm action (`y`/`Enter`). Execution re-derives
-/// the transfers from the current filesystem state, so the approved plan
-/// is a preview rather than a fixed list.
-pub(crate) fn confirm_sync() {
-    let action = {
-        let state = APP_STATE.state();
-        let mut app = state.write();
-        let Some(session) = app.active_mut().filter(|s| {
-            s.content.is_dir() && matches!(s.ui.mode, SessionMode::SyncConfirm)
-        }) else {
-            return;
-        };
-        session.ui.mode = SessionMode::Normal;
-        SessionAction::ExecuteSync
-    };
-    process_session_action(action);
-}
-
-/// Reject the planned sync: close the confirmation modal and discard the
-/// plan.
-///
-/// Bound to the modal's cancel action (`n`/`Esc`, or `Enter` while the
-/// list highlights Cancel). A sync command (`S` or the Sync menu) plans
-/// afresh from the current filesystem state.
-pub(crate) fn reject_sync() {
-    let state = APP_STATE.state();
-    let mut app = state.write();
-    if let Some(session) = app.active_mut()
-        && matches!(session.ui.mode, SessionMode::SyncConfirm)
-    {
-        session.ui.mode = SessionMode::Normal;
-        if let Some(dir) = session.dir_mut() {
-            dir.pending_sync = None;
-        }
-    }
-}
-
 /// Approve the save-overwrite prompt: close it and re-run the save with
 /// the name-clash check disabled, replacing the saved session file.
 ///

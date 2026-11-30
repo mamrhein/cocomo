@@ -1262,14 +1262,11 @@ mod render_tests {
         }
         let screen = render(app);
         assert!(screen.contains("planned"), "{screen}");
-        assert!(screen.contains("[y] Execute"), "{screen}");
-        assert!(screen.contains("[n] Cancel"), "{screen}");
-        // The cursor starts on Cancel, so a bare `Enter` cannot execute.
-        assert!(row_with(&screen, "Cancel").contains('\u{25b8}'));
-        assert!(!row_with(&screen, "Execute").contains('\u{25b8}'));
+        assert!(screen.contains("y/Enter confirm"), "{screen}");
+        assert!(screen.contains("n/Esc cancel"), "{screen}");
         // Rejecting leaves the modal rendered nowhere.
         let closed = render(dir_session_state());
-        assert!(!closed.contains("[y] Execute"), "{closed}");
+        assert!(!closed.contains("y/Enter"), "{closed}");
     }
 
     #[test]
@@ -1306,7 +1303,7 @@ mod render_tests {
         // The per-item rows list the affected paths.
         assert!(screen.contains("a.txt"), "{screen}");
         assert!(screen.contains("b.txt"), "{screen}");
-        assert!(screen.contains("[y] Execute"), "{screen}");
+        assert!(screen.contains("y/Enter confirm"), "{screen}");
     }
 
     #[test]
