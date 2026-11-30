@@ -332,7 +332,16 @@ pub(super) fn TransferDialog(
                         active: false,
                         height: Constraint::Fill(1),
                     ) {
-                        Text(text: RataText::from(changes))
+                        // The change summary must state its real row
+                        // count: the `ScrollView` measures the scrollable
+                        // area from the child's height constraint, and a
+                        // bare transparent `Text` (`Fill(1)`) would
+                        // shrink-wrap to the viewport — no overflow, no
+                        // scrollbar, and every external scroll offset
+                        // clamps back to zero.
+                        View(height: Constraint::Length(change_rows)) {
+                            Text(text: RataText::from(changes))
+                        }
                     }
                 } else if change_rows > 0 {
                     View(height: Constraint::Length(change_rows)) {

@@ -157,6 +157,10 @@ pub(super) fn SyncConfirmModal(
         return element!(Modal(open: false)).into_any();
     };
 
+    // The plan list's real row count; the scroll content must declare it
+    // for the `ScrollView` to measure an overflow (see the view below).
+    let content_rows = content.len() as u16;
+
     let mut hints = vec![("y/Enter", "confirm"), ("n/Esc", "cancel")];
     if clipped {
         hints.push(("PgUp/PgDn", "scroll"));
@@ -190,10 +194,104 @@ pub(super) fn SyncConfirmModal(
                     state: scroll_state,
                     height: Constraint::Fill(1),
                 ) {
-                    Text(text: RataText::from(content))
+                    // The content must state its real row count: the
+                    // `ScrollView` measures the scrollable area from the
+                    // child's height constraint, and a bare transparent
+                    // `Text` (`Fill(1)`) would shrink-wrap to the
+                    // viewport — no overflow, no scrollbar, and every
+                    // scroll offset clamps back to zero.
+                    View(height: Constraint::Length(content_rows)) {
+                        Text(text: RataText::from(content))
+                    }
                 }
             }
         }
     )
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use cocomo_lib::{Endpoint, SyncResult, TransferAction, TransferItem};
+    use ratatui_kit::test_util::render_frames;
+
+    use super::*;
+    use crate::{
+        state::{AppState, SessionView},
+        ui::theme::cocomo_palette,
+    };
+
+    /// A dir session whose active plan awaits approval, with one copy
+    /// item per `count`.
+    fn app_with_plan(count: usize) -> AppState {
+        let mut session = SessionView::new_dir_compare(
+            Endpoint::local("/left"),
+            Endpoint::local("/right"),
+            false,
+        );
+        let plan = SyncResult {
+            planned: (0..count)
+                .map(|i| {
+                    TransferItem::new(
+                        TransferAction::CopyRight,
+                        format!("f{i}.txt"),
+                        false,
+                        format!("dir/f{i}.txt"),
+                    )
+                })
+                .collect(),
+            ..SyncResult::default()
+        };
+        session.dir_mut().unwrap().pending_sync = Some(plan);
+        session.ui.mode = SessionMode::SyncConfirm;
+        let mut app = AppState::new();
+        app.add_session(session);
+        app
+    }
+
+    /// The whole screen as text, row by row, for substring assertions.
+    fn render(app: AppState, rows: u16) -> String {
+        APP_STATE.set(app);
+        let buf = render_frames(
+            element!(PaletteProvider(palette: cocomo_palette()) {
+                SyncConfirmModal()
+            }),
+            60,
+            rows,
+            1,
+        );
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| {
+                        buf[(x, y)].symbol().chars().next().unwrap_or(' ')
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_clipped_plan_gains_a_scrollable_list() {
+        // Regression test: the scroll content used to be a bare
+        // transparent `Text` (`Fill(1)`), which the `ScrollView` measured
+        // as exactly the viewport — no overflow, no scrollbar, and every
+        // scroll offset clamped back to the top. A 40-row plan cannot
+        // fit the 16-row screen, so the vertical scrollbar must render.
+        let screen = render(app_with_plan(40), 16);
+        assert!(screen.contains("mirror left → right: 40"), "got:\n{screen}");
+        assert!(screen.contains('█'), "no scrollbar:\n{screen}");
+        assert!(screen.contains('▲'), "no scrollbar head:\n{screen}");
+    }
+
+    #[test]
+    fn a_fitting_plan_needs_no_scrollbar() {
+        // A plan that fits the screen renders whole and stays free of
+        // scrollbar furniture.
+        let screen = render(app_with_plan(3), 16);
+        assert!(screen.contains("dir/f0.txt"), "got:\n{screen}");
+        assert!(screen.contains("dir/f2.txt"), "got:\n{screen}");
+        assert!(!screen.contains('█'), "unexpected scrollbar:\n{screen}");
+    }
 }
