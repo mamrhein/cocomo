@@ -56,9 +56,15 @@ pub enum SyncOperation {
     UpdateBoth,
     /// Copy right-only and different files to left, does not delete
     /// anything.
+    ///
+    /// A pair whose left (target) side alone is newer is never
+    /// overwritten; it is counted in [`SyncResult::skipped_newer`].
     CopyLeft,
     /// Copy left-only and different files to right, does not delete
     /// anything.
+    ///
+    /// A pair whose right (target) side alone is newer is never
+    /// overwritten; it is counted in [`SyncResult::skipped_newer`].
     CopyRight,
     /// Copy only newer files.
     CopyNewer,
@@ -138,6 +144,14 @@ pub struct SyncResult {
     /// plan. They never appear in [`Self::planned`]; the caller must
     /// surface them so the user learns why those entries were skipped.
     pub conflicts: Vec<NameConflict>,
+    /// Two-sided differing entries that were skipped because the
+    /// target side alone is newer than the source.
+    ///
+    /// Only the directional copy operations ([`SyncOperation::CopyLeft`]
+    /// / [`SyncOperation::CopyRight`]) count skips; every other
+    /// operation leaves this at zero. Frontends use it to report that
+    /// newer target files were not overwritten.
+    pub skipped_newer: usize,
     /// Errors encountered during comparison or planning.
     pub errors: Vec<crate::FsError>,
 }
@@ -246,12 +260,14 @@ where
         }
     };
 
-    let (planned, conflicts) = plan_sync_items(&comparison, rules.operation);
+    let (planned, conflicts, skipped_newer) =
+        plan_sync_items(&comparison, rules.operation);
 
     Ok(SyncResult {
         transfer: None,
         planned,
         conflicts,
+        skipped_newer,
         // Surface non-fatal scan errors instead of dropping them.
         errors: comparison.errors,
     })
@@ -346,17 +362,22 @@ where
 // Sync planning logic
 // ---------------------------------------------------------------------------
 
-/// Generate transfer items and name conflicts for a given sync operation.
+/// Generate transfer items, name conflicts and the newer-target skip
+/// count for a given sync operation.
 ///
 /// Entries whose name denotes a file on one side and a directory on the
 /// other never produce transfer items; they are collected as
-/// [`NameConflict`]s instead, reported once per colliding name.
+/// [`NameConflict`]s instead, reported once per colliding name. The skip
+/// count is only ever non-zero for the directional copy operations
+/// (`CopyLeft` / `CopyRight`), whose planner leaves entries whose target
+/// side alone is newer untouched.
 fn plan_sync_items(
     comparison: &DirComparison,
     operation: SyncOperation,
-) -> (Vec<TransferItem>, Vec<NameConflict>) {
+) -> (Vec<TransferItem>, Vec<NameConflict>, usize) {
     let mut items = Vec::new();
     let mut conflicts = Vec::new();
+    let mut skipped_newer = 0usize;
     match operation {
         SyncOperation::MirrorLeft => {
             collect_mirror_items(
@@ -392,20 +413,24 @@ fn plan_sync_items(
             );
         }
         SyncOperation::CopyLeft => {
-            // Copy right-only and different to left.
+            // Copy right-only and different to left, never overwriting
+            // a newer left file.
             collect_copy_items(
                 comparison,
                 &mut items,
                 &mut conflicts,
+                &mut skipped_newer,
                 CopyDir::ToLeft,
             );
         }
         SyncOperation::CopyRight => {
-            // Copy left-only and different to right.
+            // Copy left-only and different to right, never overwriting
+            // a newer right file.
             collect_copy_items(
                 comparison,
                 &mut items,
                 &mut conflicts,
+                &mut skipped_newer,
                 CopyDir::ToRight,
             );
         }
@@ -417,7 +442,7 @@ fn plan_sync_items(
             );
         }
     }
-    (items, conflicts)
+    (items, conflicts, skipped_newer)
 }
 
 /// Which direction to mirror.
@@ -582,10 +607,22 @@ enum CopyDir {
 }
 
 /// Collect copy items (no deletion).
+///
+/// A two-sided differing pair is copied only when the source side is
+/// not provably older than the target: a pair whose *target* side
+/// alone carries the newer bit is left untouched and counted in
+/// `skipped_newer`. Every other difference (including the exact
+/// `DIFFERENT` combination of differing content with equal dates)
+/// keeps the source-wins behavior so an update run still converges.
+///
+/// A two-sided directory is never copied as a whole: its aggregated
+/// bitmap carries the subtree's bits, but the recursion below syncs the
+/// differing children individually (each under the newer guard).
 fn collect_copy_items(
     comparison: &DirComparison,
     items: &mut Vec<TransferItem>,
     conflicts: &mut Vec<NameConflict>,
+    skipped_newer: &mut usize,
     direction: CopyDir,
 ) {
     for entry in &comparison.entries {
@@ -625,35 +662,54 @@ fn collect_copy_items(
                 ));
             }
         } else if entry.status.intersects(DirEntryStatus::DIFFERENT) {
-            if direction == CopyDir::ToRight {
-                items.push(TransferItem::new(
-                    TransferAction::CopyRight,
-                    entry.name.clone(),
-                    entry.left.as_ref().is_some_and(|l| l.is_dir),
-                    entry
-                        .left
-                        .as_ref()
-                        .map(|l| l.path.clone())
-                        .unwrap_or_default(),
-                ));
-            } else {
-                items.push(TransferItem::new(
-                    TransferAction::CopyLeft,
-                    entry.name.clone(),
-                    entry.right.as_ref().is_some_and(|r| r.is_dir),
-                    entry
-                        .right
-                        .as_ref()
-                        .map(|r| r.path.clone())
-                        .unwrap_or_default(),
-                ));
+            let src = match direction {
+                CopyDir::ToRight => entry.left.as_ref(),
+                CopyDir::ToLeft => entry.right.as_ref(),
+            };
+            let is_dir = src.is_some_and(|info| info.is_dir);
+            // A shared directory is planned per child via the recursion
+            // below; copying it as a whole would overwrite its newer
+            // descendants wholesale.
+            if !is_dir {
+                // Skip the pair when the target side alone carries the
+                // newer bit; the source must not overwrite it.
+                let (target_newer_bit, source_newer_bit) = match direction {
+                    CopyDir::ToRight => {
+                        (DirEntryStatus::RightNewer, DirEntryStatus::LeftNewer)
+                    }
+                    CopyDir::ToLeft => {
+                        (DirEntryStatus::LeftNewer, DirEntryStatus::RightNewer)
+                    }
+                };
+                if entry.status.contains(target_newer_bit)
+                    && !entry.status.contains(source_newer_bit)
+                {
+                    *skipped_newer += 1;
+                } else if let Some(src) = src {
+                    let action = match direction {
+                        CopyDir::ToRight => TransferAction::CopyRight,
+                        CopyDir::ToLeft => TransferAction::CopyLeft,
+                    };
+                    items.push(TransferItem::new(
+                        action,
+                        entry.name.clone(),
+                        src.is_dir,
+                        src.path.clone(),
+                    ));
+                }
             }
         }
 
         if !is_orphan_dir(entry)
             && let Some(ref sub) = entry.sub_entries
         {
-            collect_copy_items(sub, items, conflicts, direction);
+            collect_copy_items(
+                sub,
+                items,
+                conflicts,
+                skipped_newer,
+                direction,
+            );
         }
     }
 }
@@ -986,7 +1042,7 @@ mod tests {
         };
 
         // Mirror left → right: copy left_only to right.
-        let (items, conflicts) =
+        let (items, conflicts, _) =
             plan_sync_items(&comparison, SyncOperation::MirrorLeft);
         assert!(conflicts.is_empty());
         assert_eq!(items.len(), 1);
@@ -994,7 +1050,7 @@ mod tests {
         assert_eq!(items[0].name, "left_only.txt");
 
         // Mirror right → left: delete left_only.
-        let (items, conflicts) =
+        let (items, conflicts, _) =
             plan_sync_items(&comparison, SyncOperation::MirrorRight);
         assert!(conflicts.is_empty());
         assert_eq!(items.len(), 1);
@@ -1043,7 +1099,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (items, conflicts) =
+        let (items, conflicts, _) =
             plan_sync_items(&comparison, SyncOperation::DeleteOrphans);
         assert!(conflicts.is_empty());
         assert_eq!(items.len(), 2);
@@ -1174,7 +1230,7 @@ mod tests {
     fn plan_update_both_includes_orphans() {
         let comparison = update_both_comparison();
 
-        let (items, conflicts) =
+        let (items, conflicts, _) =
             plan_sync_items(&comparison, SyncOperation::UpdateBoth);
         assert!(conflicts.is_empty());
         // Orphans are propagated to the other side in both directions,
@@ -1233,13 +1289,59 @@ mod tests {
 
         for operation in [SyncOperation::UpdateNewer, SyncOperation::CopyNewer]
         {
-            let (items, conflicts) = plan_sync_items(&comparison, operation);
+            let (items, conflicts, _) =
+                plan_sync_items(&comparison, operation);
             assert!(
                 items.is_empty(),
                 "{operation:?} must not plan orphan transfers"
             );
             assert!(conflicts.is_empty());
         }
+    }
+
+    #[test]
+    fn plan_copy_ops_never_overwrite_newer_target() {
+        let comparison = update_both_comparison();
+
+        // `CopyRight` must skip the pair whose right (target) side
+        // alone is newer and count it as skipped. The left-newer pair,
+        // the date-equal difference (the source keeps the win) and the
+        // left-side orphans are all kept.
+        let (items, conflicts, skipped_newer) =
+            plan_sync_items(&comparison, SyncOperation::CopyRight);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.action.label(), item.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("copy left → right", "left_only.txt"),
+                ("copy left → right", "orphan_dir"),
+                ("copy left → right", "newer_left.txt"),
+                ("copy left → right", "diff_equal_dates.txt"),
+            ],
+        );
+        assert_eq!(skipped_newer, 1);
+
+        // `CopyLeft` applies the rule independently in its own
+        // direction: the left-newer pair is skipped, the right orphan
+        // and the right-newer pair are kept.
+        let (items, conflicts, skipped_newer) =
+            plan_sync_items(&comparison, SyncOperation::CopyLeft);
+        assert!(conflicts.is_empty());
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.action.label(), item.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("copy right → left", "right_only.txt"),
+                ("copy right → left", "newer_right.txt"),
+                ("copy right → left", "diff_equal_dates.txt"),
+            ],
+        );
+        assert_eq!(skipped_newer, 1);
     }
 
     /// Metadata for a clash fixture.
@@ -1318,7 +1420,7 @@ mod tests {
         let comparison = name_clash_comparison();
 
         for op in SyncOperation::ALL {
-            let (items, conflicts) = plan_sync_items(&comparison, op);
+            let (items, conflicts, _) = plan_sync_items(&comparison, op);
             assert!(
                 items
                     .iter()
@@ -1336,7 +1438,7 @@ mod tests {
         }
 
         // Non-conflicting orphans are still planned.
-        let (items, _) =
+        let (items, ..) =
             plan_sync_items(&comparison, SyncOperation::MirrorLeft);
         assert_eq!(items.len(), 1, "planned: {items:?}");
         assert_eq!(items[0].name, "solo.txt");
