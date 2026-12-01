@@ -168,7 +168,7 @@ pub struct DirSyncArgs {
     /// Update newer files only.
     #[arg(long, default_value_t = false)]
     pub(crate) update_newer: bool,
-    /// Update newer files in both directions.
+    /// Update newer and orphan files in both directions.
     #[arg(long, default_value_t = false)]
     pub(crate) update_both: bool,
     /// Copy right-only and different files to left (no deletions).
