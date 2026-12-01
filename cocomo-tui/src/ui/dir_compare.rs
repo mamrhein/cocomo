@@ -157,6 +157,7 @@ pub(super) fn DirCompareView(
         )
     });
     let comparison_is_none = dir.comparison.is_none();
+    let sync_notice = dir.sync_notice.clone();
     let busy_label = app.busy_label();
 
     drop(app);
@@ -168,6 +169,16 @@ pub(super) fn DirCompareView(
     let mut status_bar_line: Line<'static> = Line::from(Span::raw(
         comparison_stats.unwrap_or_else(|| "No data".to_string()),
     ));
+
+    // The skip notice of the last sync run leads the bar until a fresh
+    // comparison drops it; the skipped entries are absent from the table,
+    // so the bar is the only place explaining why they were not synced.
+    if let Some(notice) = sync_notice {
+        let mut spans =
+            vec![Span::styled(notice, theme.sync_status), Span::raw("  |  ")];
+        spans.append(&mut status_bar_line.spans);
+        status_bar_line = Line::from(spans);
+    }
 
     // A running background task takes the front of the status bar, so the
     // spinner is visible whichever line is shown behind it.

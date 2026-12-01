@@ -1008,6 +1008,18 @@ pub(crate) fn process_session_action(action: SessionAction) {
                     for error in &result.errors {
                         report_error(format!("Sync {endpoints}: {error}"));
                     }
+                    // Entries left untouched because the target side
+                    // alone is newer are not errors; they are reported
+                    // on the session's status bar once the table has
+                    // been refreshed.
+                    let notice = if result.skipped_newer > 0 {
+                        Some(format!(
+                            "sync skipped: {} newer on target",
+                            result.skipped_newer
+                        ))
+                    } else {
+                        None
+                    };
                     // Re-run the comparison so the table reflects the
                     // sync.
                     let comparison = compare(
@@ -1019,15 +1031,20 @@ pub(crate) fn process_session_action(action: SessionAction) {
                     )
                     .await
                     .map_err(|e| e.with_context(endpoints))?;
-                    Ok(comparison)
+                    Ok((comparison, notice))
                 },
-                move |app, comparison| {
+                move |app, (comparison, notice)| {
                     if let Some(s) = app.session_mut(id) {
                         // Keep the cursor on the synced entry instead of
                         // jumping to the first row (like a transfer).
                         // Replacing the comparison also drops the executed
                         // plan.
                         s.set_comparison_keeping_selection(comparison);
+                        // Store the notice after the table swap: replacing
+                        // the comparison clears the previous run's notice.
+                        if let Some(dir) = s.dir_mut() {
+                            dir.sync_notice = notice;
+                        }
                     }
                 },
                 "Sync execution failed",

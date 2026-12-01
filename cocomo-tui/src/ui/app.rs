@@ -912,6 +912,27 @@ mod render_tests {
     }
 
     #[test]
+    fn sync_notice_leads_the_status_bar() {
+        // The skipped-newer notice of the last sync run must be visible
+        // on the status bar; the skipped entries are absent from the
+        // table, so the bar is the only place reporting them.
+        let mut app = dir_session_state();
+        app.active_mut().unwrap().dir_mut().unwrap().sync_notice =
+            Some("sync skipped: 2 newer on target".to_string());
+        let text = render(app);
+        assert!(
+            text.contains("sync skipped: 2 newer on target  |  "),
+            "status bar missing the sync skip notice:\n{text}"
+        );
+        // Without a notice the bar shows only the plain content.
+        let calm = render(dir_session_state());
+        assert!(
+            !calm.contains("sync skipped:"),
+            "stale sync notice rendered:\n{calm}"
+        );
+    }
+
+    #[test]
     fn quit_armed_renders_the_confirmation_prompt() {
         let mut app = dir_session_state();
         app.quit_armed = true;
