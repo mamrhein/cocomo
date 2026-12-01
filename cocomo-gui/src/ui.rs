@@ -1423,8 +1423,11 @@ impl FolderCompareView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let count =
-            self.state.read(cx).sync_plan(kind).map(|items| items.len());
+        let count = self
+            .state
+            .read(cx)
+            .sync_plan(kind)
+            .map(|(items, _)| items.len());
         let Some(count) = count else {
             self.state.update(cx, |state, cx| {
                 state.set_notice("Nothing to synchronize".to_string(), cx);

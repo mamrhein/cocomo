@@ -880,10 +880,17 @@ impl SyncKind {
 
 /// Collect the transfer items a sync run performs over a comparison
 /// tree, walking expanded and collapsed subdirectories alike.
+///
+/// Two-sided pairs whose target side alone is newer are never copied
+/// by a one-directional update; they are counted in `skipped_newer`
+/// so the completion notice can report them. Update-both runs resolve
+/// every newer pair toward its older side and mirrors are exempt by
+/// design, so neither ever increments the counter.
 fn collect_sync_items(
     comparison: &DirComparison,
     kind: SyncKind,
     items: &mut Vec<TransferItem>,
+    skipped_newer: &mut usize,
 ) {
     for entry in &comparison.entries {
         if entry.name_conflict {
@@ -907,15 +914,23 @@ fn collect_sync_items(
         );
         if to_right {
             match (&entry.left, &entry.right) {
-                (Some(l), Some(_))
-                    if differs && left_is_source(&entry.status) =>
-                {
-                    items.push(TransferItem::new(
-                        TransferAction::CopyRight,
-                        entry.name.clone(),
-                        is_dir,
-                        l.path.clone(),
-                    ));
+                (Some(l), Some(_)) if differs => {
+                    // Mirrors are exempt: they make the target an exact
+                    // copy and so overwrite newer target files.
+                    if left_is_source(&entry.status)
+                        || kind == SyncKind::MirrorRight
+                    {
+                        items.push(TransferItem::new(
+                            TransferAction::CopyRight,
+                            entry.name.clone(),
+                            is_dir,
+                            l.path.clone(),
+                        ));
+                    } else if kind == SyncKind::UpdateRight {
+                        // The right (target) side alone is newer; the
+                        // update must not overwrite it.
+                        *skipped_newer += 1;
+                    }
                 }
                 (Some(l), None) => items.push(TransferItem::new(
                     TransferAction::CopyRight,
@@ -928,15 +943,29 @@ fn collect_sync_items(
         }
         if to_left {
             match (&entry.left, &entry.right) {
-                (Some(_), Some(r))
-                    if differs && !left_is_source(&entry.status) =>
-                {
-                    items.push(TransferItem::new(
-                        TransferAction::CopyLeft,
-                        entry.name.clone(),
-                        is_dir,
-                        r.path.clone(),
-                    ));
+                (Some(_), Some(r)) if differs => {
+                    if !left_is_source(&entry.status)
+                        || kind == SyncKind::MirrorLeft
+                    {
+                        items.push(TransferItem::new(
+                            TransferAction::CopyLeft,
+                            entry.name.clone(),
+                            is_dir,
+                            r.path.clone(),
+                        ));
+                    } else if kind == SyncKind::UpdateLeft {
+                        // The left (target) side alone is newer; the
+                        // update must not overwrite it. Equal dates
+                        // keep the left as the source, so only a
+                        // left-alone-newer pair counts as a skip.
+                        if entry.status.contains(DirEntryStatus::LeftNewer)
+                            && !entry
+                                .status
+                                .contains(DirEntryStatus::RightNewer)
+                        {
+                            *skipped_newer += 1;
+                        }
+                    }
                 }
                 (None, Some(r)) => items.push(TransferItem::new(
                     TransferAction::CopyLeft,
@@ -970,7 +999,7 @@ fn collect_sync_items(
             ));
         }
         if let Some(sub) = &entry.sub_entries {
-            collect_sync_items(sub, kind, items);
+            collect_sync_items(sub, kind, items, skipped_newer);
         }
     }
 }
@@ -3061,12 +3090,18 @@ impl AppState {
     }
 
     /// The transfer items a sync run would execute over the whole
-    /// comparison tree; `None` when there is nothing to do.
-    pub fn sync_plan(&self, kind: SyncKind) -> Option<Vec<TransferItem>> {
+    /// comparison tree, together with the count of entries skipped
+    /// because the target side alone is newer; `None` when there is
+    /// nothing to do.
+    pub fn sync_plan(
+        &self,
+        kind: SyncKind,
+    ) -> Option<(Vec<TransferItem>, usize)> {
         let comparison = self.comparison.as_ref()?;
         let mut items = Vec::new();
-        collect_sync_items(comparison, kind, &mut items);
-        (!items.is_empty()).then_some(items)
+        let mut skipped_newer = 0usize;
+        collect_sync_items(comparison, kind, &mut items, &mut skipped_newer);
+        (!items.is_empty()).then_some((items, skipped_newer))
     }
 
     /// Execute a whole-comparison sync run and re-compare afterwards.
@@ -3074,7 +3109,7 @@ impl AppState {
         if self.loading {
             return;
         }
-        let Some(items) = self.sync_plan(kind) else {
+        let Some((items, skipped_newer)) = self.sync_plan(kind) else {
             self.notice = Some("Nothing to synchronize".into());
             cx.notify();
             return;
@@ -3128,10 +3163,16 @@ impl AppState {
                         state.busy_label = None;
                         state.notice = Some(match result {
                             Ok(succeeded) => {
-                                let message = format!(
+                                let mut message = format!(
                                     "{}: {succeeded}/{count} operations",
                                     kind.label()
                                 );
+                                if skipped_newer > 0 {
+                                    message.push_str(&format!(
+                                        " ({skipped_newer} skipped: newer on \
+                                         target)"
+                                    ));
+                                }
                                 log::push(LogLevel::Info, message.clone(), cx);
                                 message.into()
                             }
@@ -5826,7 +5867,7 @@ mod tests {
         ]);
 
         let mut items = Vec::new();
-        collect_sync_items(&root, SyncKind::UpdateRight, &mut items);
+        collect_sync_items(&root, SyncKind::UpdateRight, &mut items, &mut 0);
         // Update right copies the left orphan toward the right; the right
         // orphans are not touched by an update-right run.
         assert_eq!(items.len(), 1);
@@ -5834,19 +5875,93 @@ mod tests {
         assert_eq!(items[0].rel_path, "only-left.txt");
 
         let mut items = Vec::new();
-        collect_sync_items(&root, SyncKind::UpdateBoth, &mut items);
+        collect_sync_items(&root, SyncKind::UpdateBoth, &mut items, &mut 0);
         // Update both also copies the right orphans (including the nested
         // one) toward the left.
         assert_eq!(items.len(), 3);
 
         let mut items = Vec::new();
-        collect_sync_items(&root, SyncKind::MirrorRight, &mut items);
+        collect_sync_items(&root, SyncKind::MirrorRight, &mut items, &mut 0);
         // Mirror right additionally deletes the right orphans.
         let deletes = items
             .iter()
             .filter(|i| i.action == TransferAction::DeleteRight)
             .count();
         assert_eq!(deletes, 2);
+    }
+
+    #[test]
+    fn sync_plan_skips_entries_newer_on_the_target() {
+        let root = comparison(vec![
+            entry(
+                "right-newer.txt",
+                DirEntryStatus::RightNewer,
+                Some(info("right-newer.txt", 1, "2026-01-01T10:00:00+00:00")),
+                Some(info("right-newer.txt", 2, "2026-01-02T10:00:00+00:00")),
+            ),
+            entry(
+                "left-newer.txt",
+                DirEntryStatus::LeftNewer,
+                Some(info("left-newer.txt", 3, "2026-01-03T10:00:00+00:00")),
+                Some(info("left-newer.txt", 4, "2026-01-01T10:00:00+00:00")),
+            ),
+        ]);
+
+        // Update right copies the left-newer pair and skips the pair
+        // whose right (target) side alone is newer, counting the skip.
+        let mut items = Vec::new();
+        let mut skipped = 0usize;
+        collect_sync_items(
+            &root,
+            SyncKind::UpdateRight,
+            &mut items,
+            &mut skipped,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].action, TransferAction::CopyRight);
+        assert_eq!(items[0].rel_path, "left-newer.txt");
+        assert_eq!(skipped, 1);
+
+        // Update left applies the same rule in its own direction.
+        let mut items = Vec::new();
+        let mut skipped = 0usize;
+        collect_sync_items(
+            &root,
+            SyncKind::UpdateLeft,
+            &mut items,
+            &mut skipped,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].action, TransferAction::CopyLeft);
+        assert_eq!(items[0].rel_path, "right-newer.txt");
+        assert_eq!(skipped, 1);
+
+        // Update both propagates each pair toward its older side; no
+        // entry is skipped.
+        let mut items = Vec::new();
+        let mut skipped = 0usize;
+        collect_sync_items(
+            &root,
+            SyncKind::UpdateBoth,
+            &mut items,
+            &mut skipped,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(skipped, 0);
+
+        // Mirrors stay exempt: they overwrite the newer target file and
+        // report no skips.
+        let mut items = Vec::new();
+        let mut skipped = 0usize;
+        collect_sync_items(
+            &root,
+            SyncKind::MirrorRight,
+            &mut items,
+            &mut skipped,
+        );
+        assert!(items.iter().any(|i| i.rel_path == "right-newer.txt"
+            && i.action == TransferAction::CopyRight));
+        assert_eq!(skipped, 0);
     }
 
     #[gpui::test]
