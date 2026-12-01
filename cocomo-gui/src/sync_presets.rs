@@ -229,7 +229,6 @@ impl Render for SyncPresetsBody {
                     .child(
                         Button::new("preset-add")
                             .label("Add preset")
-                            .primary()
                             .on_click(cx.listener(Self::add)),
                     ),
             )
