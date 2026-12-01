@@ -14,16 +14,17 @@
 //! [`SessionMode::SyncConfirm`]; this component turns that mode into a
 //! confirmation dialog for the whole planned batch: `y`/`Enter` execute,
 //! `n`/`Esc` reject. The [`change_summary`] of the planned items lists the
-//! full change the approval would apply (per-action totals and affected
-//! paths); rejecting discards the plan and leaves the comparison table
+//! full change the approval would apply as grouped blocks (one summary
+//! line per action with the affected paths indented below it);
+//! rejecting discards the plan and leaves the comparison table
 //! untouched.
 //!
 //! The modal grows with the plan up to 9/10 of the terminal height. A
 //! longer plan clips its list into a `ScrollView` with a scrollbar; the
 //! view scrolls natively (`j`/`k`, the arrow keys, `PageUp`/`PageDown`,
 //! `Home`/`End` and the mouse wheel), so the modal itself claims only the
-//! decision keys. The deletes lead the list, so the irreversible entries
-//! are visible on open without scrolling.
+//! decision keys. The delete groups lead the list, so the irreversible
+//! entries are visible on open without scrolling.
 //!
 //! Like `TransferDialog` the component lives in the App shell and reads the
 //! active session, so one implementation serves every dir tab. It owns an
@@ -172,7 +173,8 @@ pub(super) fn SyncConfirmModal(
             // Reuse this component's layer instead of letting `Modal` mint
             // its own, which would deafen the handler above.
             layer: Some(layer),
-            // Wide enough for the summary's action label and path columns.
+            // Wide enough for the summary's group lines and indented
+            // paths.
             width: Constraint::Percentage(60),
             height: Constraint::Length(height),
         ) {

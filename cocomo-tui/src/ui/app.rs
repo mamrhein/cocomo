@@ -1315,15 +1315,27 @@ mod render_tests {
             session.ui.mode = SessionMode::SyncConfirm;
         }
         let screen = render(app);
-        // The totals name the concrete change, not just a count.
+        // The grouped summary names the concrete change once per group,
+        // with the delete group leading the copy group.
         assert!(
             screen.contains("copy left \u{2192} right: 1 file"),
             "{screen}"
         );
         assert!(screen.contains("delete right: 1 file"), "{screen}");
-        // The per-item rows list the affected paths.
-        assert!(screen.contains("a.txt"), "{screen}");
-        assert!(screen.contains("b.txt"), "{screen}");
+        // The path rows sit indented under their own group: the `b.txt`
+        // delete row directly below the delete summary, the `a.txt` copy
+        // row directly below the copy summary.
+        let delete_row = row_with(&screen, "delete right: 1 file");
+        let copy_row = row_with(&screen, "copy left \u{2192} right: 1 file");
+        let rows: Vec<&str> = screen.lines().collect();
+        let delete_idx = rows.iter().position(|r| *r == delete_row).unwrap();
+        let copy_idx = rows.iter().position(|r| *r == copy_row).unwrap();
+        assert!(
+            delete_idx < copy_idx,
+            "delete group must lead the copy group:\n{screen}"
+        );
+        assert!(rows[delete_idx + 1].contains("b.txt"), "{screen}");
+        assert!(rows[copy_idx + 1].contains("a.txt"), "{screen}");
         assert!(screen.contains("y/Enter confirm"), "{screen}");
     }
 

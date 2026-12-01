@@ -10,15 +10,16 @@
 //! Change summary shared by the approval dialogs.
 //!
 //! [`change_summary`] turns a list of planned [`TransferItem`]s into the
-//! lines that describe the change before it is approved: one totals line
-//! per distinct action (`move left → right: 3 files, 1 dir`) followed by
-//! one row per item (colored action label and root-relative path). The
-//! list is complete — nothing is collapsed — and the entries to be
-//! deleted lead the item rows, so the irreversible deletions are always
-//! the first rows the user reviews. The
+//! lines that describe the change before it is approved: one block per
+//! distinct action, each opening with a styled summary line that names the
+//! op once (`copy left → right: 2 files, 1 dir`) followed by that group's
+//! item rows, indented below it (`  a.txt`). The list is complete — every
+//! planned item stays its own row, nothing is collapsed — and the delete
+//! groups lead, so the irreversible deletions are always the first rows
+//! the user reviews. The
 //! transfer dialog feeds it the preview of the option under the cursor and
 //! the sync approval modal the whole planned batch, so both answer the same
-//! question — "what will change?" — with the same rendering. Action labels
+//! question — "what will change?" — with the same rendering. Summary lines
 //! carry [`CocomoTheme::transfer_action_style`], the same colors the
 //! sync-preview table uses.
 
@@ -27,16 +28,16 @@ use ratatui_kit::ratatui::text::{Line, Span};
 
 use super::theme::CocomoTheme;
 
-/// The actions the totals are grouped by, in display order: copies, moves,
-/// then deletes, each pointing right-to-left-last so the dominant
-/// left → right direction reads first.
+/// The action groups, in display order: deletes, then copies, then moves,
+/// each pointing right-to-left-last so the irreversible groups lead the
+/// summary and the dominant left → right direction reads first per op.
 const ACTION_ORDER: [TransferAction; 6] = [
+    TransferAction::DeleteRight,
+    TransferAction::DeleteLeft,
     TransferAction::CopyRight,
     TransferAction::CopyLeft,
     TransferAction::MoveRight,
     TransferAction::MoveLeft,
-    TransferAction::DeleteRight,
-    TransferAction::DeleteLeft,
 ];
 
 /// Render the changes `items` would apply.
@@ -45,10 +46,9 @@ const ACTION_ORDER: [TransferAction; 6] = [
 /// unconditionally and simply gets nothing when the highlighted option
 /// would not change anything.
 ///
-/// Every item gets a row; [`TransferAction::DeleteRight`] and
-/// [`TransferAction::DeleteLeft`] items lead the item rows (stable within
-/// each group) so the destructive entries are never hidden behind the
-/// rest of the plan.
+/// Every item gets its own row under its action's summary line (stable
+/// within each group); the delete groups render first so the destructive
+/// entries are never hidden behind the copies and moves.
 pub(super) fn change_summary(
     items: &[TransferItem],
     theme: &CocomoTheme,
@@ -57,65 +57,33 @@ pub(super) fn change_summary(
         return Vec::new();
     }
 
-    // One totals line per action that actually occurs, in the fixed
-    // display order, so the summary reads the same for the same plan.
-    let mut lines: Vec<Line<'static>> = ACTION_ORDER
-        .iter()
-        .filter_map(|&action| {
-            let group =
-                items.iter().filter(|item| item.action == action).count();
-            if group == 0 {
-                return None;
-            }
-            let files = items
-                .iter()
-                .filter(|i| i.action == action && !i.is_dir)
-                .count();
-            Some(Line::from(Span::styled(
-                format!(
-                    "{}: {}",
-                    action.label(),
-                    count_totals(files, group - files)
-                ),
-                theme.transfer_action_style(action),
-            )))
-        })
-        .collect();
-
-    // Then one row per item, labels padded to a common width so the
-    // paths form a column. The deletes lead, in plan order, so the
-    // entries the user must review most carefully are never buried
-    // behind the copies and moves.
-    let is_delete = |item: &&TransferItem| {
-        matches!(
-            item.action,
-            TransferAction::DeleteRight | TransferAction::DeleteLeft
-        )
-    };
-    let label_width = items
-        .iter()
-        .map(|item| item.action.label().chars().count())
-        .max()
-        .unwrap_or(0);
-    lines.extend(
-        items
-            .iter()
-            .filter(is_delete)
-            .chain(items.iter().filter(|item| !is_delete(item)))
-            .map(|item| {
-                let label = item.action.label();
-                let pad = " ".repeat(label_width - label.chars().count());
-                let dir = if item.is_dir { "\u{1F4C4} " } else { "" };
-                Line::from(vec![
-                    Span::styled(
-                        format!("{label}{pad}"),
-                        theme.transfer_action_style(item.action),
-                    ),
-                    Span::raw("  "),
-                    Span::raw(format!("{dir}{}", item.rel_path)),
-                ])
-            }),
-    );
+    // One block per action that actually occurs, in the fixed display
+    // order: a styled summary line naming the op and its totals, then the
+    // group's item rows indented below it, in plan order. The op and
+    // direction appear only in the summary line, never repeated per row.
+    // Deletes lead via the group order, so the entries the user must
+    // review most carefully are never buried behind the rest.
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for &action in &ACTION_ORDER {
+        let group: Vec<&TransferItem> =
+            items.iter().filter(|item| item.action == action).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let files = group.iter().filter(|item| !item.is_dir).count();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}: {}",
+                action.label(),
+                count_totals(files, group.len() - files)
+            ),
+            theme.transfer_action_style(action),
+        )));
+        lines.extend(group.iter().map(|item| {
+            let dir = if item.is_dir { "\u{1F4C4} " } else { "" };
+            Line::from(format!("  {dir}{}", item.rel_path))
+        }));
+    }
     lines
 }
 
@@ -160,13 +128,15 @@ mod tests {
         let lines = change_summary(&items, &CocomoTheme::default());
         let texts: Vec<String> =
             lines.iter().map(ToString::to_string).collect();
-        assert!(texts[0].contains("copy left \u{2192} right: 2 files, 1 dir"));
-        assert!(texts[1].contains("delete left: 1 file"));
-        // After the two totals lines the delete row leads the item rows,
-        // then the copies follow in plan order.
-        assert!(texts[2].contains("dir/gone.txt"));
-        assert!(texts[3].contains("dir/a.txt"));
-        assert!(texts[5].contains("\u{1F4C4} dir/sub"));
+        // The delete group leads: its summary line, then its indented
+        // path; then the copy group's summary and its paths in plan
+        // order.
+        assert!(texts[0].contains("delete left: 1 file"));
+        assert_eq!(texts[1], "  dir/gone.txt");
+        assert!(texts[2].contains("copy left \u{2192} right: 2 files, 1 dir"));
+        assert_eq!(texts[3], "  dir/a.txt");
+        assert_eq!(texts[4], "  dir/b.txt");
+        assert_eq!(texts[5], "  \u{1F4C4} dir/sub");
     }
 
     #[test]
@@ -192,7 +162,7 @@ mod tests {
             .map(|i| item(CopyRight, &format!("f{i}.txt"), false))
             .collect();
         let lines = change_summary(&items, &CocomoTheme::default());
-        // 1 totals line + one row per item.
+        // 1 group summary line + one row per item.
         assert_eq!(lines.len(), 1 + item_count);
         let texts: Vec<String> =
             lines.iter().map(ToString::to_string).collect();
@@ -225,8 +195,8 @@ mod tests {
         let texts: Vec<String> =
             lines.iter().map(ToString::to_string).collect();
 
-        // 3 totals lines (copy, delete right, delete left) + one row per
-        // item, nothing collapsed.
+        // 3 group blocks (delete right, delete left, copy) with one row
+        // per item under their group, nothing collapsed.
         assert_eq!(lines.len(), 3 + 8);
         assert!(
             !texts.iter().any(|t| t.contains("more")),
@@ -244,6 +214,70 @@ mod tests {
         assert!(
             last_delete < first_copy,
             "delete rows must lead the item rows: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn item_rows_do_not_repeat_the_action_label() {
+        // The grouped format names the op and direction only in each
+        // group's summary line; the indented item rows carry just the
+        // path.
+        let items = vec![
+            item(CopyRight, "a.txt", false),
+            item(MoveLeft, "b.txt", false),
+            item(DeleteRight, "c.txt", true),
+        ];
+        let lines = change_summary(&items, &CocomoTheme::default());
+        let item_rows: Vec<String> = lines
+            .iter()
+            .map(ToString::to_string)
+            .filter(|t| t.starts_with("  "))
+            .collect();
+        assert_eq!(item_rows.len(), 3);
+        for row in &item_rows {
+            let lower = row.to_lowercase();
+            assert!(
+                !lower.contains("copy")
+                    && !lower.contains("move")
+                    && !lower.contains("delete")
+                    && !row.contains('\u{2192}'),
+                "item row repeats the action label: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_list_deletes_then_copies_then_moves() {
+        // Plan order is scrambled on purpose; the group order must be
+        // deletes, copies, moves, right-to-left last within each op.
+        let items = vec![
+            item(MoveRight, "m1.txt", false),
+            item(CopyLeft, "c2.txt", false),
+            item(DeleteRight, "d1.txt", false),
+            item(CopyRight, "c1.txt", false),
+            item(DeleteLeft, "d2.txt", false),
+            item(MoveLeft, "m2.txt", false),
+        ];
+        let lines = change_summary(&items, &CocomoTheme::default());
+        let texts: Vec<String> =
+            lines.iter().map(ToString::to_string).collect();
+        let summary_order = |needle: &str| {
+            texts
+                .iter()
+                .position(|t| t.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?}: {texts:?}"))
+        };
+        let order = [
+            summary_order("delete right"),
+            summary_order("delete left"),
+            summary_order("copy left \u{2192} right"),
+            summary_order("copy right \u{2192} left"),
+            summary_order("move left \u{2192} right"),
+            summary_order("move right \u{2192} left"),
+        ];
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "groups must be deletes, copies, moves: {texts:?}"
         );
     }
 }
