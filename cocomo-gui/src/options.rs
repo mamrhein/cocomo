@@ -365,7 +365,7 @@ pub fn open_options_dialog(window: &mut Window, cx: &mut App) {
                             )
                             .child(
                                 Button::new("options_ok")
-                                    .label("OK")
+                                    .label("Save")
                                     .primary()
                                     .on_click(move |_, window, cx| {
                                         apply_options(draft_ok.clone(), cx);
