@@ -1831,7 +1831,7 @@ fn render_merge_row(
         .text_color(fg)
         .font_family(mono.clone())
         .text_xs()
-        .child(div().w(px(3.)).flex_shrink_0().bg(bar_color))
+        .child(div().w_1().flex_shrink_0().bg(bar_color))
         // Alternating row backgrounds (spec section 7.4-7); selection
         // and hover override.
         .when(ix % 2 == 1 && !is_selected, |el| el.bg(table_even))
@@ -1843,7 +1843,7 @@ fn render_merge_row(
         .when(word_wrap, |el| el.py_0p5())
         .child(
             div()
-                .w(px(40.))
+                .w_10()
                 .flex_shrink_0()
                 .pr_1()
                 .text_right()
@@ -2111,7 +2111,7 @@ impl Render for MergeView {
         // The output pane's contribution strip: one segment per section,
         // sized by its output line count and colored by the side it takes.
         let contribution_strip: AnyElement = v_flex()
-            .w(px(4.))
+            .w_1()
             .flex_shrink_0()
             .flex_col()
             .overflow_hidden()

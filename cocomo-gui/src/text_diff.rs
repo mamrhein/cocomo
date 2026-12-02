@@ -60,7 +60,7 @@ use gpui::{
     },
     div, fill, list, outline, point,
     prelude::*,
-    px, relative, size,
+    px, relative, rems, size,
 };
 
 use crate::{
@@ -4223,7 +4223,9 @@ impl Render for TextDiffView {
                 background: theme.muted,
                 viewport_color: theme.foreground,
                 marker_color: theme.accent,
-                width: px(12.),
+                // Rem-based so the strip scales with the font/zoom
+                // setting (12px at the default 16px rem).
+                width: rems(0.75).to_pixels(window.rem_size()),
                 dragging: self.thumbnail_drag.clone(),
                 on_navigate,
             })
@@ -4291,7 +4293,7 @@ impl Render for TextDiffView {
                     self.detail_inputs.clone().expect("just created");
                 h_flex()
                     .flex_shrink_0()
-                    .h(px(64.))
+                    .h_16()
                     .items_center()
                     .border_t_1()
                     .border_color(border)
@@ -4306,7 +4308,7 @@ impl Render for TextDiffView {
             }
             DetailMode::Hex => h_flex()
                 .flex_shrink_0()
-                .h(px(64.))
+                .h_16()
                 .border_t_1()
                 .border_color(border)
                 .bg(muted)
@@ -4333,7 +4335,7 @@ impl Render for TextDiffView {
                 let caret = first_difference_caret(&lt, &rt);
                 h_flex()
                     .flex_shrink_0()
-                    .h(px(64.))
+                    .h_16()
                     .items_center()
                     .border_t_1()
                     .border_color(border)
@@ -5016,7 +5018,7 @@ fn render_diff_row(
                         ElementId::from("text_collapse"),
                         format!("{side_key}-{d}"),
                     ))
-                    .w(px(24.))
+                    .w_6()
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
@@ -5029,7 +5031,7 @@ fn render_diff_row(
                     .into_any_element()
             } else {
                 div()
-                    .w(px(24.))
+                    .w_6()
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
@@ -5088,7 +5090,7 @@ fn render_diff_row(
                 .child(gutter)
                 .child(
                     div()
-                        .w(px(40.))
+                        .w_10()
                         .flex_shrink_0()
                         .pr_1()
                         .text_right()
@@ -6231,6 +6233,89 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// Regression: the detail-pane geometry (detail panes, thumbnail
+    /// strip) must be rem-based so it scales with the user's font/zoom
+    /// setting. Fixed-px geometry stays put when the rem size doubles.
+    #[gpui::test]
+    fn detail_pane_geometry_scales_with_rem_size(cx: &mut TestAppContext) {
+        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            // The view reads the options global when it renders.
+            cx.set_global(crate::options::AppOptions::default());
+        });
+
+        let session = cx
+            .new(|cx| TextDiffSession::for_test("a\nb\nc\n", "a\nX\nc\n", cx));
+        let (window, view) = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(
+                        Bounds::maximized(None, cx),
+                    )),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
+            )
+            .expect("failed to open the test window")
+        });
+
+        // The thumbnail strip takes the width assertion.
+        session.update(cx, |s, cx| s.toggle_thumbnail(cx));
+
+        // Two frames per pass: the resizable group settles its panel
+        // sizes on the frame after its first prepaint.
+        let render_pass = |cx: &mut TestAppContext| {
+            for _ in 0..2 {
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                })
+                .expect("failed to render the test window");
+            }
+            cx.update(|cx| {
+                let view = view.read(cx);
+                let left = view.left_list.viewport_bounds();
+                // Sum both panes' widths: the strip sits outside the
+                // resizable group, so each pane only absorbs its share
+                // of the strip's growth.
+                let width = left.size.width
+                    + view.right_list.viewport_bounds().size.width;
+                (left.bottom(), width)
+            })
+        };
+
+        let (bottom_at_default, width_at_default) = render_pass(cx);
+
+        // Zoom by doubling the theme font size; the component root
+        // re-applies it as the window's rem size on every frame.
+        cx.update(|cx| {
+            Theme::global_mut(cx).font_size = px(32.);
+        });
+        let (bottom_zoomed, width_zoomed) = render_pass(cx);
+
+        // The detail pane grows from 64px to 128px, pushing the viewport
+        // bottom up. A fixed-px detail pane would leave the bottom almost
+        // where it was (only the surrounding text chrome grows).
+        let lift = (bottom_at_default - bottom_zoomed).as_f32();
+        assert!(
+            lift >= 48.,
+            "doubling the rem size raised the viewport bottom by only \
+             {lift:?}px; the detail pane does not scale with the font size"
+        );
+
+        // The thumbnail strip grows from 12px to 24px, shrinking the
+        // combined pane width accordingly.
+        let shrink = (width_at_default - width_zoomed).as_f32();
+        assert!(
+            shrink >= 8.,
+            "doubling the rem size shrank the combined pane width by only \
+             {shrink:?}px; the thumbnail strip does not scale with the font \
+             size"
+        );
     }
 
     /// The Edit menu's alignment commands (promoted from the row context
