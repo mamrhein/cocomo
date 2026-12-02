@@ -90,18 +90,26 @@ const RIGHT_NAME_IX: usize = 4;
 /// [`FolderTableDelegate::render_last_empty_col`] as its minimum.
 const LAST_EMPTY_COL: Pixels = px(12.);
 
-/// Comparison table row height, in pixels. Denser than the component
-/// library's `xsmall` (26 px) to fit more entries on screen.
-const ROW_HEIGHT: Pixels = px(24.);
+/// Comparison table row height, derived from the base font so
+/// rem-scaled cell content never clips. Denser than the component
+/// library's `xsmall` (26 px at the default rem) to fit more entries on
+/// screen: `rems(1.5)`, i.e. 24 px at the default 16 px rem.
+fn row_height(rem: Pixels) -> Pixels {
+    px(rem.as_f32() * 1.5)
+}
 
 /// Horizontal padding the table applies inside every cell for a custom
 /// row height (`Size::Size` in the component library's
 /// `table_cell_padding`). Counted when sizing a column to its text.
+/// Kept in px: the component library applies this padding as a fixed px
+/// inset for custom-sized cells (`sizing.rs`: 4 px vertical, 8 px
+/// horizontal).
 const CELL_PAD_X: Pixels = px(16.);
 
 /// Vertical padding of the same cells. Tree guides extend by it above
 /// and below the cell content so the lines run continuously from row to
-/// row instead of breaking at each cell's padding.
+/// row instead of breaking at each cell's padding. Fixed px to mirror
+/// the component library's custom-cell padding (see [`CELL_PAD_X`]).
 const CELL_PAD_Y: Pixels = px(4.);
 
 /// The widest size text [`format_size`] can produce (four digits,
@@ -125,6 +133,7 @@ pub(crate) fn render_folder_table(
     table_state: &Entity<TableState<FolderTableDelegate>>,
     left_path: &Entity<InputState>,
     right_path: &Entity<InputState>,
+    rem: Pixels,
     cx: &mut App,
 ) -> AnyElement {
     let theme = cx.theme().clone();
@@ -177,7 +186,7 @@ pub(crate) fn render_folder_table(
                 })
                 .child(
                     DataTable::new(table_state)
-                        .with_size(ROW_HEIGHT)
+                        .with_size(row_height(rem))
                         .stripe(true)
                         .bordered(false)
                         .focus_ring(false),
@@ -1127,7 +1136,8 @@ fn render_name_cell(
     // padding sits outside this box, so lines reach `CELL_PAD_Y` beyond
     // both ends to join with the neighbouring rows.
     let row_top = -CELL_PAD_Y;
-    let center = ROW_HEIGHT / 2. - CELL_PAD_Y;
+    let row_h = row_height(rem);
+    let center = row_h / 2. - CELL_PAD_Y;
 
     h_flex()
         .size_full()
@@ -1146,14 +1156,14 @@ fn render_name_cell(
                         .child(guide_vline(
                             line_x,
                             row_top,
-                            ROW_HEIGHT / 2.,
+                            row_h / 2.,
                             theme.border,
                         ))
                         .when(!row.last, |d| {
                             d.child(guide_vline(
                                 line_x,
                                 center,
-                                ROW_HEIGHT / 2.,
+                                row_h / 2.,
                                 theme.border,
                             ))
                         })
@@ -1171,7 +1181,7 @@ fn render_name_cell(
                         d.child(guide_vline(
                             line_x,
                             row_top,
-                            ROW_HEIGHT,
+                            row_h,
                             theme.border,
                         ))
                     })
@@ -1192,7 +1202,7 @@ fn render_name_cell(
                         d.child(guide_vline(
                             line_x,
                             center + icon_h / 2.,
-                            ROW_HEIGHT / 2. - icon_h / 2.,
+                            row_h / 2. - icon_h / 2.,
                             theme.border,
                         ))
                     })
@@ -2179,5 +2189,15 @@ mod tests {
             delegate.worst_case_widths(&mut |t| px(10. * t.len() as f32));
         assert_eq!(size_w, px(70.) + CELL_PAD_X);
         assert_eq!(date_w, px(190.) + CELL_PAD_X);
+    }
+
+    #[test]
+    fn row_height_scales_with_rem() {
+        // At the default rem the documented dense intent holds: 24 px,
+        // denser than the library's `xsmall` (26 px).
+        assert_eq!(row_height(px(16.)), px(24.));
+        // Larger base fonts grow the row so rem-scaled content stops
+        // clipping.
+        assert_eq!(row_height(px(20.)), px(30.));
     }
 }

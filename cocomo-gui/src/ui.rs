@@ -2036,6 +2036,7 @@ impl FolderCompareView {
                 &table_state,
                 &left_path,
                 &right_path,
+                window.rem_size(),
                 cx,
             ))
     }
