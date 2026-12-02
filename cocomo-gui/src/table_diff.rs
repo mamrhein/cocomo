@@ -52,9 +52,13 @@ use crate::{
     session_manager::GuiSessionManager,
 };
 
-/// Comparison table row height, in pixels. Matches the folder table's
-/// density.
-const ROW_HEIGHT: Pixels = px(24.);
+/// Comparison table row height, derived from the base font so
+/// rem-scaled cell content never clips. Matches the folder table's
+/// density by construction: `rems(1.5)`, i.e. 24 px at the default
+/// 16 px rem.
+fn row_height(rem: Pixels) -> Pixels {
+    px(rem.as_f32() * 1.5)
+}
 
 /// Horizontal padding inside a data cell. The table's own cell padding
 /// is zeroed (see [`Column::p_0`]) so diff backgrounds can fill the
@@ -952,7 +956,7 @@ impl Render for TableDiffView {
                 .font_family(mono)
                 .child(
                     DataTable::new(&table_state)
-                        .with_size(ROW_HEIGHT)
+                        .with_size(row_height(window.rem_size()))
                         .stripe(true)
                         .bordered(false)
                         .focus_ring(false),
@@ -1177,5 +1181,15 @@ mod tests {
             },
         ];
         assert_eq!(row_counts(&rows), (4, 1, 1, 1));
+    }
+
+    #[test]
+    fn row_height_scales_with_rem() {
+        // At the default rem the documented dense intent holds: 24 px,
+        // matching the folder table's density.
+        assert_eq!(row_height(px(16.)), px(24.));
+        // Larger base fonts grow the row so rem-scaled content stops
+        // clipping.
+        assert_eq!(row_height(px(20.)), px(30.));
     }
 }
