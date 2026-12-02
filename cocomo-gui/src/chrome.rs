@@ -16,8 +16,8 @@
 
 use cocomo_lib::TransferAction;
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, IntoElement, Pixels, Render,
-    SharedString, Window,
+    AnyElement, App, Context, ElementId, Entity, IntoElement, Rems, Render,
+    SharedString, TestSupportExt as _, Window,
     assets::IconName,
     base::{Disableable as _, Selectable as _},
     component::{
@@ -33,7 +33,7 @@ use gpui::{
     },
     div, img,
     prelude::*,
-    px,
+    px, rems,
 };
 
 use crate::{
@@ -253,21 +253,26 @@ pub fn tab_bar_element(
 // Toolbar row 1 (shared)
 // ---------------------------------------------------------------------------
 
-/// Preview glyph for one display-filter preset, at a fixed icon size.
+/// Preview glyph for one display-filter preset, at a rem-based icon
+/// size.
 ///
 /// The preset icons encode state in color (red newer, gray older, blue
 /// orphan, hollow identical), so they render as stacked `img` layers to
 /// keep the palette; the tinted `Icon` path would collapse mirrored
 /// presets into the same silhouette. Every layer shares the composite's
-/// viewBox, so pinning the layers to the top-left of this fixed-size
-/// container at the icon size reproduces the original glyph exactly.
+/// viewBox, so pinning the layers to the top-left of this container at
+/// the icon size reproduces the original glyph exactly.
 /// [`FilterPreset::All`] has no custom glyph and uses the Lucide eye.
-fn preset_icon(preset: FilterPreset, size: Pixels) -> AnyElement {
+fn preset_icon(preset: FilterPreset, size: Rems) -> AnyElement {
     let layers = preset.icon_layers();
     if layers.is_empty() {
-        return Icon::new(IconName::Eye).with_size(size).into_any_element();
+        // `Styled::size` (not `Sizable::with_size`, which takes the
+        // component `Size` enum) keeps the rem length so the fallback
+        // glyph shares the zoom axis with the custom glyphs.
+        return Icon::new(IconName::Eye).size(size).into_any_element();
     }
     div()
+        .id(format!("toolbar_preset_icon:{}", preset.label()))
         .relative()
         .size(size)
         .flex_shrink_0()
@@ -284,10 +289,12 @@ fn preset_icon(preset: FilterPreset, size: Pixels) -> AnyElement {
                 .left_0()
                 .size(size)
         }))
+        .test_support()
         .into_any_element()
 }
 
-/// Transfer-op glyph for the toolbar ops group, at a fixed icon size.
+/// Transfer-op glyph for the toolbar ops group, at a rem-based icon
+/// size.
 ///
 /// The copy glyphs are amber and the move glyphs red: the stroke color
 /// is what distinguishes the two operations, so they must render
@@ -296,11 +303,19 @@ fn preset_icon(preset: FilterPreset, size: Pixels) -> AnyElement {
 /// it in a single color, collapsing both operations into the same
 /// white silhouette. A tinted icon would fade with the button's
 /// disabled foreground, so a dimmed `img` approximates that state.
-fn op_icon(path: &'static str, size: Pixels, dimmed: bool) -> AnyElement {
-    img(SharedString::from(path))
+fn op_icon(path: &'static str, size: Rems, dimmed: bool) -> AnyElement {
+    // The `img` element cannot carry an id, so a wrapper div provides
+    // the stable test handle without changing the icon's layout.
+    div()
+        .id(format!("toolbar_op_icon:{path}"))
         .flex_shrink_0()
-        .size(size)
-        .when(dimmed, |this| this.opacity(0.5))
+        .child(
+            img(SharedString::from(path))
+                .flex_shrink_0()
+                .size(size)
+                .when(dimmed, |this| this.opacity(0.5)),
+        )
+        .test_support()
         .into_any_element()
 }
 
@@ -395,7 +410,7 @@ pub fn toolbar_element(
             ))
             .small()
             .ghost()
-            .child(preset_icon(preset, px(14.)))
+            .child(preset_icon(preset, rems(0.875)))
             .selected(active)
             .toggled(active)
             .tooltip(label.clone())
@@ -481,7 +496,11 @@ pub fn toolbar_element(
         state.read(cx).can_transfer(TransferAction::MoveLeft)
     });
     let copy_right_btn = Button::new("toolbar_copy_right")
-        .child(op_icon("icons/copy-right.svg", px(14.), !can_copy_right))
+        .child(op_icon(
+            "icons/copy-right.svg",
+            rems(0.875),
+            !can_copy_right,
+        ))
         .ghost()
         .small()
         .disabled(!can_copy_right)
@@ -501,7 +520,11 @@ pub fn toolbar_element(
             }
         });
     let move_right_btn = Button::new("toolbar_move_right")
-        .child(op_icon("icons/move-right.svg", px(14.), !can_move_right))
+        .child(op_icon(
+            "icons/move-right.svg",
+            rems(0.875),
+            !can_move_right,
+        ))
         .ghost()
         .small()
         .disabled(!can_move_right)
@@ -521,7 +544,7 @@ pub fn toolbar_element(
             }
         });
     let copy_left_btn = Button::new("toolbar_copy_left")
-        .child(op_icon("icons/copy-left.svg", px(14.), !can_copy_left))
+        .child(op_icon("icons/copy-left.svg", rems(0.875), !can_copy_left))
         .ghost()
         .small()
         .disabled(!can_copy_left)
@@ -541,7 +564,7 @@ pub fn toolbar_element(
             }
         });
     let move_left_btn = Button::new("toolbar_move_left")
-        .child(op_icon("icons/move-left.svg", px(14.), !can_move_left))
+        .child(op_icon("icons/move-left.svg", rems(0.875), !can_move_left))
         .ghost()
         .small()
         .disabled(!can_move_left)
@@ -874,7 +897,7 @@ pub(crate) fn open_folder_info_dialog(
 mod tests {
     use cocomo_lib::Endpoint;
     use gpui::{
-        Bounds, TestAppContext, WindowBounds, WindowOptions,
+        Bounds, TestAppContext, WindowBounds, WindowOptions, component::Theme,
         test::TestWindowExt,
     };
 
@@ -1037,5 +1060,97 @@ mod tests {
             }
         })
         .expect("failed to inspect the toolbar");
+    }
+
+    /// UI integration test: the custom-SVG toolbar glyphs (the preset
+    /// composite and the transfer-op icons) must live on the same
+    /// zoom axis as the `IconName` siblings, i.e. their bounds scale
+    /// with the window's rem size. Fixed-px sizing leaves them pinned
+    /// when the rem size doubles.
+    #[gpui::test]
+    fn toolbar_custom_icons_scale_with_the_rem_size(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(crate::options::AppOptions::default());
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+        let state = cx.new(|cx| {
+            AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "test".into(),
+                cx,
+            )
+        });
+        let store = cx.new(|_| {
+            SavedSessionStore::new(std::path::PathBuf::from(
+                "/tmp/cocomo-chrome-tests",
+            ))
+        });
+        let manager = cx.new(|_| GuiSessionManager::new(store));
+        let window = open_toolbar(cx, state.clone(), manager);
+
+        let default_rem = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let rem = window.rem_size();
+                let preset = window
+                    .find("toolbar_preset_icon:Differences only")
+                    .bounds()
+                    .size;
+                let op = window
+                    .find("toolbar_op_icon:icons/copy-right.svg")
+                    .bounds()
+                    .size;
+                // At the default rem size the 0.875rem glyphs measure
+                // exactly the legacy 14px.
+                assert_eq!(preset.width, px(14.));
+                assert_eq!(preset.height, px(14.));
+                assert_eq!(op.width, px(14.));
+                assert_eq!(op.height, px(14.));
+                rem
+            })
+            .expect("failed to measure the toolbar icons");
+
+        // Zooming the root font must scale the same glyph. The window root
+        // re-applies the theme font size as the rem size on every frame
+        // (overwriting any direct `set_rem_size`), so driving the theme is
+        // the production path (see
+        // `text_diff::detail_pane_geometry_scales_with_rem_size`).
+        cx.update(|cx| {
+            Theme::global_mut(cx).font_size = default_rem * 2.;
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let preset = window
+                .find("toolbar_preset_icon:Differences only")
+                .bounds()
+                .size;
+            let op = window
+                .find("toolbar_op_icon:icons/copy-right.svg")
+                .bounds()
+                .size;
+            assert_eq!(
+                preset.width,
+                px(28.),
+                "the preset glyph must scale with the rem size"
+            );
+            assert_eq!(
+                preset.height,
+                px(28.),
+                "the preset glyph must scale with the rem size"
+            );
+            assert_eq!(
+                op.width,
+                px(28.),
+                "the transfer-op glyph must scale with the rem size"
+            );
+            assert_eq!(
+                op.height,
+                px(28.),
+                "the transfer-op glyph must scale with the rem size"
+            );
+        })
+        .expect("failed to re-measure the toolbar icons after zooming");
     }
 }
