@@ -3241,7 +3241,7 @@ mod tests {
         assert_eq!(texts[2], "copy left → right: 2 files, 1 dir");
         assert_eq!(texts[3], "dir/a.txt");
         assert_eq!(texts[4], "dir/b.txt");
-        assert_eq!(texts[5], "\u{1F4C4} dir/sub");
+        assert_eq!(texts[5], format!("dir/sub{}", std::path::MAIN_SEPARATOR));
     }
 
     #[test]

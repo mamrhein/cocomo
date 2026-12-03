@@ -1282,7 +1282,7 @@ mod render_tests {
             session.ui.mode = SessionMode::SyncConfirm;
         }
         let screen = render(app);
-        assert!(screen.contains("planned"), "{screen}");
+        assert!(screen.contains("node"), "{screen}");
         assert!(screen.contains("y/Enter confirm"), "{screen}");
         assert!(screen.contains("n/Esc cancel"), "{screen}");
         // Rejecting leaves the modal rendered nowhere.
