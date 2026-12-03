@@ -44,7 +44,7 @@ use gpui::{
     },
     div, img,
     prelude::*,
-    px,
+    px, rems,
 };
 
 use crate::{
@@ -2058,8 +2058,8 @@ pub fn register_menu_handlers(cx: &mut App) {
                                 .title(format!("Patch — {patch_title}"))
                                 .child(
                                     div()
-                                        .w(px(760.))
-                                        .h(px(480.))
+                                        .w(rems(47.5))
+                                        .h(rems(30.))
                                         .overflow_hidden()
                                         .child(
                                             Diff::new(&state)
@@ -2151,8 +2151,8 @@ pub fn register_menu_handlers(cx: &mut App) {
                     .child(
                         div()
                             .id("help_contents_scroll")
-                            .w(px(600.))
-                            .max_h(px(520.))
+                            .w(rems(37.5))
+                            .max_h(rems(32.5))
                             .overflow_y_scroll()
                             .child(TextView::markdown(
                                 ElementId::Name("help_contents".into()),

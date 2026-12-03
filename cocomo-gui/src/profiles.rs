@@ -35,7 +35,7 @@ use gpui::{
     },
     div,
     prelude::*,
-    px,
+    rems,
 };
 
 use crate::log::{self, LogLevel};
@@ -569,7 +569,7 @@ impl Render for ProfilesBody {
                     // Test target for the rem-scaling regression test
                     // (issue #75); a no-op outside test-support builds.
                     .test_support()
-                    .max_h(px(192.))
+                    .max_h(rems(12.))
                     .overflow_y_scroll()
                     .pr_1()
                     .child(list),
@@ -610,8 +610,14 @@ impl Render for ProfilesBody {
 /// Open the Profiles dialog (Options menu).
 pub(crate) fn open_profiles_dialog(window: &mut Window, cx: &mut App) {
     let body = cx.new(|cx| ProfilesBody::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title("Profiles").w(px(560.)).child(body.clone())
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
+        dialog
+            .title("Profiles")
+            .w(rems(35.).to_pixels(window.rem_size()))
+            .child(body.clone())
     });
 }
 

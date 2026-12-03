@@ -5526,7 +5526,7 @@ pub(crate) fn open_report_dialog(
             .child(
                 div()
                     .id(ElementId::Name("report-preview".into()))
-                    .max_h(px(384.))
+                    .max_h(rems(24.))
                     .overflow_y_scroll()
                     .child(preview.clone()),
             )
@@ -5596,14 +5596,20 @@ pub(crate) fn open_text_rules_dialog(
     cx: &mut App,
 ) {
     let body = cx.new(|cx| TextRulesBody::new(session, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title("Session rules").w(px(480.)).child(
-            div()
-                .id(ElementId::Name("text_rules_scroll".into()))
-                .max_h(px(520.))
-                .overflow_y_scroll()
-                .child(body.clone()),
-        )
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
+        dialog
+            .title("Session rules")
+            .w(rems(30.).to_pixels(window.rem_size()))
+            .child(
+                div()
+                    .id(ElementId::Name("text_rules_scroll".into()))
+                    .max_h(rems(32.5))
+                    .overflow_y_scroll()
+                    .child(body.clone()),
+            )
     });
 }
 

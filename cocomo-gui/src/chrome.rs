@@ -33,7 +33,7 @@ use gpui::{
     },
     div, img,
     prelude::*,
-    px, rems,
+    rems,
 };
 
 use crate::{
@@ -806,7 +806,7 @@ pub(crate) fn open_folder_report_dialog(
             .child(
                 div()
                     .id(ElementId::Name("folder_report_preview".into()))
-                    .max_h(px(384.))
+                    .max_h(rems(24.))
                     .overflow_y_scroll()
                     .child(text.clone()),
             )
@@ -898,7 +898,7 @@ mod tests {
     use cocomo_lib::Endpoint;
     use gpui::{
         Bounds, TestAppContext, WindowBounds, WindowOptions, component::Theme,
-        test::TestWindowExt,
+        px, test::TestWindowExt,
     };
 
     use super::{toolbar_element, *};
