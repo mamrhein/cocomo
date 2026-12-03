@@ -1455,7 +1455,10 @@ impl FolderCompareView {
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("{label}: {count} nodes.")),
+                                .child(format!(
+                                    "{count} node{}",
+                                    if count > 1 { "s" } else { "" }
+                                )),
                         )
                         .child(
                             // Scroll container so large plans stay
@@ -2465,7 +2468,7 @@ struct SyncOpLine {
 /// block per action that actually occurs, in [`SYNC_ACTION_ORDER`],
 /// each opening with a totals line naming the op once (`copy left →
 /// right: 2 files, 1 dir`), followed by that group's item rows in plan
-/// order (`📄 ` prefixed for directories). The list is complete —
+/// order (path separator added for directories). The list is complete —
 /// every planned item keeps its own row, nothing is collapsed — and
 /// the delete groups lead, so the irreversible deletions are always
 /// the first rows the user reviews.
@@ -2493,7 +2496,7 @@ fn sync_op_summary_lines(items: &[TransferItem]) -> Vec<SyncOpLine> {
             group_summary: false,
             key: item.rel_path.clone(),
             text: if item.is_dir {
-                format!("\u{1F4C4} {}", item.rel_path)
+                format!("{}{}", item.rel_path, std::path::MAIN_SEPARATOR)
             } else {
                 item.rel_path.clone()
             },
@@ -2524,7 +2527,7 @@ fn sync_group_color(action: TransferAction, theme: &Theme) -> Hsla {
         TransferAction::DeleteLeft | TransferAction::DeleteRight => {
             theme.danger
         }
-        _ => theme.foreground,
+        _ => theme.success_foreground,
     }
 }
 

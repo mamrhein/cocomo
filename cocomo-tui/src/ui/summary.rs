@@ -80,8 +80,15 @@ pub(super) fn change_summary(
             theme.transfer_action_style(action),
         )));
         lines.extend(group.iter().map(|item| {
-            let dir = if item.is_dir { "\u{1F4C4} " } else { "" };
-            Line::from(format!("  {dir}{}", item.rel_path))
+            if item.is_dir {
+                Line::from(format!(
+                    "  {}{}",
+                    item.rel_path,
+                    std::path::MAIN_SEPARATOR
+                ))
+            } else {
+                Line::from(format!("  {}", item.rel_path))
+            }
         }));
     }
     lines

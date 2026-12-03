@@ -84,10 +84,10 @@ pub(super) fn SyncConfirmModal(
             let result = dir.pending_sync.as_ref()?;
             let count = result.planned_count();
             let mut lines = vec![Line::from(format!(
-                "{}: {} transfer{} planned.",
+                "{}: {} node{}.",
                 dir.sync_operation.label(),
                 count,
-                if count == 1 { "" } else { "s" }
+                if count > 1 { "s" } else { "" }
             ))];
             // Name clashes are excluded from the plan; show them here so
             // the approval covers what will *not* happen, too.
