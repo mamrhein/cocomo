@@ -11,8 +11,9 @@
 //!
 //! Mirrors the GUI's `open_folder_info_dialog` and `open_info_dialog`: a
 //! read-only dialog listing the compared pair's display paths plus, for a
-//! folder session, the status counts over the entries the filters show
-//! ([`SessionView::visible_summary`]), the shown status groups, the hidden
+//! folder session, the status counts over the rows the tree currently
+//! shows ([`SessionView::visible_summary`], so collapsed subtrees are
+//! excluded), the shown status groups, the hidden
 //! items state and the active name filter; for a text session the line
 //! counts and the difference statistics derived from the merged rows.
 //! `Enter` and `Esc` close it.

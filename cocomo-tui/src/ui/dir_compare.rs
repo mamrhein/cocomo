@@ -34,7 +34,7 @@ use crate::{
         set_active_mode, set_mode_buffer, submit_command, submit_search,
     },
     keys::{self, KeyScope},
-    state::{APP_STATE, SessionMode, StatusFilter},
+    state::{APP_STATE, SessionMode, StatusFilter, StatusSummary},
 };
 
 /// Directory comparison view using ratatui-kit's `Table` component.
@@ -120,8 +120,14 @@ pub(super) fn DirCompareView(
             Some(s) => dir_rows(&s.visible_rows(), &theme),
             None => Vec::new(),
         },
-        rows_key,
+        rows_key.clone(),
     );
+
+    // Status bar summary: counts over the visible rows only, so the line
+    // reacts to expand/collapse. Memoized on the same key as the table
+    // rows, keeping the tree walk out of the busy-spinner re-renders.
+    let status_summary: Option<StatusSummary> =
+        hooks.use_memo(|| session.and_then(|s| s.visible_summary()), rows_key);
 
     let Some(session) = session else {
         drop(app);
@@ -147,13 +153,10 @@ pub(super) fn DirCompareView(
 
     // Extract data needed after dropping the app handle (for status bar and
     // element! rendering). All session references below use these locals.
-    let comparison_stats = dir.comparison.as_ref().map(|c| {
+    let comparison_stats = status_summary.map(|s| {
         format!(
             "Total: {}  Same: {}  Diff: {}  Orphans: {}",
-            c.total(),
-            c.same_count(),
-            c.different_count(),
-            c.orphan_count(),
+            s.total, s.same, s.different, s.orphans,
         )
     });
     let comparison_is_none = dir.comparison.is_none();

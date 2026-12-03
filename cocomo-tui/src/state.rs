@@ -969,8 +969,9 @@ impl DirView {
 
 /// Per-status entry counts for the session info modal.
 ///
-/// Mirrors the GUI's `StatusSummary`: the counts are taken over the
-/// entries the display and name filters show, split by kind (file vs.
+/// Mirrors the GUI's `StatusSummary`: the counts are taken over the rows
+/// the tree currently shows (filters applied, collapsed subtrees
+/// excluded), split by kind (file vs.
 /// directory) and by summary bucket (see
 /// [`DirEntryStatus::summary_bucket`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1424,51 +1425,31 @@ impl SessionView {
         true
     }
 
-    /// Per-status counts over all entries the display and name filters
-    /// show, or `None` while no comparison is loaded.
+    /// Per-status counts over the rows [`Self::visible_rows`] currently
+    /// produces, or `None` while no comparison is loaded.
     ///
-    /// Unlike [`Self::visible_rows`] this walks collapsed subtrees too, so
-    /// the info modal reports the whole filtered comparison rather than
-    /// only the rows the user happens to have expanded. A directory
-    /// excluded by a filter drops its whole subtree, exactly as in the
-    /// tree view.
+    /// Children of collapsed directories are not counted, so the numbers
+    /// match the rows the tree actually shows (like the GUI's
+    /// `AppState::visible_summary`). A directory excluded by a filter
+    /// drops its whole subtree, exactly as in the tree view.
     pub fn visible_summary(&self) -> Option<StatusSummary> {
         let dir = self.dir()?;
-        let comparison = dir.comparison.as_ref()?;
+        dir.comparison.as_ref()?;
         let mut summary = StatusSummary::default();
-        self.collect_summary(&comparison.entries, dir, &mut summary);
-        Some(summary)
-    }
-
-    /// Recursively add the visible entries of one comparison level to
-    /// `summary`.
-    fn collect_summary(
-        &self,
-        entries: &[DirEntry],
-        dir: &DirView,
-        summary: &mut StatusSummary,
-    ) {
-        for entry in entries {
-            if !self.entry_visible(dir, entry) {
-                continue;
-            }
+        for row in self.visible_rows() {
             summary.total += 1;
-            if entry.left.as_ref().is_some_and(|l| l.is_dir)
-                || entry.right.as_ref().is_some_and(|r| r.is_dir)
-            {
+            if row.is_dir {
                 summary.dirs += 1;
             } else {
                 summary.files += 1;
             }
-            match entry.status.summary_bucket() {
+            match row.entry.status.summary_bucket() {
                 SummaryBucket::Same => summary.same += 1,
                 SummaryBucket::Different => summary.different += 1,
                 SummaryBucket::Orphan => summary.orphans += 1,
             }
-            if let Some(sub) = entry.sub_entries.as_deref() {
-                self.collect_summary(&sub.entries, dir, summary);
-            }
         }
+        Some(summary)
     }
 
     /// The row under the table selection, `None` when nothing is selected
@@ -2213,7 +2194,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_summary_counts_the_whole_tree_not_just_expanded_rows() {
+    fn visible_summary_counts_only_visible_rows() {
         let mut session = dir_session();
         let sub = comparison(&[
             ("same.txt", DirEntryStatus::Equal),
@@ -2234,9 +2215,24 @@ mod tests {
             ],
             ..Default::default()
         }));
-        // `sub` is collapsed: the tree shows one row, the summary counts
-        // the whole subtree.
+        // `sub` is collapsed: the summary counts only the two visible rows.
         assert_eq!(session.visible_rows().len(), 2);
+        assert_eq!(
+            session.visible_summary().unwrap(),
+            StatusSummary {
+                total: 2,
+                dirs: 1,
+                files: 1,
+                same: 0,
+                different: 1,
+                orphans: 1,
+            }
+        );
+
+        // Expanding `sub` brings its two children into the visible rows,
+        // so the summary grows with them.
+        session.dir_mut().unwrap().expanded.insert("sub".into());
+        assert_eq!(session.visible_rows().len(), 4);
         assert_eq!(
             session.visible_summary().unwrap(),
             StatusSummary {
