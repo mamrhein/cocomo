@@ -40,6 +40,7 @@ use gpui::{
     },
     div,
     prelude::*,
+    rems,
 };
 
 use crate::{
@@ -1467,7 +1468,7 @@ impl FolderCompareView {
                             div()
                                 .id("sync_op_summary")
                                 .w_full()
-                                .max_h(gpui::px(320.))
+                                .max_h(rems(20.))
                                 .overflow_y_scroll()
                                 .child(v_flex().gap_1().children(
                                     lines.iter().map(|line| {
@@ -2762,7 +2763,7 @@ impl Render for FilterEditorBody {
                 .gap_2()
                 .child(
                     div()
-                        .w(gpui::px(56.))
+                        .w(rems(3.5))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(kind),
@@ -2852,10 +2853,13 @@ pub(crate) fn open_filter_editor_dialog(
     cx: &mut App,
 ) {
     let body = cx.new(|cx| FilterEditorBody::new(state, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
         dialog
             .title("Filter rules")
-            .w(gpui::px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .child(body.clone())
     });
 }
@@ -3086,10 +3090,13 @@ pub(crate) fn open_folder_rules_dialog(
     cx: &mut App,
 ) {
     let body = cx.new(|cx| FolderRulesBody::new(state, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
         dialog
             .title("Session rules")
-            .w(gpui::px(460.))
+            .w(rems(28.75).to_pixels(window.rem_size()))
             .child(body.clone())
     });
 }

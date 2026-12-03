@@ -30,6 +30,7 @@ use gpui::{
     },
     div,
     prelude::*,
+    rems,
 };
 
 /// The kind of view a file format routes to.
@@ -422,10 +423,13 @@ impl FileFormatsBody {
 /// Open the "File formats" management dialog (Options menu).
 pub(crate) fn open_file_formats_dialog(window: &mut Window, cx: &mut App) {
     let body = cx.new(|cx| FileFormatsBody::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
         dialog
             .title("File formats")
-            .w(gpui::px(620.))
+            .w(rems(38.75).to_pixels(window.rem_size()))
             .child(body.clone())
     });
 }
