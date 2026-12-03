@@ -681,6 +681,9 @@ impl TableDelegate for FolderTableDelegate {
         // Only paint a background when selected. The table applies this
         // style *after* its own stripe background, so setting a
         // background unconditionally would erase the zebra stripes.
+        // Hover feedback is not painted here: the framework's own row
+        // `.hover()` paints the muted `table_hover` fill and skips it
+        // while the row is selected (issue #57).
         div()
             .id(ElementId::from(path))
             .when(is_selected, |this| this.bg(cx.theme().list_active))
@@ -968,7 +971,7 @@ fn merge_glyph(
 /// test in one place: hover is subtle pointer feedback and must be a
 /// muted token, distinct from the accent and the selection fill.
 pub(crate) fn row_hover_fill(theme: &Theme) -> Hsla {
-    theme.accent
+    theme.list_hover
 }
 
 /// One clickable column header, driving [`AppState::set_sort`].
