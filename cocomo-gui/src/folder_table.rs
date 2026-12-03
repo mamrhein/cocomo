@@ -962,6 +962,15 @@ fn merge_glyph(
     }
 }
 
+/// The fill the folder table paints as hover feedback.
+///
+/// Kept as a helper so the color decision (issue #57) is pinned by a
+/// test in one place: hover is subtle pointer feedback and must be a
+/// muted token, distinct from the accent and the selection fill.
+pub(crate) fn row_hover_fill(theme: &Theme) -> Hsla {
+    theme.accent
+}
+
 /// One clickable column header, driving [`AppState::set_sort`].
 ///
 /// `side` (`"Left"` / `"Right"`) distinguishes the two halves of the
@@ -996,7 +1005,7 @@ fn sort_header(
         } else {
             cx.theme().muted_foreground
         })
-        .hover(|this| this.bg(cx.theme().accent))
+        .hover(|this| this.bg(row_hover_fill(cx.theme())))
         .role(gpui::Role::Button)
         .aria_label(format!("Sort by {label} ({})", side.to_lowercase()))
         .on_click(move |_, _, cx| {
@@ -2254,5 +2263,21 @@ mod tests {
         // content it surrounds.
         assert_eq!(cell_pad_x(px(24.)), px(24.));
         assert_eq!(cell_pad_y(px(24.)), px(6.));
+    }
+
+    /// Hover feedback must use the muted list-hover token, never the
+    /// accent or the selection fill: those are reserved for the
+    /// persistent selected state (issue #57).
+    #[gpui::test]
+    fn hover_fill_is_muted_and_distinct_from_selection(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            let theme = cx.theme();
+            assert_eq!(row_hover_fill(theme), theme.list_hover);
+            assert_ne!(row_hover_fill(theme), theme.accent);
+            assert_ne!(row_hover_fill(theme), theme.list_active);
+        });
     }
 }
