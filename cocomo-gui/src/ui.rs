@@ -4099,4 +4099,123 @@ mod tests {
         })
         .expect("failed to open the sync confirmation dialog");
     }
+
+    /// Regression for issue #75: the Profiles dialog must size itself
+    /// in rem, so its geometry scales with the theme's root font size
+    /// like the Options dialog does. Doubling the font size must
+    /// double the dialog box (560 px → 1120 px); fixed-px geometry
+    /// stays put and fails the assertion.
+    #[gpui::test]
+    fn profiles_dialog_geometry_scales_with_the_rem_size(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{
+            Bounds, WindowBounds, WindowOptions, px, test::TestWindowExt,
+        };
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            // The view reads the options global when it renders.
+            cx.set_global(crate::options::AppOptions::default());
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+
+        // The dialog body reads the default profile store on creation.
+        // A valid env master key keeps the test off the user's real
+        // config: without one, the resolver would generate a key and
+        // persist it. Nextest runs each test in its own process, so
+        // the env write cannot race a sibling test.
+        unsafe {
+            std::env::set_var(
+                cocomo_lib::profile::MASTER_KEY_ENV,
+                "aa".repeat(32),
+            );
+        }
+
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "profiles-rem".into(),
+                cx,
+            );
+            // A seeded comparison keeps `FolderCompareView::new` from
+            // auto-loading one over the tokio bridge.
+            state.set_comparison_for_test(cocomo_lib::DirComparison {
+                entries: Vec::new(),
+                counts: Default::default(),
+                errors: Vec::new(),
+            });
+            state
+        });
+        let store = cx.new(|_| {
+            SavedSessionStore::new(std::path::PathBuf::from(
+                "/tmp/cocomo-ui-tests",
+            ))
+        });
+        let manager = cx.new(|_| GuiSessionManager::new(store));
+        let (window, _view) = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(
+                        Bounds::maximized(None, cx),
+                    )),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|cx| {
+                        FolderCompareView::new(
+                            state.clone(),
+                            manager.clone(),
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("failed to open the test window")
+        });
+
+        // Open the dialog the way the Options menu does and measure
+        // its geometry at the default 16 px rem base.
+        let (list_at_default, box_at_default) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                crate::profiles::open_profiles_dialog(window, cx);
+                window.render_frame(cx);
+                (
+                    window.find("profiles-list").bounds().size.width,
+                    window.find("surface").bounds().size.width,
+                )
+            })
+            .expect("failed to open the profiles dialog");
+
+        // Zoom by doubling the theme font size; the component root
+        // re-applies it as the window's rem size on every frame (a
+        // direct `set_rem_size` would be overwritten, cf.
+        // `text_diff::detail_pane_geometry_scales_with_rem_size`).
+        cx.update(|cx| {
+            Theme::global_mut(cx).font_size = px(32.);
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let list_zoomed = window.find("profiles-list").bounds().size.width;
+            let box_zoomed = window.find("surface").bounds().size.width;
+            // The dialog box doubles within a few px (the 1 px border
+            // does not scale); a fixed-px dialog stays where it was.
+            assert!(
+                (box_zoomed - box_at_default * 2.).abs() <= px(4.),
+                "doubling the rem base resized the dialog from \
+                 {box_at_default:?} to {box_zoomed:?}, not to twice the \
+                 default; the dialog width is not rem-based",
+            );
+            assert!(
+                list_zoomed > list_at_default * 2. - px(16.),
+                "doubling the rem base only grew the profiles list from \
+                 {list_at_default:?} to {list_zoomed:?}; the list must scale \
+                 with the dialog",
+            );
+        })
+        .expect("failed to re-measure the profiles dialog");
+    }
 }

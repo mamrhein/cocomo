@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use cocomo_lib::{Profile, ProfileStore, ProviderType};
 use gpui::{
     App, ClickEvent, Context, ElementId, Entity, IntoElement, Render,
-    SharedString, Window,
+    SharedString, TestSupportExt as _, Window,
     component::{
         ActiveTheme, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -566,6 +566,9 @@ impl Render for ProfilesBody {
             .child(
                 div()
                     .id("profiles-list")
+                    // Test target for the rem-scaling regression test
+                    // (issue #75); a no-op outside test-support builds.
+                    .test_support()
                     .max_h(px(192.))
                     .overflow_y_scroll()
                     .pr_1()
