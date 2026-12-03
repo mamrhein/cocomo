@@ -1455,10 +1455,7 @@ impl FolderCompareView {
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "{label}: {count} transfers planned. \
-                                     This cannot be undone."
-                                )),
+                                .child(format!("{label}: {count} nodes.")),
                         )
                         .child(
                             // Scroll container so large plans stay
