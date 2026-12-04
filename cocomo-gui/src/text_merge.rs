@@ -62,6 +62,7 @@ use gpui::{
 };
 
 use crate::{
+    color::NO_FILL,
     log::{self, LogLevel},
     menus::{ReloadCompare, ToggleMergeAncestor, ToggleWordWrap},
     session_manager::GuiSessionManager,
@@ -1785,7 +1786,7 @@ impl BarColors {
 
     fn for_kind(&self, kind: MergeKind) -> Hsla {
         match kind {
-            MergeKind::Same => gpui::hsla(0., 0., 0., 0.),
+            MergeKind::Same => NO_FILL,
             MergeKind::LeftChanged => self.left,
             MergeKind::RightChanged => self.right,
             MergeKind::BothSame => self.both,
@@ -2117,7 +2118,7 @@ impl Render for MergeView {
             .overflow_hidden()
             .children(snap.contributions.iter().map(|seg| {
                 let color = match seg.fill {
-                    OutputFill::Same => gpui::hsla(0., 0., 0., 0.),
+                    OutputFill::Same => NO_FILL,
                     OutputFill::Left => theme.info,
                     OutputFill::Right => theme.primary,
                     OutputFill::Ancestor => muted_fg,
