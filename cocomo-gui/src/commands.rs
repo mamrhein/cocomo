@@ -561,7 +561,7 @@ pub fn all_commands() -> Vec<CommandSpec> {
             default_binding: None,
             action: Some(action::<IsolateSelection>),
         },
-        // File: reconcile, to-folder, sync, and step commands
+        // File: reconcile, to-folder, and step commands
         CommandSpec {
             id: "file.copy_right",
             label: "Copy to right",
@@ -642,41 +642,6 @@ pub fn all_commands() -> Vec<CommandSpec> {
             action: Some(action::<MoveToFolder>),
         },
         CommandSpec {
-            id: "file.sync_update_right",
-            label: "Synchronize: update right",
-            category: "File",
-            default_binding: None,
-            action: Some(action::<SyncUpdateRight>),
-        },
-        CommandSpec {
-            id: "file.sync_update_left",
-            label: "Synchronize: update left",
-            category: "File",
-            default_binding: None,
-            action: Some(action::<SyncUpdateLeft>),
-        },
-        CommandSpec {
-            id: "file.sync_update_both",
-            label: "Synchronize: update both",
-            category: "File",
-            default_binding: None,
-            action: Some(action::<SyncUpdateBoth>),
-        },
-        CommandSpec {
-            id: "file.sync_mirror_right",
-            label: "Synchronize: mirror to right",
-            category: "File",
-            default_binding: None,
-            action: Some(action::<SyncMirrorRight>),
-        },
-        CommandSpec {
-            id: "file.sync_mirror_left",
-            label: "Synchronize: mirror to left",
-            category: "File",
-            default_binding: None,
-            action: Some(action::<SyncMirrorLeft>),
-        },
-        CommandSpec {
             id: "file.copy_file_right_next",
             label: "Copy file to right and open next",
             category: "File",
@@ -703,6 +668,44 @@ pub fn all_commands() -> Vec<CommandSpec> {
             category: "File",
             default_binding: None,
             action: Some(action::<CopySectionLeft>),
+        },
+        // Sync: whole-comparison sync runs; the Options-list category
+        // provides the context, so the labels state only the verb and
+        // the scope.
+        CommandSpec {
+            id: "file.sync_update_right",
+            label: "Update right",
+            category: "Sync",
+            default_binding: None,
+            action: Some(action::<SyncUpdateRight>),
+        },
+        CommandSpec {
+            id: "file.sync_update_left",
+            label: "Update left",
+            category: "Sync",
+            default_binding: None,
+            action: Some(action::<SyncUpdateLeft>),
+        },
+        CommandSpec {
+            id: "file.sync_update_both",
+            label: "Update both",
+            category: "Sync",
+            default_binding: None,
+            action: Some(action::<SyncUpdateBoth>),
+        },
+        CommandSpec {
+            id: "file.sync_mirror_right",
+            label: "Mirror to right",
+            category: "Sync",
+            default_binding: None,
+            action: Some(action::<SyncMirrorRight>),
+        },
+        CommandSpec {
+            id: "file.sync_mirror_left",
+            label: "Mirror to left",
+            category: "Sync",
+            default_binding: None,
+            action: Some(action::<SyncMirrorLeft>),
         },
         CommandSpec {
             id: "merge.take_left",
@@ -1164,6 +1167,16 @@ pub fn all_commands() -> Vec<CommandSpec> {
 /// Look up a command by its persisted id.
 pub fn find_command(id: &str) -> Option<CommandSpec> {
     all_commands().into_iter().find(|spec| spec.id == id)
+}
+
+/// The registry label of the command with this id.
+///
+/// Menu-bar items read their label from here so the Options list and
+/// the menus cannot drift apart. An unknown id falls back to the id
+/// itself, so a typo surfaces as a raw id in the menu rather than a
+/// panic in the UI.
+pub fn command_label(id: &'static str) -> &'static str {
+    find_command(id).map_or(id, |spec| spec.label)
 }
 
 /// The view-scoped bindings that used to be registered by the views

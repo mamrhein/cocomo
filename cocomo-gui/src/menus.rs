@@ -49,6 +49,7 @@ use gpui::{
 
 use crate::{
     color::Side,
+    commands::command_label,
     log::{self, LogLevel, LogPaneOpen},
     session_manager::GuiSessionManager,
     state::StatusFilter,
@@ -609,12 +610,18 @@ fn build_app_menus(
                         "Copy",
                         items([
                             show(hidden, "file.copy_right", || {
-                                MenuItem::action("Left to right", CopyToRight)
-                                    .disabled(!state.can_copy_right)
+                                MenuItem::action(
+                                    command_label("file.copy_right"),
+                                    CopyToRight,
+                                )
+                                .disabled(!state.can_copy_right)
                             }),
                             show(hidden, "file.copy_left", || {
-                                MenuItem::action("Right to left", CopyToLeft)
-                                    .disabled(!state.can_copy_left)
+                                MenuItem::action(
+                                    command_label("file.copy_left"),
+                                    CopyToLeft,
+                                )
+                                .disabled(!state.can_copy_left)
                             }),
                         ]),
                     ),
@@ -622,12 +629,18 @@ fn build_app_menus(
                         "Move",
                         items([
                             show(hidden, "file.move_right", || {
-                                MenuItem::action("Left to right", MoveToRight)
-                                    .disabled(!state.can_move_right)
+                                MenuItem::action(
+                                    command_label("file.move_right"),
+                                    MoveToRight,
+                                )
+                                .disabled(!state.can_move_right)
                             }),
                             show(hidden, "file.move_left", || {
-                                MenuItem::action("Right to left", MoveToLeft)
-                                    .disabled(!state.can_move_left)
+                                MenuItem::action(
+                                    command_label("file.move_left"),
+                                    MoveToLeft,
+                                )
+                                .disabled(!state.can_move_left)
                             }),
                         ]),
                     ),
@@ -635,19 +648,28 @@ fn build_app_menus(
                         "Delete",
                         items([
                             show(hidden, "file.delete_left", || {
-                                MenuItem::action("Left", DeleteLeftSide)
-                                    .disabled(!state.can_delete_left)
+                                MenuItem::action(
+                                    command_label("file.delete_left"),
+                                    DeleteLeftSide,
+                                )
+                                .disabled(!state.can_delete_left)
                             }),
                             show(hidden, "file.delete_right", || {
-                                MenuItem::action("Right", DeleteRightSide)
-                                    .disabled(!state.can_delete_right)
+                                MenuItem::action(
+                                    command_label("file.delete_right"),
+                                    DeleteRightSide,
+                                )
+                                .disabled(!state.can_delete_right)
                             }),
                             show(hidden, "file.delete_both", || {
-                                MenuItem::action("Both", DeleteBothSide)
-                                    .disabled(
-                                        !(state.can_delete_left
-                                            && state.can_delete_right),
-                                    )
+                                MenuItem::action(
+                                    command_label("file.delete_both"),
+                                    DeleteBothSide,
+                                )
+                                .disabled(
+                                    !(state.can_delete_left
+                                        && state.can_delete_right),
+                                )
                             }),
                         ]),
                     ),
@@ -894,43 +916,48 @@ fn build_app_menus(
     }
 
     // Sync: whole-comparison sync runs; each confirms first because
-    // mirror deletes the target side's extras. Labels state the
-    // direction of the transfer (matching the Copy and Move submenus),
-    // so "Left to right" updates or mirrors the right side from the
-    // left one. The menu hides itself entirely when every sync command
-    // is hidden, keeping an empty entry off the bar.
+    // mirror deletes the target side's extras. The items carry the
+    // registry labels ("Update left", "Mirror to right", …) so the
+    // menu and the Options list cannot drift apart. The menu hides
+    // itself entirely when every sync command is hidden, keeping an
+    // empty entry off the bar.
     if state.is_folder {
         let sync_items = items([
-            submenu(
-                "Update",
-                items([
-                    show(hidden, "file.sync_update_left", || {
-                        MenuItem::action("Right to left", SyncUpdateLeft)
-                            .disabled(!state.can_sync)
-                    }),
-                    show(hidden, "file.sync_update_right", || {
-                        MenuItem::action("Left to right", SyncUpdateRight)
-                            .disabled(!state.can_sync)
-                    }),
-                    show(hidden, "file.sync_update_both", || {
-                        MenuItem::action("Both", SyncUpdateBoth)
-                            .disabled(!state.can_sync)
-                    }),
-                ]),
-            ),
-            submenu(
-                "Mirror",
-                items([
-                    show(hidden, "file.sync_mirror_left", || {
-                        MenuItem::action("Right to left", SyncMirrorLeft)
-                            .disabled(!state.can_sync)
-                    }),
-                    show(hidden, "file.sync_mirror_right", || {
-                        MenuItem::action("Left to right", SyncMirrorRight)
-                            .disabled(!state.can_sync)
-                    }),
-                ]),
-            ),
+            show(hidden, "file.sync_update_left", || {
+                MenuItem::action(
+                    command_label("file.sync_update_left"),
+                    SyncUpdateLeft,
+                )
+                .disabled(!state.can_sync)
+            }),
+            show(hidden, "file.sync_update_right", || {
+                MenuItem::action(
+                    command_label("file.sync_update_right"),
+                    SyncUpdateRight,
+                )
+                .disabled(!state.can_sync)
+            }),
+            show(hidden, "file.sync_update_both", || {
+                MenuItem::action(
+                    command_label("file.sync_update_both"),
+                    SyncUpdateBoth,
+                )
+                .disabled(!state.can_sync)
+            }),
+            show(hidden, "file.sync_mirror_left", || {
+                MenuItem::action(
+                    command_label("file.sync_mirror_left"),
+                    SyncMirrorLeft,
+                )
+                .disabled(!state.can_sync)
+            }),
+            show(hidden, "file.sync_mirror_right", || {
+                MenuItem::action(
+                    command_label("file.sync_mirror_right"),
+                    SyncMirrorRight,
+                )
+                .disabled(!state.can_sync)
+            }),
         ]);
         if !sync_items.is_empty() {
             menus.push(Menu::new("Sync").items(sync_items));
@@ -2547,12 +2574,112 @@ mod tests {
         );
     }
 
-    /// A folder tab gains the Sync menu between Edit and Search, and its
-    /// Update and Mirror submenus state the transfer direction in their
-    /// labels (matching the Copy and Move submenus) instead of a bare
-    /// side name.
+    /// Every transfer command's menu-bar label must equal its registry
+    /// label: the registry is the single source of truth, so the Options
+    /// list and the menus cannot drift apart.
     #[test]
-    fn folder_tab_inserts_the_sync_menu_with_direction_labels() {
+    fn transfer_menu_labels_match_the_registry_labels() {
+        let menus = build_app_menus(
+            MenuState {
+                is_folder: true,
+                can_copy_left: true,
+                can_copy_right: true,
+                can_move_left: true,
+                can_move_right: true,
+                can_delete_left: true,
+                can_delete_right: true,
+                has_selection: true,
+                can_sync: true,
+                ..MenuState::empty()
+            },
+            &HashSet::new(),
+        );
+        let registry_label = |id: &str| -> &'static str {
+            crate::commands::find_command(id)
+                .expect("transfer command must be registered")
+                .label
+        };
+        let file = menus
+            .iter()
+            .find(|m| m.name == "File")
+            .expect("no File menu");
+        let submenu_labels = |title: &str| -> Vec<String> {
+            file.items
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Submenu(menu) if menu.name == title => Some(
+                        menu.items
+                            .iter()
+                            .filter_map(|item| match item {
+                                MenuItem::Action { name, .. } => {
+                                    Some(name.to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("File menu misses the {title} submenu")
+                })
+        };
+        assert_eq!(
+            submenu_labels("Copy"),
+            [
+                registry_label("file.copy_right"),
+                registry_label("file.copy_left"),
+            ],
+            "the Copy submenu must carry the registry labels"
+        );
+        assert_eq!(
+            submenu_labels("Move"),
+            [
+                registry_label("file.move_right"),
+                registry_label("file.move_left"),
+            ],
+            "the Move submenu must carry the registry labels"
+        );
+        assert_eq!(
+            submenu_labels("Delete"),
+            [
+                registry_label("file.delete_left"),
+                registry_label("file.delete_right"),
+                registry_label("file.delete_both"),
+            ],
+            "the Delete submenu must carry the registry labels"
+        );
+        let sync = menus
+            .iter()
+            .find(|m| m.name == "Sync")
+            .expect("no Sync menu");
+        let sync_labels: Vec<String> = sync
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sync_labels,
+            [
+                registry_label("file.sync_update_left"),
+                registry_label("file.sync_update_right"),
+                registry_label("file.sync_update_both"),
+                registry_label("file.sync_mirror_left"),
+                registry_label("file.sync_mirror_right"),
+            ],
+            "the Sync menu must carry the registry labels"
+        );
+    }
+
+    /// A folder tab gains the Sync menu between Edit and Search, and
+    /// the menu is flat: its five items carry the sync commands'
+    /// registry labels instead of the removed Update and Mirror
+    /// submenus.
+    #[test]
+    fn folder_tab_inserts_the_sync_menu_with_registry_labels() {
         let menus = build_app_menus(
             MenuState {
                 is_folder: true,
@@ -2574,34 +2701,29 @@ mod tests {
             .iter()
             .find(|m| m.name == "Sync")
             .expect("no Sync menu");
-        let labels = |title: &str| -> Vec<String> {
-            sync.items
-                .iter()
-                .find_map(|item| match item {
-                    MenuItem::Submenu(menu) if menu.name == title => Some(
-                        menu.items
-                            .iter()
-                            .filter_map(|item| match item {
-                                MenuItem::Action { name, .. } => {
-                                    Some(name.to_string())
-                                }
-                                _ => None,
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("Sync menu misses {title} submenu"))
-        };
+        let labels: Vec<String> = sync
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            labels("Update"),
-            ["Right to left", "Left to right", "Both"],
-            "Update submenu must carry the direction labels"
+            labels,
+            [
+                "Update left",
+                "Update right",
+                "Update both",
+                "Mirror to left",
+                "Mirror to right",
+            ],
+            "the Sync menu must be flat and carry the registry labels"
         );
         assert_eq!(
-            labels("Mirror"),
-            ["Right to left", "Left to right"],
-            "Mirror submenu must carry the direction labels"
+            sync.items.len(),
+            labels.len(),
+            "the Sync menu must not carry separators or submenus"
         );
     }
 
