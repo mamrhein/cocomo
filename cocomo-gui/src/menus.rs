@@ -435,7 +435,7 @@ fn build_app_menus(
     let sessions = Menu::new("Sessions").items(groups(vec![
         items([
             show(hidden, "session.new_compare", || {
-                MenuItem::action("New compare…", NewCompare)
+                MenuItem::action("New compare", NewCompare)
             }),
             show(hidden, "session.open", || {
                 MenuItem::action("Open session…", OpenSession)
@@ -444,8 +444,7 @@ fn build_app_menus(
         // The save group needs a live session; Home has none.
         items([
             show(hidden, "session.save", || {
-                MenuItem::action("Save session…", SaveSession)
-                    .disabled(is_home)
+                MenuItem::action("Save session", SaveSession).disabled(is_home)
             }),
             show(hidden, "session.save_as", || {
                 MenuItem::action("Save session as…", SaveSessionAs)
@@ -506,7 +505,7 @@ fn build_app_menus(
             // the ancestor stays empty until three-file merges arrive
             // from the Home card.
             show(hidden, "session.merge", || {
-                MenuItem::action("Merge files…", MergeFiles)
+                MenuItem::action("Merge files", MergeFiles)
                     .disabled(!state.can_merge)
             }),
             // The parent link exists only for text tabs opened out of a
@@ -3093,7 +3092,7 @@ mod tests {
         );
     }
 
-    /// Merge files… with a shared file selected in the folder tree
+    /// Merge files with a shared file selected in the folder tree
     /// opens a two-way text merge tab over that file pair.
     #[gpui::test]
     fn merge_files_opens_a_merge_tab_for_the_folder_selection(
@@ -3133,7 +3132,7 @@ mod tests {
         assert_eq!(
             session_type,
             Some(cocomo_lib::SessionType::TextMerge),
-            "Merge files… must open a merge tab over the selection"
+            "Merge files must open a merge tab over the selection"
         );
     }
 }

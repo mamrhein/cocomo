@@ -138,7 +138,7 @@ pub fn all_commands() -> Vec<CommandSpec> {
         // Session
         CommandSpec {
             id: "session.new_compare",
-            label: "New compare…",
+            label: "New compare",
             category: "Session",
             default_binding: Some("cmd-n"),
             action: Some(action::<NewCompare>),
@@ -229,7 +229,7 @@ pub fn all_commands() -> Vec<CommandSpec> {
         },
         CommandSpec {
             id: "session.merge",
-            label: "Merge files…",
+            label: "Merge files",
             category: "Session",
             default_binding: None,
             action: Some(action::<MergeFiles>),
@@ -294,14 +294,14 @@ pub fn all_commands() -> Vec<CommandSpec> {
         },
         CommandSpec {
             id: "session.save_workspace",
-            label: "Save workspace…",
+            label: "Save workspace",
             category: "Session",
             default_binding: None,
             action: Some(action::<SaveWorkspace>),
         },
         CommandSpec {
             id: "session.restore_workspace",
-            label: "Restore workspace…",
+            label: "Restore workspace",
             category: "Session",
             default_binding: None,
             action: Some(action::<RestoreWorkspace>),
