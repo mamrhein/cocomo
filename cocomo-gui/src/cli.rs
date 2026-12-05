@@ -167,6 +167,8 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -359,5 +361,53 @@ mod tests {
             err.to_string().contains("both must be files"),
             "error should explain the expected types: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_endpoint_times_out() {
+        // FTP resolution needs credentials to reach the network stage:
+        // without them startup fails on authentication before any I/O,
+        // so the unbounded metadata await is never exercised.
+        temp_env::async_with_vars(
+            [
+                ("COCOMO_FTP_USER", Some("tester")),
+                ("COCOMO_FTP_PASSWORD", Some("secret")),
+            ],
+            async {
+                // A listener that never accepts: the kernel completes the
+                // TCP handshake from the backlog, but the server never
+                // sends its greeting, so the metadata await stalls.
+                let listener =
+                    std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let cli = Cli::try_parse_from([
+                    "cocomo-gui",
+                    &format!("ftp://127.0.0.1:{port}/pub"),
+                ])
+                .unwrap();
+
+                // The guard turns the unbounded hang into a visible test
+                // failure: the resolution must return its own bounded
+                // timeout error before the guard elapses.
+                let guard = Duration::from_secs(5);
+                let resolved =
+                    tokio::time::timeout(guard, cli.startup()).await;
+                match resolved {
+                    Ok(Ok(_)) => {
+                        panic!("a stalled endpoint must not resolve");
+                    }
+                    Ok(Err(err)) => {
+                        assert!(
+                            err.to_string().contains("timed out"),
+                            "error should report the timeout: {err}"
+                        );
+                    }
+                    Err(_elapsed) => {
+                        panic!("resolution is unbounded: the guard elapsed");
+                    }
+                }
+            },
+        )
+        .await;
     }
 }
