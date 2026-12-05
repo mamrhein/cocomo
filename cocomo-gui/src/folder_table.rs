@@ -27,8 +27,8 @@
 
 use cocomo_lib::{DirEntry, DirEntryStatus, Endpoint};
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, Entity, ExternalPaths, Font,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    AnyElement, App, Bounds, Edges, Element, ElementId, Entity, ExternalPaths,
+    Font, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement,
     LayoutId, Pixels, SharedString, Style, TestSupportExt as _, TextRun,
     Window,
     base::ElementExt as _,
@@ -90,19 +90,31 @@ const RIGHT_NAME_IX: usize = 4;
 /// [`FolderTableDelegate::render_last_empty_col`] as its minimum.
 const LAST_EMPTY_COL: Pixels = px(12.);
 
-/// Comparison table row height, in pixels. Denser than the component
-/// library's `xsmall` (26 px) to fit more entries on screen.
-const ROW_HEIGHT: Pixels = px(24.);
+/// Comparison table row height, derived from the base font so
+/// rem-scaled cell content never clips. Denser than the component
+/// library's `xsmall` (26 px at the default rem) to fit more entries on
+/// screen: `rems(1.5)`, i.e. 24 px at the default 16 px rem.
+fn row_height(rem: Pixels) -> Pixels {
+    px(rem.as_f32() * 1.5)
+}
 
-/// Horizontal padding the table applies inside every cell for a custom
-/// row height (`Size::Size` in the component library's
-/// `table_cell_padding`). Counted when sizing a column to its text.
-const CELL_PAD_X: Pixels = px(16.);
+/// Total horizontal cell padding (left plus right) the table applies
+/// inside every cell. Rem-derived so it tracks the rem-scaled content:
+/// `rems(1.)`, i.e. 16 px at the default 16 px rem, mirroring the
+/// component library's custom-`Size` cell padding (`sizing.rs`:
+/// `table_cell_padding`'s 8 px on each side). Counted when sizing a
+/// column to its text.
+fn cell_pad_x(rem: Pixels) -> Pixels {
+    px(rem.as_f32())
+}
 
 /// Vertical padding of the same cells. Tree guides extend by it above
 /// and below the cell content so the lines run continuously from row to
-/// row instead of breaking at each cell's padding.
-const CELL_PAD_Y: Pixels = px(4.);
+/// row instead of breaking at each cell's padding. Rem-derived like
+/// [`cell_pad_x`]: `rems(0.25)`, i.e. 4 px at the default rem.
+fn cell_pad_y(rem: Pixels) -> Pixels {
+    px(rem.as_f32() * 0.25)
+}
 
 /// The widest size text [`format_size`] can produce (four digits,
 /// decimal point, digit, unit letter), one per unit, so the `Size`
@@ -125,6 +137,7 @@ pub(crate) fn render_folder_table(
     table_state: &Entity<TableState<FolderTableDelegate>>,
     left_path: &Entity<InputState>,
     right_path: &Entity<InputState>,
+    rem: Pixels,
     cx: &mut App,
 ) -> AnyElement {
     let theme = cx.theme().clone();
@@ -177,7 +190,7 @@ pub(crate) fn render_folder_table(
                 })
                 .child(
                     DataTable::new(table_state)
-                        .with_size(ROW_HEIGHT)
+                        .with_size(row_height(rem))
                         .stripe(true)
                         .bordered(false)
                         .focus_ring(false),
@@ -377,17 +390,17 @@ fn side_name(side: Side) -> &'static str {
 pub(crate) struct FolderTableDelegate {
     state: Entity<AppState>,
     columns: Vec<Column>,
-    /// Extra width a sortable header needs beyond its label: the sort
-    /// arrow (a 1 rem icon) behind a `gap_1`.
-    header_arrow: Pixels,
-    /// Measured widths of the `Size` and `Modified` columns, sized from
-    /// the worst-case cell content so they never move as data changes.
-    /// `None` until the first prepaint measures them.
-    content_widths: Option<(Pixels, Pixels)>,
+    /// Measured widths of the `Size` and `Modified` columns and the rem
+    /// basis they were measured at, sized from the worst-case cell
+    /// content so they never move as data changes. `None` until the
+    /// first prepaint measures them; a changed rem basis (a zoom)
+    /// re-measures.
+    content_widths: Option<(Pixels, Pixels, Pixels)>,
 }
 
 impl FolderTableDelegate {
     pub(crate) fn new(state: Entity<AppState>, rem: gpui::Pixels) -> Self {
+        let base_rem = rem;
         let rem = |r: f32| rems(r).to_pixels(rem);
         // Columns are never resized by hand, so the Name columns carry
         // no maximum: they take whatever width the viewport leaves.
@@ -415,7 +428,7 @@ impl FolderTableDelegate {
                 .resizable(false)
                 .movable(false)
         };
-        Self {
+        let mut delegate = Self {
             state,
             columns: vec![
                 name(COL_NAME_L),
@@ -431,9 +444,10 @@ impl FolderTableDelegate {
                 size(COL_SIZE_R),
                 date(COL_DATE_R),
             ],
-            header_arrow: rem(0.25) + rem(1.),
             content_widths: None,
-        }
+        };
+        delegate.apply_column_paddings(base_rem);
+        delegate
     }
 
     /// The row data for `row_ix`, or `None` when the index no longer
@@ -469,43 +483,71 @@ impl FolderTableDelegate {
     }
 
     /// Size the `Size` and `Modified` columns to the worst-case cell
-    /// text, headers included.
+    /// text, headers included, and keep every column's rendered cell
+    /// padding in sync with the rem basis.
     ///
     /// Runs from the table's prepaint hook — the only place with a
-    /// `Window` for text measurement — and computes once: the widths
-    /// depend only on the cell format, not on the current data, so they
-    /// stay stable as folders are loaded. Returns whether any column
-    /// width moved.
+    /// `Window` for text measurement. The widths depend on the cell
+    /// format and the rem basis, not on the current data, so they are
+    /// computed once per rem basis: only a changed `window.rem_size()`
+    /// (a zoom) re-measures and re-sizes the columns. Returns whether
+    /// any column width moved.
     fn ensure_content_widths(&mut self, window: &Window) -> bool {
-        if self.content_widths.is_some() {
+        let rem = window.rem_size();
+        if self
+            .content_widths
+            .is_some_and(|(_, _, measured_rem)| measured_rem == rem)
+        {
             return false;
         }
-        let (size_w, date_w) =
-            self.worst_case_widths(&mut |text| measure_text(text, window));
+        let (size_w, date_w) = self
+            .worst_case_widths(rem, &mut |text| measure_text(text, window));
+        self.apply_column_paddings(rem);
         let changed = self.apply_content_widths(size_w, date_w);
-        self.content_widths = Some((size_w, date_w));
+        self.content_widths = Some((size_w, date_w, rem));
         changed
     }
 
-    /// The column widths that fit the widest `Size` and `Modified` text
-    /// the formatters can produce, measured with `measure` (text
-    /// metrics, so tests can substitute a stand-in for the window's text
-    /// system).
+    /// Give every column the rem-derived cell padding so the library
+    /// applies scaled padding to rendered cells instead of its fixed-px
+    /// `table_cell_padding` for custom row sizes (a column's
+    /// `paddings` replaces, not adds to, that size padding in the
+    /// library's cell rendering). The halves together match
+    /// [`cell_pad_x`], the total the width math counts.
+    fn apply_column_paddings(&mut self, rem: Pixels) {
+        let pad_x = cell_pad_x(rem) / 2.;
+        let pad_y = cell_pad_y(rem);
+        for col in &mut self.columns {
+            col.paddings = Some(Edges {
+                left: pad_x,
+                right: pad_x,
+                top: pad_y,
+                bottom: pad_y,
+            });
+        }
+    }
+
+    /// The column widths that fit the widest `Size` and `Modified`
+    /// text the formatters can produce at the `rem` basis, measured
+    /// with `measure` (text metrics, so tests can substitute a stand-in
+    /// for the window's text system).
     fn worst_case_widths(
         &self,
+        rem: Pixels,
         measure: &mut dyn FnMut(&str) -> Pixels,
     ) -> (Pixels, Pixels) {
-        // The header must fit too: its label plus the sort arrow the
-        // active column shows.
+        // The header must fit too: its label plus the sort arrow (a
+        // 1 rem icon behind a `gap_1`) the active column shows.
+        let header_arrow = px(rem.as_f32() * 1.25);
         let size_w = WORST_SIZES
             .iter()
             .map(|worst| measure(worst))
             .max()
             .unwrap_or_default()
-            .max(measure("Size") + self.header_arrow);
+            .max(measure("Size") + header_arrow);
         let date_w =
-            measure(WORST_DATE).max(measure("Modified") + self.header_arrow);
-        (size_w + CELL_PAD_X, date_w + CELL_PAD_X)
+            measure(WORST_DATE).max(measure("Modified") + header_arrow);
+        (size_w + cell_pad_x(rem), date_w + cell_pad_x(rem))
     }
 
     /// Apply measured `Size` / `Modified` widths to both sides. Returns
@@ -639,6 +681,9 @@ impl TableDelegate for FolderTableDelegate {
         // Only paint a background when selected. The table applies this
         // style *after* its own stripe background, so setting a
         // background unconditionally would erase the zebra stripes.
+        // Hover feedback is not painted here: the framework's own row
+        // `.hover()` paints the muted `table_hover` fill and skips it
+        // while the row is selected (issue #57).
         div()
             .id(ElementId::from(path))
             .when(is_selected, |this| this.bg(cx.theme().list_active))
@@ -920,6 +965,15 @@ fn merge_glyph(
     }
 }
 
+/// The fill the folder table paints as hover feedback.
+///
+/// Kept as a helper so the color decision (issue #57) is pinned by a
+/// test in one place: hover is subtle pointer feedback and must be a
+/// muted token, distinct from the accent and the selection fill.
+pub(crate) fn row_hover_fill(theme: &Theme) -> Hsla {
+    theme.list_hover
+}
+
 /// One clickable column header, driving [`AppState::set_sort`].
 ///
 /// `side` (`"Left"` / `"Right"`) distinguishes the two halves of the
@@ -954,7 +1008,7 @@ fn sort_header(
         } else {
             cx.theme().muted_foreground
         })
-        .hover(|this| this.bg(cx.theme().accent))
+        .hover(|this| this.bg(row_hover_fill(cx.theme())))
         .role(gpui::Role::Button)
         .aria_label(format!("Sort by {label} ({})", side.to_lowercase()))
         .on_click(move |_, _, cx| {
@@ -1124,10 +1178,12 @@ fn render_name_cell(
     let icon_h = rems(0.75).to_pixels(rem);
     let depth = row.guides.len();
     // Row landmarks in cell-content coordinates: the cell's vertical
-    // padding sits outside this box, so lines reach `CELL_PAD_Y` beyond
-    // both ends to join with the neighbouring rows.
-    let row_top = -CELL_PAD_Y;
-    let center = ROW_HEIGHT / 2. - CELL_PAD_Y;
+    // padding sits outside this box, so lines reach `cell_pad_y(rem)`
+    // beyond both ends to join with the neighbouring rows.
+    let pad_y = cell_pad_y(rem);
+    let row_top = -pad_y;
+    let row_h = row_height(rem);
+    let center = row_h / 2. - pad_y;
 
     h_flex()
         .size_full()
@@ -1146,14 +1202,14 @@ fn render_name_cell(
                         .child(guide_vline(
                             line_x,
                             row_top,
-                            ROW_HEIGHT / 2.,
+                            row_h / 2.,
                             theme.border,
                         ))
                         .when(!row.last, |d| {
                             d.child(guide_vline(
                                 line_x,
                                 center,
-                                ROW_HEIGHT / 2.,
+                                row_h / 2.,
                                 theme.border,
                             ))
                         })
@@ -1171,7 +1227,7 @@ fn render_name_cell(
                         d.child(guide_vline(
                             line_x,
                             row_top,
-                            ROW_HEIGHT,
+                            row_h,
                             theme.border,
                         ))
                     })
@@ -1192,7 +1248,7 @@ fn render_name_cell(
                         d.child(guide_vline(
                             line_x,
                             center + icon_h / 2.,
-                            ROW_HEIGHT / 2. - icon_h / 2.,
+                            row_h / 2. - icon_h / 2.,
                             theme.border,
                         ))
                     })
@@ -2172,12 +2228,59 @@ mod tests {
         // A stand-in text system: 10 px per glyph, so widths are exact
         // arithmetic. The worst-case size text ("0000.0M", 70 px)
         // exceeds the size header ("Size", 40 px, plus the 20 px sort
-        // arrow), and so does the worst-case date
+        // arrow at the default rem), and so does the worst-case date
         // ("0000-00-00 00:00:00", 190 px) versus the date header
         // ("Modified", 80 px, plus 20 px).
-        let (size_w, date_w) =
-            delegate.worst_case_widths(&mut |t| px(10. * t.len() as f32));
-        assert_eq!(size_w, px(70.) + CELL_PAD_X);
-        assert_eq!(date_w, px(190.) + CELL_PAD_X);
+        let (size_w, date_w) = delegate
+            .worst_case_widths(px(16.), &mut |t| px(10. * t.len() as f32));
+        assert_eq!(size_w, px(70.) + cell_pad_x(px(16.)));
+        assert_eq!(date_w, px(190.) + cell_pad_x(px(16.)));
+        // A doubled rem doubles the rem-sized parts of the widths: the
+        // cell padding and the sort arrow. (The stand-in's glyph widths
+        // do not scale; in a real window the measured text grows too.)
+        // The worst-case size text is now overtaken by the size header
+        // (40 px + 40 px arrow), while the worst-case date still wins.
+        let (size_w, date_w) = delegate
+            .worst_case_widths(px(32.), &mut |t| px(10. * t.len() as f32));
+        assert_eq!(size_w, px(80.) + cell_pad_x(px(32.)));
+        assert_eq!(date_w, px(190.) + cell_pad_x(px(32.)));
+    }
+
+    #[test]
+    fn row_height_scales_with_rem() {
+        // At the default rem the documented dense intent holds: 24 px,
+        // denser than the library's `xsmall` (26 px).
+        assert_eq!(row_height(px(16.)), px(24.));
+        // Larger base fonts grow the row so rem-scaled content stops
+        // clipping.
+        assert_eq!(row_height(px(20.)), px(30.));
+    }
+
+    #[test]
+    fn cell_padding_scales_with_rem() {
+        // At the default rem the documented library mirror holds: 16 px
+        // total horizontal, 4 px vertical.
+        assert_eq!(cell_pad_x(px(16.)), px(16.));
+        assert_eq!(cell_pad_y(px(16.)), px(4.));
+        // Larger base fonts grow the padding alongside the rem-scaled
+        // content it surrounds.
+        assert_eq!(cell_pad_x(px(24.)), px(24.));
+        assert_eq!(cell_pad_y(px(24.)), px(6.));
+    }
+
+    /// Hover feedback must use the muted list-hover token, never the
+    /// accent or the selection fill: those are reserved for the
+    /// persistent selected state (issue #57).
+    #[gpui::test]
+    fn hover_fill_is_muted_and_distinct_from_selection(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            let theme = cx.theme();
+            assert_eq!(row_hover_fill(theme), theme.list_hover);
+            assert_ne!(row_hover_fill(theme), theme.accent);
+            assert_ne!(row_hover_fill(theme), theme.list_active);
+        });
     }
 }

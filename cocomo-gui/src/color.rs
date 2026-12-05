@@ -29,9 +29,16 @@ use gpui::{
     },
     div,
     prelude::*,
+    transparent_black,
 };
 
 use crate::state::status_category;
+
+/// A fill that paints nothing.
+///
+/// Used where a "same" section contributes no change bar or strip segment;
+/// it is a no-fill sentinel, not a theme color choice.
+pub(crate) const NO_FILL: Hsla = transparent_black();
 
 /// One side of a comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

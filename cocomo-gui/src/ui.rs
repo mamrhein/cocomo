@@ -15,11 +15,12 @@
 
 use cocomo_lib::{
     CopyOptions, DirEntryStatus, Endpoint, StatusColor, TransferAction,
+    TransferItem,
 };
 use gpui::{
     Action, Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, Render,
-    SharedString, Subscription, Window, actions,
+    SharedString, Subscription, TestSupportExt as _, Window, actions,
     assets::IconName,
     base::Disableable as _,
     component::{
@@ -39,6 +40,7 @@ use gpui::{
     },
     div,
     prelude::*,
+    rems,
 };
 
 use crate::{
@@ -1417,39 +1419,119 @@ impl FolderCompareView {
 
     /// Run a whole-comparison sync after confirmation; mirrors confirm
     /// as destructive because they delete the target side's extras.
+    ///
+    /// The confirmation dialog lists every planned op in the grouped
+    /// format shared with the TUI (see [`sync_op_summary_lines`]), with
+    /// the irreversible delete rows leading so they stay reviewable
+    /// without scrolling even for large plans.
     fn run_sync_action(
         &mut self,
         kind: crate::state::SyncKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let count =
-            self.state.read(cx).sync_plan(kind).map(|items| items.len());
-        let Some(count) = count else {
+        let Some((items, _)) = self.state.read(cx).sync_plan(kind) else {
             self.state.update(cx, |state, cx| {
                 state.set_notice("Nothing to synchronize".to_string(), cx);
             });
             return;
         };
+        let count = items.len();
+        let lines = sync_op_summary_lines(&items);
         let state = self.state.clone();
         let label = kind.label();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        let destructive = kind.destructive();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            // Clone per builder call: the builder is an `Fn` closure
+            // that may run on every layer rebuild.
             let state = state.clone();
-            let mut alert = alert
-                .confirm()
+            let theme = cx.theme().clone();
+            dialog
                 .title(format!("{label}?"))
-                .description(format!(
-                    "{count} operations will run over the whole comparison. \
-                     This cannot be undone."
-                ))
-                .ok_text(label);
-            if kind.destructive() {
-                alert = alert.ok_variant(ButtonVariant::Danger);
-            }
-            alert.on_ok(move |_, _, cx| {
-                state.update(cx, |state, cx| state.run_sync(kind, cx));
-                true
-            })
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "{count} node{}",
+                                    if count > 1 { "s" } else { "" }
+                                )),
+                        )
+                        .child(
+                            // Scroll container so large plans stay
+                            // reviewable; the deletes lead, so the
+                            // irreversible rows are visible without
+                            // scrolling.
+                            div()
+                                .id("sync_op_summary")
+                                .w_full()
+                                .max_h(rems(20.))
+                                .overflow_y_scroll()
+                                .child(v_flex().gap_1().children(
+                                    lines.iter().map(|line| {
+                                        if line.group_summary {
+                                            div()
+                                                .id(format!(
+                                                    "sync_op_group:{}",
+                                                    line.key
+                                                ))
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(sync_group_color(
+                                                    line.action,
+                                                    &theme,
+                                                ))
+                                                .child(line.text.clone())
+                                                .test_support()
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id(format!(
+                                                    "sync_op_path:{}",
+                                                    line.key
+                                                ))
+                                                .pl_4()
+                                                .text_sm()
+                                                .child(line.text.clone())
+                                                .test_support()
+                                                .into_any_element()
+                                        }
+                                    }),
+                                ))
+                                .test_support(),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("sync_cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child({
+                            let mut ok = Button::new("sync_confirm")
+                                .label(label)
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    state.update(cx, |state, cx| {
+                                        state.run_sync(kind, cx);
+                                    });
+                                });
+                            ok = if destructive {
+                                ok.danger()
+                            } else {
+                                ok.primary()
+                            };
+                            ok
+                        }),
+                )
         });
     }
 
@@ -1955,6 +2037,7 @@ impl FolderCompareView {
                 &table_state,
                 &left_path,
                 &right_path,
+                window.rem_size(),
                 cx,
             ))
     }
@@ -2345,6 +2428,109 @@ fn status_legend(theme: &Theme) -> impl IntoElement {
 // Transfer confirmation
 // ---------------------------------------------------------------------------
 
+/// The action groups of the sync confirmation summary, in display
+/// order: deletes, then copies, then moves, each pointing
+/// right-to-left-last so the irreversible groups lead the summary and
+/// the dominant left → right direction reads first per op.
+///
+/// Mirrors the TUI's `ACTION_ORDER` (issue #54): the grouped format is
+/// the shared source of truth between the two frontends, duplicated
+/// here because the TUI renderer produces ratatui `Line`s that GPUI
+/// cannot consume.
+const SYNC_ACTION_ORDER: [TransferAction; 6] = [
+    TransferAction::DeleteRight,
+    TransferAction::DeleteLeft,
+    TransferAction::CopyRight,
+    TransferAction::CopyLeft,
+    TransferAction::MoveRight,
+    TransferAction::MoveLeft,
+];
+
+/// One rendered row of the grouped sync-confirmation summary.
+#[derive(Debug, PartialEq, Eq)]
+struct SyncOpLine {
+    /// Action whose group this row belongs to.
+    action: TransferAction,
+    /// `true` for the group's totals line, `false` for an item row.
+    group_summary: bool,
+    /// Domain key of the row: the action label for a group summary,
+    /// the entry's relative path for an item row. Gives the dialog's
+    /// rows stable, domain-derived element identity.
+    key: String,
+    /// Fully rendered row text.
+    text: String,
+}
+
+/// Render the planned ops `items` into the grouped summary rows the
+/// sync confirmation dialog lists.
+///
+/// The format mirrors the TUI's `change_summary` (issue #54): one
+/// block per action that actually occurs, in [`SYNC_ACTION_ORDER`],
+/// each opening with a totals line naming the op once (`copy left →
+/// right: 2 files, 1 dir`), followed by that group's item rows in plan
+/// order (path separator added for directories). The list is complete —
+/// every planned item keeps its own row, nothing is collapsed — and
+/// the delete groups lead, so the irreversible deletions are always
+/// the first rows the user reviews.
+fn sync_op_summary_lines(items: &[TransferItem]) -> Vec<SyncOpLine> {
+    let mut lines = Vec::new();
+    for &action in &SYNC_ACTION_ORDER {
+        let group: Vec<&TransferItem> =
+            items.iter().filter(|item| item.action == action).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let files = group.iter().filter(|item| !item.is_dir).count();
+        lines.push(SyncOpLine {
+            action,
+            group_summary: true,
+            key: action.label().to_string(),
+            text: format!(
+                "{}: {}",
+                action.label(),
+                count_totals(files, group.len() - files)
+            ),
+        });
+        lines.extend(group.into_iter().map(|item| SyncOpLine {
+            action,
+            group_summary: false,
+            key: item.rel_path.clone(),
+            text: if item.is_dir {
+                format!("{}{}", item.rel_path, std::path::MAIN_SEPARATOR)
+            } else {
+                item.rel_path.clone()
+            },
+        }));
+    }
+    lines
+}
+
+/// Format `N files, M dirs` totals, omitting the zero parts.
+fn count_totals(files: usize, dirs: usize) -> String {
+    let plural = |count: usize, noun: &str| {
+        format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+    };
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(plural(files, "file"));
+    }
+    if dirs > 0 {
+        parts.push(plural(dirs, "dir"));
+    }
+    parts.join(", ")
+}
+
+/// Color for a group summary line: the danger role marks the
+/// irreversible delete groups, matching the TUI's action styling.
+fn sync_group_color(action: TransferAction, theme: &Theme) -> Hsla {
+    match action {
+        TransferAction::DeleteLeft | TransferAction::DeleteRight => {
+            theme.danger
+        }
+        _ => theme.success_foreground,
+    }
+}
+
 /// Run the transfer `action` on the selected entry of `state`.
 ///
 /// Orphans transfer immediately; operations that overwrite an existing
@@ -2577,7 +2763,7 @@ impl Render for FilterEditorBody {
                 .gap_2()
                 .child(
                     div()
-                        .w(gpui::px(56.))
+                        .w(rems(3.5))
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(kind),
@@ -2667,10 +2853,13 @@ pub(crate) fn open_filter_editor_dialog(
     cx: &mut App,
 ) {
     let body = cx.new(|cx| FilterEditorBody::new(state, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
         dialog
             .title("Filter rules")
-            .w(gpui::px(480.))
+            .w(rems(30.).to_pixels(window.rem_size()))
             .child(body.clone())
     });
 }
@@ -2901,10 +3090,13 @@ pub(crate) fn open_folder_rules_dialog(
     cx: &mut App,
 ) {
     let body = cx.new(|cx| FolderRulesBody::new(state, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
         dialog
             .title("Session rules")
-            .w(gpui::px(460.))
+            .w(rems(28.75).to_pixels(window.rem_size()))
             .child(body.clone())
     });
 }
@@ -3012,6 +3204,187 @@ mod tests {
             STATUS_LEGEND.len(),
             all.len(),
             "legend has a duplicate or stale row"
+        );
+    }
+
+    // Sync confirmation summary tests, ported from the TUI's
+    // `summary.rs` (issues #48 and #54): both frontends share the
+    // grouped format, so both enforce the same guarantees.
+
+    fn sync_item(
+        action: TransferAction,
+        name: &str,
+        is_dir: bool,
+    ) -> TransferItem {
+        TransferItem::new(action, name.into(), is_dir, format!("dir/{name}"))
+    }
+
+    #[test]
+    fn empty_plan_renders_nothing() {
+        assert!(sync_op_summary_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn totals_group_by_action_with_file_and_dir_counts() {
+        let items = vec![
+            sync_item(TransferAction::CopyRight, "a.txt", false),
+            sync_item(TransferAction::CopyRight, "b.txt", false),
+            sync_item(TransferAction::CopyRight, "sub", true),
+            sync_item(TransferAction::DeleteLeft, "gone.txt", false),
+        ];
+        let lines = sync_op_summary_lines(&items);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        // The delete group leads: its summary line, then its item row;
+        // then the copy group's summary and its rows in plan order.
+        assert_eq!(texts[0], "delete left: 1 file");
+        assert_eq!(texts[1], "dir/gone.txt");
+        assert_eq!(texts[2], "copy left → right: 2 files, 1 dir");
+        assert_eq!(texts[3], "dir/a.txt");
+        assert_eq!(texts[4], "dir/b.txt");
+        assert_eq!(texts[5], format!("dir/sub{}", std::path::MAIN_SEPARATOR));
+    }
+
+    #[test]
+    fn single_counts_are_singular() {
+        let lines = sync_op_summary_lines(&[sync_item(
+            TransferAction::MoveRight,
+            "a.txt",
+            false,
+        )]);
+        assert_eq!(lines[0].text, "move left → right: 1 file");
+    }
+
+    #[test]
+    fn all_item_rows_are_listed_never_collapsed() {
+        // Regression guarantee shared with the TUI (issue #48): the
+        // summary must never cap the item rows and collapse the tail
+        // into a `+N more` line. Every planned operation has to be
+        // reviewable before approval.
+        let item_count = 9;
+        let items: Vec<TransferItem> = (0..item_count)
+            .map(|i| {
+                sync_item(
+                    TransferAction::CopyRight,
+                    &format!("f{i}.txt"),
+                    false,
+                )
+            })
+            .collect();
+        let lines = sync_op_summary_lines(&items);
+        // 1 group summary line + one row per item.
+        assert_eq!(lines.len(), 1 + item_count);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("more")),
+            "item rows were collapsed: {texts:?}"
+        );
+        for i in 0..item_count {
+            let path = format!("dir/f{i}.txt");
+            assert!(
+                texts.contains(&path.as_str()),
+                "missing item row for {path}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_rows_lead_a_mirror_style_plan() {
+        // In a mirror-style plan the copies come first and the deletes
+        // last in plan order; the delete rows must still render before
+        // all copy and move rows.
+        let mut items: Vec<TransferItem> = (0..6)
+            .map(|i| {
+                sync_item(
+                    TransferAction::CopyRight,
+                    &format!("keep{i}.txt"),
+                    false,
+                )
+            })
+            .collect();
+        items.push(sync_item(TransferAction::DeleteRight, "gone1.txt", false));
+        items.push(sync_item(TransferAction::DeleteLeft, "gone2.txt", false));
+
+        let lines = sync_op_summary_lines(&items);
+        // 3 group blocks (delete right, delete left, copy) with one row
+        // per item under their group, nothing collapsed.
+        assert_eq!(lines.len(), 3 + 8);
+        assert!(
+            lines.iter().all(|l| !l.text.contains("more")),
+            "item rows were collapsed"
+        );
+
+        let first_copy = lines
+            .iter()
+            .position(|l| l.text == "dir/keep0.txt")
+            .expect("missing first copy row");
+        let last_delete = lines
+            .iter()
+            .rposition(|l| l.text == "dir/gone2.txt")
+            .expect("missing last delete row");
+        assert!(
+            last_delete < first_copy,
+            "delete rows must lead the item rows"
+        );
+    }
+
+    #[test]
+    fn item_rows_do_not_repeat_the_action_label() {
+        // The grouped format names the op and direction only in each
+        // group's summary line; the item rows carry just the path.
+        let items = vec![
+            sync_item(TransferAction::CopyRight, "a.txt", false),
+            sync_item(TransferAction::MoveLeft, "b.txt", false),
+            sync_item(TransferAction::DeleteRight, "c.txt", true),
+        ];
+        let lines = sync_op_summary_lines(&items);
+        let item_rows: Vec<&str> = lines
+            .iter()
+            .filter(|l| !l.group_summary)
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(item_rows.len(), 3);
+        for row in &item_rows {
+            let lower = row.to_lowercase();
+            assert!(
+                !lower.contains("copy")
+                    && !lower.contains("move")
+                    && !lower.contains("delete")
+                    && !row.contains('\u{2192}'),
+                "item row repeats the action label: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_list_deletes_then_copies_then_moves() {
+        // Plan order is scrambled on purpose; the group order must be
+        // deletes, copies, moves, right-to-left last within each op.
+        let items = vec![
+            sync_item(TransferAction::MoveRight, "m1.txt", false),
+            sync_item(TransferAction::CopyLeft, "c2.txt", false),
+            sync_item(TransferAction::DeleteRight, "d1.txt", false),
+            sync_item(TransferAction::CopyRight, "c1.txt", false),
+            sync_item(TransferAction::DeleteLeft, "d2.txt", false),
+            sync_item(TransferAction::MoveLeft, "m2.txt", false),
+        ];
+        let lines = sync_op_summary_lines(&items);
+        let summary_order = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l.group_summary && l.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?}"))
+        };
+        let order = [
+            summary_order("delete right"),
+            summary_order("delete left"),
+            summary_order("copy left → right"),
+            summary_order("copy right → left"),
+            summary_order("move left → right"),
+            summary_order("move right → left"),
+        ];
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "groups must be deletes, copies, moves"
         );
     }
 
@@ -3606,5 +3979,250 @@ mod tests {
             assert_eq!(body.follow_links, !global);
         });
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// UI integration test (regression for issue #55): the
+    /// whole-comparison sync confirmation dialog lists every planned op
+    /// instead of just a count. Opens the mirror confirmation on a
+    /// mirror-style comparison and verifies the summary list carries a
+    /// totals line per occurring group, one row per planned item (never
+    /// collapsed), and the delete rows above all copy rows.
+    #[gpui::test]
+    fn sync_confirm_dialog_lists_the_planned_ops(cx: &mut TestAppContext) {
+        use cocomo_lib::DirComparison;
+        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            // The view reads the options global when it renders.
+            cx.set_global(crate::options::AppOptions::default());
+        });
+
+        // A mirror-to-right plan: the left-only dir and file copy to the
+        // right, the right-only file is deleted. Plan order puts the two
+        // copies first; the delete group must still lead the summary.
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "test".into(),
+                cx,
+            );
+            state.set_comparison_for_test(DirComparison {
+                entries: vec![
+                    entry("sub", Some(entry_info("sub", true)), None),
+                    entry(
+                        "keep.txt",
+                        Some(entry_info_sized("keep.txt", 10)),
+                        None,
+                    ),
+                    entry(
+                        "gone.txt",
+                        None,
+                        Some(entry_info_sized("gone.txt", 20)),
+                    ),
+                ],
+                counts: Default::default(),
+                errors: Vec::new(),
+            });
+            state
+        });
+        let store = cx.new(|_| {
+            SavedSessionStore::new(std::path::PathBuf::from(
+                "/tmp/cocomo-ui-tests",
+            ))
+        });
+        let manager = cx.new(|_| GuiSessionManager::new(store));
+
+        let (window, view) = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(
+                        Bounds::maximized(None, cx),
+                    )),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|cx| {
+                        FolderCompareView::new(
+                            state.clone(),
+                            manager.clone(),
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("failed to open the test window")
+        });
+
+        // Open the mirror confirmation the way the menu command does,
+        // then inspect the dialog's planned-ops list.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |view, cx| {
+                view.run_sync_action(
+                    crate::state::SyncKind::MirrorRight,
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+
+            // The summary list is present and names both occurring
+            // groups with their totals lines.
+            assert!(
+                window.try_find("sync_op_summary").is_some(),
+                "the confirmation dialog shows no planned-ops list"
+            );
+            assert!(
+                window.try_find("sync_op_group:delete right").is_some(),
+                "missing the delete group summary line"
+            );
+            assert!(
+                window.try_find("sync_op_group:copy left → right").is_some(),
+                "missing the copy group summary line"
+            );
+            // Every planned item is its own row; nothing is collapsed.
+            let gone = window.find("sync_op_path:gone.txt");
+            let sub = window.find("sync_op_path:sub");
+            let keep = window.find("sync_op_path:keep.txt");
+            // The delete rows lead: the irreversible row renders above
+            // the copy group header, and the copy rows follow their own
+            // group summary line in plan order.
+            let copy_group = window.find("sync_op_group:copy left → right");
+            assert!(
+                gone.bounds().origin.y < copy_group.bounds().origin.y,
+                "the delete row must render above the copy group"
+            );
+            assert!(
+                copy_group.bounds().origin.y < sub.bounds().origin.y,
+                "copy rows must follow their group summary line"
+            );
+            assert!(
+                sub.bounds().origin.y <= keep.bounds().origin.y,
+                "copy rows must follow plan order"
+            );
+        })
+        .expect("failed to open the sync confirmation dialog");
+    }
+
+    /// Regression for issue #75: the Profiles dialog must size itself
+    /// in rem, so its geometry scales with the theme's root font size
+    /// like the Options dialog does. Doubling the font size must
+    /// double the dialog box (560 px → 1120 px); fixed-px geometry
+    /// stays put and fails the assertion.
+    #[gpui::test]
+    fn profiles_dialog_geometry_scales_with_the_rem_size(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{
+            Bounds, WindowBounds, WindowOptions, px, test::TestWindowExt,
+        };
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            // The view reads the options global when it renders.
+            cx.set_global(crate::options::AppOptions::default());
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+
+        // The dialog body reads the default profile store on creation.
+        // A valid env master key keeps the test off the user's real
+        // config: without one, the resolver would generate a key and
+        // persist it. Nextest runs each test in its own process, so
+        // the env write cannot race a sibling test.
+        unsafe {
+            std::env::set_var(
+                cocomo_lib::profile::MASTER_KEY_ENV,
+                "aa".repeat(32),
+            );
+        }
+
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "profiles-rem".into(),
+                cx,
+            );
+            // A seeded comparison keeps `FolderCompareView::new` from
+            // auto-loading one over the tokio bridge.
+            state.set_comparison_for_test(cocomo_lib::DirComparison {
+                entries: Vec::new(),
+                counts: Default::default(),
+                errors: Vec::new(),
+            });
+            state
+        });
+        let store = cx.new(|_| {
+            SavedSessionStore::new(std::path::PathBuf::from(
+                "/tmp/cocomo-ui-tests",
+            ))
+        });
+        let manager = cx.new(|_| GuiSessionManager::new(store));
+        let (window, _view) = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(
+                        Bounds::maximized(None, cx),
+                    )),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|cx| {
+                        FolderCompareView::new(
+                            state.clone(),
+                            manager.clone(),
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("failed to open the test window")
+        });
+
+        // Open the dialog the way the Options menu does and measure
+        // its geometry at the default 16 px rem base.
+        let (list_at_default, box_at_default) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                crate::profiles::open_profiles_dialog(window, cx);
+                window.render_frame(cx);
+                (
+                    window.find("profiles-list").bounds().size.width,
+                    window.find("surface").bounds().size.width,
+                )
+            })
+            .expect("failed to open the profiles dialog");
+
+        // Zoom by doubling the theme font size; the component root
+        // re-applies it as the window's rem size on every frame (a
+        // direct `set_rem_size` would be overwritten, cf.
+        // `text_diff::detail_pane_geometry_scales_with_rem_size`).
+        cx.update(|cx| {
+            Theme::global_mut(cx).font_size = px(32.);
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let list_zoomed = window.find("profiles-list").bounds().size.width;
+            let box_zoomed = window.find("surface").bounds().size.width;
+            // The dialog box doubles within a few px (the 1 px border
+            // does not scale); a fixed-px dialog stays where it was.
+            assert!(
+                (box_zoomed - box_at_default * 2.).abs() <= px(4.),
+                "doubling the rem base resized the dialog from \
+                 {box_at_default:?} to {box_zoomed:?}, not to twice the \
+                 default; the dialog width is not rem-based",
+            );
+            assert!(
+                list_zoomed > list_at_default * 2. - px(16.),
+                "doubling the rem base only grew the profiles list from \
+                 {list_at_default:?} to {list_zoomed:?}; the list must scale \
+                 with the dialog",
+            );
+        })
+        .expect("failed to re-measure the profiles dialog");
     }
 }

@@ -117,6 +117,8 @@ fn main() -> Result<()> {
             // appearance observer in `WindowRoot`; see `theme`.
             theme::apply(cx);
             windows::WindowRegistry::init_global(cx);
+            // Tracks whether a background auto-save pass is in flight.
+            windows::AutoSaveBusy::init_global(cx);
 
             // Record that a run is live and learn whether the last one ended
             // cleanly. The check happens inside `mark_running`, before the

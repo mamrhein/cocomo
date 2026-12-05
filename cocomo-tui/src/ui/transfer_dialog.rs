@@ -16,7 +16,8 @@
 //! transfer would act on above that list. Each option also carries the
 //! effect it would have over the whole selection (`(3 files, 1 dir)`), and
 //! below the list the [`change_summary`] of the option under the cursor
-//! spells out the concrete changes (per-action totals and affected paths),
+//! spells out the concrete changes as grouped blocks (one summary line per
+//! action with the affected paths indented below it),
 //! so the dialog answers *what will change*, not just what is selected.
 //! Options the current selection does not activate stay listed but dimmed
 //! and unselectable (an empty effect); activation is decided by
@@ -31,8 +32,8 @@
 //!
 //! The dialog grows with the change summary up to 9/10 of the terminal
 //! height. A longer summary clips into a `ScrollView` with a scrollbar
-//! that `PageUp`/`PageDown` and the mouse wheel scroll; the deletes lead
-//! the summary rows, so the irreversible entries are visible on open
+//! that `PageUp`/`PageDown` and the mouse wheel scroll; the delete groups
+//! lead the summary rows, so the irreversible entries are visible on open
 //! without scrolling.
 //!
 //! The component lives in the App shell (not in a session view) so one

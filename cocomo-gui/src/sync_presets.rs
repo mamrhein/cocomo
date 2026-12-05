@@ -29,7 +29,7 @@ use gpui::{
     },
     div,
     prelude::*,
-    px,
+    rems,
 };
 use serde::{Deserialize, Serialize};
 
@@ -242,10 +242,13 @@ impl Render for SyncPresetsBody {
 /// Open the folder-sync presets dialog (Options menu).
 pub(crate) fn open_sync_presets_dialog(window: &mut Window, cx: &mut App) {
     let body = cx.new(|cx| SyncPresetsBody::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
         dialog
             .title("Folder Sync presets")
-            .w(px(560.))
+            .w(rems(35.).to_pixels(window.rem_size()))
             .child(body.clone())
     });
 }

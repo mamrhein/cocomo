@@ -245,14 +245,20 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
         println!("skipped: {conflict}");
     }
 
+    // Report two-sided entries the directional copy operations left
+    // untouched because the target side alone is newer.
+    if result.skipped_newer > 0 {
+        println!("skipped: {} newer on target", result.skipped_newer);
+    }
+
     // Print planned items.
     if result.planned.is_empty() {
-        if result.conflicts.is_empty() {
+        if result.conflicts.is_empty() && result.skipped_newer == 0 {
             println!("Directories are already in sync. No actions needed.");
             return Ok(DiffResult::NoDiffs);
         }
-        // Only clashes were found: something was reported even though no
-        // transfer was possible.
+        // Only clashes or newer-on-target skips were found: something
+        // was reported even though no transfer was possible.
         return Ok(DiffResult::HasDiffs);
     }
 

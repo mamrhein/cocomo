@@ -40,10 +40,11 @@ use cocomo_lib::{Endpoint, Prompter, ProviderError, ResolverError, Url};
 use gpui::{
     App, AppContext as _,
     component::{
-        ActiveTheme, WindowExt as _,
+        ActiveTheme, Disableable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
+        label::Label,
         v_flex,
     },
     div,
@@ -215,14 +216,9 @@ fn open_credential_dialog(
         return;
     };
     let Ok((user_input, secret_input)) = window.update(cx, |_, window, cx| {
-        let user_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Username (optional)")
-        });
-        let secret_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Password")
-                .masked(true)
-        });
+        let user_input = cx.new(|cx| InputState::new(window, cx));
+        let secret_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true));
         (user_input, secret_input)
     }) else {
         return;
@@ -249,8 +245,25 @@ fn open_credential_dialog(
                                      only.",
                                 )),
                         )
-                        .child(Input::new(&user_input))
-                        .child(Input::new(&secret_input).mask_toggle()),
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    Label::new("Username (optional)")
+                                        .text_sm(),
+                                )
+                                .child(Input::new(&user_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("Password").text_sm())
+                                .child(
+                                    Input::new(&secret_input)
+                                        .id("credentials_secret")
+                                        .mask_toggle(),
+                                ),
+                        ),
                 )
                 .footer(
                     h_flex()
@@ -275,6 +288,21 @@ fn open_credential_dialog(
                             Button::new("credentials_ok")
                                 .label("Connect")
                                 .primary()
+                                // Reactive feedback for the empty-password
+                                // case (issue #65): the button carries the
+                                // disabled flag instead of silently ignoring
+                                // the click. Reading the input value inside
+                                // the builder subscribes the dialog layer to
+                                // the input state, so the flag tracks every
+                                // keystroke; the `on_click` guard below stays
+                                // as a defensive fallback.
+                                .disabled(
+                                    secret_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .is_empty(),
+                                )
                                 .on_click(move |_, window, cx| {
                                     let secret =
                                         secret_ok.read(cx).value().to_string();
@@ -351,6 +379,182 @@ mod tests {
             DialogPrompter.prompt_secret("ftp://empty-test.example"),
             None
         );
+        clear_credentials();
+    }
+
+    /// Minimal root view: the dialog under test is an overlay, so the
+    /// window content itself is irrelevant.
+    struct BareRoot;
+
+    impl gpui::Render for BareRoot {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div()
+        }
+    }
+
+    /// UI integration test: the credential dialog must label both
+    /// fields visibly, not rely on placeholders that vanish on typing.
+    #[gpui::test]
+    fn credential_dialog_labels_its_fields(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+        let window = cx.update(|cx| {
+            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| BareRoot)
+            })
+            .expect("failed to open the test window")
+            .0
+        });
+        // The dialog opens on the active window; in a headless test a
+        // freshly opened window is not active until it is activated.
+        cx.update_window(window, |_, window, _cx| window.activate_window())
+            .expect("window is gone");
+        cx.update(|cx| {
+            open_credential_dialog(
+                "ftp://creds-test.example".into(),
+                "The session".into(),
+                Rc::new(|_| {}),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let painted = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                gpui::base::test_support::texts(window)
+                    .into_iter()
+                    .map(|text| text.text().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .expect("window is gone");
+        assert!(
+            painted.iter().any(|text| text == "Username (optional)"),
+            "the username field must paint a visible label; painted: \
+             {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|text| text == "Password"),
+            "the password field must paint a visible label; painted: \
+             {painted:?}"
+        );
+    }
+
+    /// UI integration test (issue #65): an empty password must not
+    /// leave the Connect button sitting there inert with no feedback.
+    /// While the password field is empty or whitespace-only the button
+    /// is disabled and a click does nothing; a real password enables
+    /// it and the click caches the credentials and runs the retry.
+    #[gpui::test]
+    fn connect_button_is_disabled_until_a_password_is_entered(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::test::TestWindowExt as _;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+        let window = cx.update(|cx| {
+            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| BareRoot)
+            })
+            .expect("failed to open the test window")
+            .0
+        });
+        // The dialog opens on the active window; in a headless test a
+        // freshly opened window is not active until it is activated.
+        cx.update_window(window, |_, window, _cx| window.activate_window())
+            .expect("window is gone");
+
+        clear_credentials();
+        let endpoint = "ftp://connect-guard-test.example";
+        let retries = Rc::new(std::cell::Cell::new(0usize));
+        let retry = {
+            let retries = retries.clone();
+            Rc::new(move |_cx: &mut App| {
+                retries.set(retries.get() + 1);
+            }) as Rc<dyn Fn(&mut App)>
+        };
+        cx.update(|cx| {
+            open_credential_dialog(
+                endpoint.into(),
+                "The session".into(),
+                retry,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // Empty password: the button carries the disabled flag and a
+        // click does nothing (pre-fix it was enabled and silently
+        // swallowed the click).
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("credentials_ok").disabled(),
+                Some(true),
+                "Connect must be disabled while the password is empty"
+            );
+            window.click("credentials_ok", cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "clicking the disabled Connect button must leave the dialog \
+                 open"
+            );
+            // Whitespace-only is not a password either.
+            window.click("credentials_secret", cx);
+            window.input("   ", cx);
+            assert_eq!(
+                window.find("credentials_ok").disabled(),
+                Some(true),
+                "whitespace must not enable Connect"
+            );
+            // Clear the field and type a real password; the disabled
+            // flag must follow the field on every keystroke.
+            for _ in 0..3 {
+                window.press("backspace", cx);
+            }
+            window.input("s3cret", cx);
+            assert_eq!(
+                window.find("credentials_ok").disabled(),
+                None,
+                "a password must clear the disabled flag on Connect"
+            );
+        })
+        .expect("window is gone");
+        assert!(
+            cached(endpoint).is_none(),
+            "clicking the disabled Connect button must cache no credentials"
+        );
+        assert_eq!(
+            retries.get(),
+            0,
+            "clicking the disabled Connect button must not run the retry"
+        );
+
+        // Positive control: with a password the click connects, which
+        // also proves the button is enabled (the snapshot's `None`
+        // alone is not proof).
+        cx.update_window(window, |_, window, cx| {
+            window.click("credentials_ok", cx);
+            assert!(
+                !window.has_active_dialog(cx),
+                "clicking Connect with a password must close the dialog"
+            );
+        })
+        .expect("window is gone");
+        let stored = cached(endpoint).expect("credentials must be cached");
+        assert_eq!(stored.secret, "s3cret");
+        assert_eq!(stored.user, None);
+        assert_eq!(retries.get(), 1, "the retry must run exactly once");
         clear_credentials();
     }
 }

@@ -34,7 +34,7 @@ use crate::{
         set_active_mode, set_mode_buffer, submit_command, submit_search,
     },
     keys::{self, KeyScope},
-    state::{APP_STATE, SessionMode, StatusFilter},
+    state::{APP_STATE, SessionMode, StatusFilter, StatusSummary},
 };
 
 /// Directory comparison view using ratatui-kit's `Table` component.
@@ -120,8 +120,14 @@ pub(super) fn DirCompareView(
             Some(s) => dir_rows(&s.visible_rows(), &theme),
             None => Vec::new(),
         },
-        rows_key,
+        rows_key.clone(),
     );
+
+    // Status bar summary: counts over the visible rows only, so the line
+    // reacts to expand/collapse. Memoized on the same key as the table
+    // rows, keeping the tree walk out of the busy-spinner re-renders.
+    let status_summary: Option<StatusSummary> =
+        hooks.use_memo(|| session.and_then(|s| s.visible_summary()), rows_key);
 
     let Some(session) = session else {
         drop(app);
@@ -147,16 +153,14 @@ pub(super) fn DirCompareView(
 
     // Extract data needed after dropping the app handle (for status bar and
     // element! rendering). All session references below use these locals.
-    let comparison_stats = dir.comparison.as_ref().map(|c| {
+    let comparison_stats = status_summary.map(|s| {
         format!(
             "Total: {}  Same: {}  Diff: {}  Orphans: {}",
-            c.total(),
-            c.same_count(),
-            c.different_count(),
-            c.orphan_count(),
+            s.total, s.same, s.different, s.orphans,
         )
     });
     let comparison_is_none = dir.comparison.is_none();
+    let sync_notice = dir.sync_notice.clone();
     let busy_label = app.busy_label();
 
     drop(app);
@@ -168,6 +172,16 @@ pub(super) fn DirCompareView(
     let mut status_bar_line: Line<'static> = Line::from(Span::raw(
         comparison_stats.unwrap_or_else(|| "No data".to_string()),
     ));
+
+    // The skip notice of the last sync run leads the bar until a fresh
+    // comparison drops it; the skipped entries are absent from the table,
+    // so the bar is the only place explaining why they were not synced.
+    if let Some(notice) = sync_notice {
+        let mut spans =
+            vec![Span::styled(notice, theme.sync_status), Span::raw("  |  ")];
+        spans.append(&mut status_bar_line.spans);
+        status_bar_line = Line::from(spans);
+    }
 
     // A running background task takes the front of the status bar, so the
     // spinner is visible whichever line is shown behind it.

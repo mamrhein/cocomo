@@ -18,15 +18,18 @@
 //! stored encrypted by the library (master-key derived); on macOS the
 //! keychain remains a second read path at resolution time.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
-use cocomo_lib::{Profile, ProfileStore, ProviderType};
+use cocomo_lib::{
+    Profile, ProfileError, ProfileStore, ProviderType, default_master_key,
+    default_store_path,
+};
 use gpui::{
     App, ClickEvent, Context, ElementId, Entity, IntoElement, Render,
-    SharedString, Window,
+    SharedString, TestSupportExt as _, Window,
     component::{
         ActiveTheme, Sizable as _, WindowExt as _,
-        button::{Button, ButtonVariants as _},
+        button::{Button, ButtonVariant, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
         label::Label,
@@ -35,7 +38,7 @@ use gpui::{
     },
     div,
     prelude::*,
-    px,
+    rems,
 };
 
 use crate::log::{self, LogLevel};
@@ -169,6 +172,9 @@ fn profile_summary(profile: &Profile) -> String {
 /// The dialog body: the profile list plus the editor for the selected
 /// profile.
 struct ProfilesBody {
+    /// The profile store file this body reads and writes. Injectable so
+    /// tests can point the body at a temporary store.
+    store_path: PathBuf,
     /// The store snapshot shown in the list (never carries decrypted
     /// secrets).
     profiles: Vec<Profile>,
@@ -186,8 +192,13 @@ struct ProfilesBody {
 }
 
 impl ProfilesBody {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        store_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
+            store_path,
             profiles: Vec::new(),
             selected: None,
             creating: false,
@@ -206,9 +217,19 @@ impl ProfilesBody {
         this
     }
 
+    /// Open the store at this body's configured path. The master key is
+    /// resolved per call, so an environment override takes effect
+    /// without reopening the dialog.
+    fn open_store(&self) -> Result<ProfileStore, ProfileError> {
+        Ok(ProfileStore::new(
+            self.store_path.clone(),
+            default_master_key()?,
+        ))
+    }
+
     /// Re-read the profile list from the store.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        match ProfileStore::open_default().and_then(|s| s.list()) {
+        match self.open_store().and_then(|s| s.list()) {
             Ok(profiles) => self.profiles = profiles,
             Err(e) => {
                 self.error = Some(format!("Couldn't read the profiles. {e}"));
@@ -268,7 +289,7 @@ impl ProfilesBody {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let store = match ProfileStore::open_default() {
+        let store = match self.open_store() {
             Ok(store) => store,
             Err(e) => {
                 self.error = Some(format!("Couldn't open the store. {e}"));
@@ -342,7 +363,7 @@ impl ProfilesBody {
                 profile.secrets.set("password".into(), secret);
             }
         }
-        let result = ProfileStore::open_default().and_then(|store| {
+        let result = self.open_store().and_then(|store| {
             if self.creating {
                 store.add(profile).map(|_| ())
             } else {
@@ -351,7 +372,7 @@ impl ProfilesBody {
         });
         if let Err(e) = result {
             self.error = Some(match e {
-                cocomo_lib::ProfileError::AlreadyExists(profile) => {
+                ProfileError::AlreadyExists(profile) => {
                     format!("A profile named \"{profile}\" exists.")
                 }
                 other => format!("Couldn't save the profile. {other}"),
@@ -365,8 +386,11 @@ impl ProfilesBody {
         self.reload(cx);
     }
 
-    /// Delete the selected profile.
-    fn delete(
+    /// Ask for confirmation before deleting the selected profile.
+    /// Removal is destructive and irreversible, so it goes through a
+    /// danger alert that names the profile (mirrors `home.rs`
+    /// `open_delete_confirm`).
+    fn request_delete(
         &mut self,
         _: &ClickEvent,
         window: &mut Window,
@@ -375,8 +399,38 @@ impl ProfilesBody {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        match ProfileStore::open_default().and_then(|store| store.remove(&id))
-        {
+        let this = cx.entity().clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            // Clone per builder call: the builder is an `Fn` closure that
+            // may run on every layer rebuild.
+            let this = this.clone();
+            let delete_id = id.clone();
+            alert
+                .confirm()
+                .title(format!("Delete \"{id}\"?"))
+                .description(
+                    "The profile is removed from the store. This cannot be \
+                     undone.",
+                )
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        this.confirm_delete(&delete_id, window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Remove a confirmed profile from the store.
+    fn confirm_delete(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.open_store().and_then(|store| store.remove(id)) {
             Ok(_) => {
                 log::push(
                     LogLevel::Info,
@@ -449,6 +503,10 @@ impl Render for ProfilesBody {
                             .id(ElementId::Name(
                                 format!("profile-{name}").into(),
                             ))
+                            // Test target for the delete-confirmation
+                            // regression test (issue #63); a no-op
+                            // outside test-support builds.
+                            .test_support()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -555,8 +613,8 @@ impl Render for ProfilesBody {
                 this.child(
                     Button::new("profile-delete")
                         .label(format!("Delete \"{id}\""))
-                        .ghost()
-                        .on_click(cx.listener(Self::delete)),
+                        .danger()
+                        .on_click(cx.listener(Self::request_delete)),
                 )
             });
 
@@ -566,7 +624,10 @@ impl Render for ProfilesBody {
             .child(
                 div()
                     .id("profiles-list")
-                    .max_h(px(192.))
+                    // Test target for the rem-scaling regression test
+                    // (issue #75); a no-op outside test-support builds.
+                    .test_support()
+                    .max_h(rems(12.))
                     .overflow_y_scroll()
                     .pr_1()
                     .child(list),
@@ -606,9 +667,16 @@ impl Render for ProfilesBody {
 
 /// Open the Profiles dialog (Options menu).
 pub(crate) fn open_profiles_dialog(window: &mut Window, cx: &mut App) {
-    let body = cx.new(|cx| ProfilesBody::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title("Profiles").w(px(560.)).child(body.clone())
+    let body =
+        cx.new(|cx| ProfilesBody::new(default_store_path(), window, cx));
+    window.open_dialog(cx, move |dialog, window, _| {
+        // `Dialog::w` takes `Pixels`, so resolve the rem width against
+        // the current rem size; the builder re-runs on every layer
+        // rebuild, so the dialog follows zoom changes.
+        dialog
+            .title("Profiles")
+            .w(rems(35.).to_pixels(window.rem_size()))
+            .child(body.clone())
     });
 }
 
@@ -618,7 +686,117 @@ pub(crate) fn open_profiles_dialog(window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
+
     use super::*;
+
+    /// The profile ids currently on disk at `store_path`.
+    fn store_ids(store_path: &std::path::Path) -> Vec<String> {
+        let store = ProfileStore::new(
+            store_path.to_path_buf(),
+            default_master_key().expect("master key from env"),
+        );
+        store
+            .list()
+            .expect("store must be readable")
+            .into_iter()
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// UI integration test: deleting a profile is destructive and
+    /// irreversible, so one click on the danger button may only raise
+    /// the confirmation alert; removal happens on confirmation.
+    #[gpui::test]
+    fn deleting_a_profile_requires_confirmation(cx: &mut TestAppContext) {
+        use gpui::{
+            Bounds, WindowBounds, WindowOptions, test::TestWindowExt as _,
+        };
+
+        // Deterministic master key: `default_master_key` reads the
+        // `COCOMO_MASTER_KEY` env var.
+        //
+        // SAFETY: nextest runs each test in its own process, and no
+        // other thread has read the environment at this point.
+        unsafe {
+            std::env::set_var("COCOMO_MASTER_KEY", "aa".repeat(32));
+        }
+        let dir = tempfile::tempdir().expect("temp store dir");
+        let store_path = dir.path().join("profiles.toml");
+        let seed = ProfileStore::new(
+            store_path.clone(),
+            default_master_key().expect("master key from env"),
+        );
+        seed.add(Profile::new("alpha", ProviderType::Ftp))
+            .expect("seed the store");
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            // `confirm_delete` logs through the shared buffer.
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+
+        let (window, _body) = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(
+                        Bounds::maximized(None, cx),
+                    )),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        ProfilesBody::new(store_path.clone(), window, cx)
+                    })
+                },
+            )
+            .expect("failed to open the test window")
+        });
+
+        // Select the seeded profile through its list row; only a
+        // selected profile offers the Delete button.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(ElementId::from("profile-alpha"), cx);
+        })
+        .expect("failed to click the profile row");
+
+        // One click on Delete may only raise the alert; it must not
+        // remove the profile directly (the pre-fix bug).
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(ElementId::from("profile-delete"), cx);
+        })
+        .expect("failed to click the delete button");
+        assert!(
+            cx.update_window(window, |_, window, cx| window
+                .has_active_dialog(cx))
+                .expect("window is gone"),
+            "Delete must open a confirmation alert"
+        );
+        assert!(
+            store_ids(&store_path).contains(&"alpha".to_string()),
+            "the profile must survive until the alert is confirmed"
+        );
+
+        // Confirming the alert removes the profile and closes the dialog.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(ElementId::from("ok"), cx);
+        })
+        .expect("failed to confirm the alert");
+        assert!(
+            !store_ids(&store_path).contains(&"alpha".to_string()),
+            "confirming the alert must remove the profile"
+        );
+        assert!(
+            !cx.update_window(window, |_, window, cx| window
+                .has_active_dialog(cx))
+                .expect("window is gone"),
+            "confirming the alert must close the dialog"
+        );
+    }
 
     #[test]
     fn every_offered_kind_has_fields() {

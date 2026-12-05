@@ -19,8 +19,9 @@
 //! [`crate::workspace`] persists, and consumes it at launch.
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, BorrowAppContext as _, Bounds,
-    Entity, EntityId, Global, Window, WindowId, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, BorrowAppContext as _,
+    Bounds, Entity, EntityId, Global, Window, WindowId, WindowOptions, px,
+    size,
 };
 
 use crate::{
@@ -336,9 +337,108 @@ pub fn save_workspace_now(cx: &mut App) {
     }
 }
 
+/// Set while a background auto-save pass is writing.
+///
+/// `snapshot_sessions_to` clears the autosave directory before writing,
+/// so two overlapping passes could delete each other's snapshots; the
+/// flag keeps the passes serialized.
+#[derive(Default)]
+pub struct AutoSaveBusy {
+    busy: bool,
+}
+
+impl Global for AutoSaveBusy {}
+
+impl AutoSaveBusy {
+    /// Install the idle busy flag global.
+    pub fn init_global(cx: &mut App) {
+        cx.set_global(Self::default());
+    }
+
+    /// Whether a background auto-save pass is currently writing.
+    fn is_busy(cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|flag| flag.busy)
+    }
+
+    /// Record whether a background pass is in flight. Written with
+    /// `set_global` so a missing global is (re)created rather than
+    /// panicking: auto-save must never take the application down.
+    fn set_busy(cx: &mut App, busy: bool) {
+        cx.set_global(Self { busy });
+    }
+}
+
 /// Write the workspace file and, when unsaved work is open, the session
 /// snapshots that back the crash-recovery prompt.
+///
+/// The snapshot is collected on the UI thread because it reads live
+/// window state; serialization and the disk writes run on the background
+/// executor so a slow disk cannot stall the UI, and failures are logged
+/// when the task completes. While a pass is in flight later passes are
+/// skipped: the next timer tick re-saves fresh state.
 pub fn auto_save(cx: &mut App) {
+    let opts = cx.global::<AppOptions>();
+    let (restore, snapshot_sessions) =
+        (opts.restore_workspace_on_launch, opts.auto_save_sessions);
+
+    // An empty workspace is never written, so there is nothing to hand
+    // to the background unless something is worth persisting.
+    let snapshot = restore
+        .then(|| collect_workspace(cx))
+        .filter(|workspace| !workspace.is_empty());
+    let configs = (snapshot_sessions && WindowRegistry::has_dirty(cx))
+        .then(|| WindowRegistry::dirty_configs(cx));
+    if snapshot.is_none() && configs.is_none() {
+        return;
+    }
+    if AutoSaveBusy::is_busy(cx) {
+        return;
+    }
+    AutoSaveBusy::set_busy(cx, true);
+
+    cx.spawn(|cx: &mut AsyncApp| {
+        // Clone before the async block: an `async move` over the
+        // borrowed `&mut AsyncApp` would capture its lifetime.
+        let cx = cx.clone();
+        async move {
+            let (workspace_result, sessions_result) = cx
+                .background_spawn(async move {
+                    let workspace =
+                        snapshot.as_ref().map(workspace::save_workspace);
+                    let sessions = configs
+                        .as_ref()
+                        .map(|configs| workspace::snapshot_sessions(configs));
+                    (workspace, sessions)
+                })
+                .await;
+            cx.update(|cx| {
+                AutoSaveBusy::set_busy(cx, false);
+                if let Some(Err(e)) = workspace_result {
+                    log::push(
+                        LogLevel::Warning,
+                        format!("Couldn't save the workspace. {e}"),
+                        cx,
+                    );
+                }
+                if let Some(Err(e)) = sessions_result {
+                    log::push(
+                        LogLevel::Warning,
+                        format!("Couldn't snapshot the sessions. {e}"),
+                        cx,
+                    );
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// The synchronous auto-save used on shutdown paths.
+///
+/// With [`gpui::QuitMode::LastWindowClosed`] a background task could be
+/// killed before its writes land, so the final pass must block until the
+/// bytes are on disk.
+fn auto_save_blocking(cx: &mut App) {
     let opts = cx.global::<AppOptions>();
     let (restore, snapshot_sessions) =
         (opts.restore_workspace_on_launch, opts.auto_save_sessions);
@@ -434,8 +534,13 @@ pub fn handle_window_closed(id: WindowId, cx: &mut App) {
         .try_global::<WindowRegistry>()
         .is_none_or(|registry| registry.window_count() == 0);
     if empty {
-        // No window left means the run is over, crashed or not.
+        // No window left means the run is over, crashed or not. The
+        // process is about to exit, so the last pass must write
+        // synchronously.
+        auto_save_blocking(cx);
         workspace::clear_running_marker();
+    } else {
+        auto_save(cx);
     }
 }
 
@@ -444,7 +549,7 @@ pub fn handle_window_closed(id: WindowId, cx: &mut App) {
 /// With [`gpui::QuitMode::LastWindowClosed`] the last window closing ends
 /// the process, so this runs before the windows go away.
 pub fn quit_application(cx: &mut App) {
-    auto_save(cx);
+    auto_save_blocking(cx);
     workspace::clear_running_marker();
     close_all_windows(cx);
     cx.quit();
@@ -452,6 +557,9 @@ pub fn quit_application(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use cocomo_lib::{
+        ProviderRef, SessionConfig, SessionSettings, SessionType,
+    };
     use gpui::{Context, IntoElement, Render, TestAppContext, Window, div};
 
     use super::*;
@@ -491,6 +599,73 @@ mod tests {
             .0;
         cx.update(|cx| register_window(handle, manager.clone(), cx));
         (handle, manager)
+    }
+
+    /// A minimal dir-compare session config, as the store tests use.
+    fn config_named(name: &str) -> SessionConfig {
+        SessionConfig {
+            name: name.to_string(),
+            session_type: SessionType::DirCompare,
+            left: ProviderRef {
+                provider: "local".to_string(),
+                path: std::path::PathBuf::from("/left"),
+            },
+            right: ProviderRef {
+                provider: "local".to_string(),
+                path: std::path::PathBuf::from("/right"),
+            },
+            center: None,
+            settings: SessionSettings::default(),
+        }
+    }
+
+    /// Install a tokio runtime handle so opened folder tabs can spawn
+    /// their I/O; the returned runtime must outlive the test.
+    fn init_tokio_handle() -> tokio::runtime::Runtime {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        crate::runtime::set_handle();
+        rt
+    }
+
+    /// Redirect the cocomo config dir into `dir`, so auto-save writes
+    /// land in a temp dir instead of the user's real config.
+    fn redirect_config_dir(dir: &std::path::Path) {
+        // SAFETY: nextest runs every test in its own process, and no
+        // other thread reads the environment at this point.
+        unsafe {
+            std::env::set_var("HOME", dir);
+            std::env::set_var("XDG_CONFIG_HOME", dir);
+        }
+    }
+
+    /// The globals every auto-save path reads.
+    fn init_auto_save_globals(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(log::LogBuffer::default());
+            cx.set_global(AppOptions::default());
+            WindowRegistry::init_global(cx);
+            AutoSaveBusy::init_global(cx);
+        });
+    }
+
+    /// Open a window holding one dirty session, so auto-save has work.
+    ///
+    /// The session is named "untitled" so opening it skips history
+    /// recording. The tab's initial comparison scan still completes on a
+    /// tokio worker; sleeping lets its cross-thread wake land while the
+    /// test scheduler is idle, as the scan tests in `state` do.
+    fn open_dirty_test_window(cx: &mut TestAppContext) {
+        let (_handle, manager) = open_test_window(cx);
+        manager.update(cx, |m, cx| {
+            m.open_session_config(config_named("untitled"), cx).unwrap();
+            m.mark_dirty(cx);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
     #[gpui::test]
@@ -537,5 +712,80 @@ mod tests {
             assert_eq!(entry_manager, manager);
             assert_eq!(active_manager(cx), Some(manager));
         });
+    }
+
+    /// While a background pass is in flight, `auto_save` must skip
+    /// instead of interleaving writes with the running pass.
+    #[gpui::test]
+    fn auto_save_skips_while_a_pass_is_in_flight(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        let dir = tempfile::tempdir().unwrap();
+        redirect_config_dir(dir.path());
+        init_auto_save_globals(cx);
+        open_dirty_test_window(cx);
+
+        cx.update(|cx| {
+            // Pretend a background pass is still writing.
+            AutoSaveBusy::set_busy(cx, true);
+            auto_save(cx);
+        });
+        // Had a pass been spawned, its completion would have cleared
+        // the flag by now.
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                AutoSaveBusy::is_busy(cx),
+                "a skipped pass must leave the busy flag as it was"
+            );
+        });
+        assert!(
+            !workspace::workspace_path().exists(),
+            "the skipped pass must not write to disk"
+        );
+    }
+
+    /// Shutdown must not defer writes to a background task: with
+    /// `QuitMode::LastWindowClosed` the process can die before the task
+    /// runs, so the blocking save must be done when it returns.
+    #[gpui::test]
+    fn auto_save_blocking_writes_immediately(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        let dir = tempfile::tempdir().unwrap();
+        redirect_config_dir(dir.path());
+        init_auto_save_globals(cx);
+        open_dirty_test_window(cx);
+
+        cx.update(auto_save_blocking);
+        // No executor pumping: the bytes are on disk before the call
+        // returned.
+        assert!(
+            workspace::workspace_path().exists(),
+            "the workspace file must be written synchronously"
+        );
+        let snapshots = workspace::load_snapshot_sessions();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].name, "untitled");
+    }
+
+    /// With nothing open and nothing dirty, `auto_save` must not claim
+    /// the busy flag or write anything.
+    #[gpui::test]
+    fn auto_save_without_dirty_state_is_a_no_op(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        redirect_config_dir(dir.path());
+        init_auto_save_globals(cx);
+
+        cx.update(auto_save);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                !AutoSaveBusy::is_busy(cx),
+                "a no-op pass must not claim the busy flag"
+            );
+        });
+        assert!(
+            !workspace::workspace_path().exists(),
+            "a no-op pass must not write to disk"
+        );
     }
 }
