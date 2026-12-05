@@ -1925,11 +1925,14 @@ impl AppState {
                                 cx.notify();
                             }
                             Err(e) => {
+                                state.error =
+                                    Some(format!("Merge scan failed: {e}"));
                                 log::push(
                                     LogLevel::Error,
                                     format!("Merge scan failed: {e}"),
                                     cx,
                                 );
+                                cx.notify();
                             }
                         }
                     });
@@ -2095,6 +2098,13 @@ impl AppState {
                                 );
                             }
                             Err(e) => {
+                                state.notice = Some(
+                                    format!(
+                                        "Content comparison failed, showing \
+                                         metadata only: {e}"
+                                    )
+                                    .into(),
+                                );
                                 log::push(
                                     LogLevel::Error,
                                     format!("Content comparison failed: {e}"),
@@ -5102,6 +5112,133 @@ mod tests {
             assert!(state.nav_steps().is_empty());
         });
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A failed ancestor scan surfaces as an error instead of leaving
+    /// the merge column silently empty.
+    #[gpui::test]
+    fn merge_scan_failure_surfaces_error(cx: &mut TestAppContext) {
+        // The merge scan runs over the tokio bridge.
+        let _rt = init_tokio_handle();
+        init_log_globals(cx);
+        // The scan's completion wakes from a tokio worker thread, so the
+        // test executor must be allowed to park and wait for it.
+        cx.executor().allow_parking();
+
+        // A real on-disk pair so the main scan succeeds, while the
+        // ancestor endpoint points at a directory that does not exist,
+        // so the merge scan fails.
+        let base = std::env::temp_dir().join("cocomo-state-merge-fail");
+        let _ = std::fs::remove_dir_all(&base);
+        let left_root = base.join("left");
+        let right_root = base.join("right");
+        std::fs::create_dir_all(&left_root).unwrap();
+        std::fs::create_dir_all(&right_root).unwrap();
+        let center_absent = base.join("center-absent");
+
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(
+                Endpoint::local(&left_root),
+                Endpoint::local(&right_root),
+                "merge-fail".into(),
+                cx,
+            );
+            state.session_type = SessionType::DirMerge;
+            state.center = Some(Endpoint::local(&center_absent));
+            // Isolate the merge scan; the content pass is out of scope.
+            state.settings.compare_files = false;
+            state
+        });
+
+        state.update(cx, |state, cx| state.load_comparison(cx));
+        // Drive both executors until the merge scan's failure lands.
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let errored = state.read_with(cx, |state, _cx| {
+                state
+                    .error()
+                    .is_some_and(|e| e.contains("Merge scan failed"))
+            });
+            if errored {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        state.update(cx, |state, _cx| {
+            let error = state
+                .error()
+                .expect("merge scan failure surfaces as an error");
+            assert!(
+                error.contains("Merge scan failed"),
+                "unexpected error: {error}"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A failed content pass shows a "metadata only" notice instead of
+    /// silently keeping the metadata-only comparison.
+    #[gpui::test]
+    fn content_pass_failure_shows_metadata_only_notice(
+        cx: &mut TestAppContext,
+    ) {
+        let _rt = init_tokio_handle();
+        init_log_globals(cx);
+        cx.executor().allow_parking();
+
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "content-fail".into(),
+                cx,
+            );
+            // An eligible Equal file pair gives the content pass one
+            // candidate, so its cancellation check runs.
+            state.set_comparison_for_test(comparison(vec![entry(
+                "file.txt",
+                DirEntryStatus::Equal,
+                Some(info("file.txt", 100, "2026-01-01T00:00:00+00:00")),
+                Some(info("file.txt", 100, "2026-01-01T00:00:00+00:00")),
+            )]));
+            state
+        });
+
+        state.update(cx, |state, cx| {
+            state.loading = true;
+            // Pre-cancel the token so the pass aborts deterministically
+            // in its Err arm with FsError::Cancelled, the only failure
+            // mode compare_content_pair_node has.
+            let token = CancellationToken::new();
+            token.cancel();
+            state.cancel_token = Some(token);
+            // Keep load_revision unchanged so the pass reaches the Err
+            // arm instead of the superseded-load early return.
+            let revision = state.load_revision;
+            state.start_content_pass(revision, cx);
+        });
+
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let noticed = state.read_with(cx, |state, _cx| {
+                state.notice().is_some_and(|n| n.contains("metadata only"))
+            });
+            if noticed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        state.update(cx, |state, _cx| {
+            let notice = state
+                .notice()
+                .expect("content pass failure shows a metadata-only notice");
+            assert!(
+                notice.contains("metadata only"),
+                "unexpected notice: {notice}"
+            );
+        });
     }
 
     #[gpui::test]
