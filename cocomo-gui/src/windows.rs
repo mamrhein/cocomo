@@ -403,9 +403,8 @@ pub fn auto_save(cx: &mut App) {
         async move {
             let (workspace_result, sessions_result) = cx
                 .background_spawn(async move {
-                    let workspace = snapshot
-                        .as_ref()
-                        .map(|snapshot| workspace::save_workspace(snapshot));
+                    let workspace =
+                        snapshot.as_ref().map(workspace::save_workspace);
                     let sessions = configs
                         .as_ref()
                         .map(|configs| workspace::snapshot_sessions(configs));
@@ -756,7 +755,7 @@ mod tests {
         init_auto_save_globals(cx);
         open_dirty_test_window(cx);
 
-        cx.update(|cx| auto_save_blocking(cx));
+        cx.update(auto_save_blocking);
         // No executor pumping: the bytes are on disk before the call
         // returned.
         assert!(
@@ -776,7 +775,7 @@ mod tests {
         redirect_config_dir(dir.path());
         init_auto_save_globals(cx);
 
-        cx.update(|cx| auto_save(cx));
+        cx.update(auto_save);
         cx.run_until_parked();
         cx.update(|cx| {
             assert!(
