@@ -38,6 +38,7 @@ use gpui::{
             Input, InputState, Outdent as TextOutdent, Paste as TextPaste,
             Redo as TextRedo, SelectAll as TextSelectAll, Undo as TextUndo,
         },
+        label::Label,
         notification::Notification,
         text::TextView,
         v_flex,
@@ -1465,9 +1466,7 @@ pub fn register_menu_handlers(cx: &mut App) {
             // Created before opening: the dialog builder re-runs on every
             // layer rebuild, so persistent entities must live outside it.
             let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Session name")
-                    .default_value(default_name)
+                InputState::new(window, cx).default_value(default_name)
             });
             let initial_focus = Cell::new(true);
             window.open_dialog(cx, move |dialog, window, cx| {
@@ -1478,7 +1477,12 @@ pub fn register_menu_handlers(cx: &mut App) {
                 let save_input = input.clone();
                 dialog
                     .title("Save session as")
-                    .child(Input::new(&input))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new("Session name").text_sm())
+                            .child(Input::new(&input)),
+                    )
                     .footer(
                         h_flex()
                             .justify_end()
@@ -1842,9 +1846,7 @@ pub fn register_menu_handlers(cx: &mut App) {
         };
         crate::windows::defer_window_update(window, cx, move |window, cx| {
             let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("File path")
-                    .default_value(default_path)
+                InputState::new(window, cx).default_value(default_path)
             });
             let initial_focus = Cell::new(true);
             window.open_dialog(cx, move |dialog, window, cx| {
@@ -1861,7 +1863,12 @@ pub fn register_menu_handlers(cx: &mut App) {
                             Side::Right => "right",
                         }
                     ))
-                    .child(Input::new(&input))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new("File path").text_sm())
+                            .child(Input::new(&input)),
+                    )
                     .footer(
                         h_flex()
                             .justify_end()
@@ -2891,6 +2898,25 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Renders one frame and returns the text the window painted, in
+    /// paint order. Only observed text elements (labels, not input
+    /// placeholders) are recorded, so this asserts a string is
+    /// *visibly drawn*.
+    fn painted_texts(
+        cx: &mut gpui::TestAppContext,
+        window: AnyWindowHandle,
+    ) -> Vec<String> {
+        use gpui::test::TestWindowExt as _;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            gpui::base::test_support::texts(window)
+                .into_iter()
+                .map(|text| text.text().to_string())
+                .collect()
+        })
+        .expect("window is gone")
+    }
+
     /// The About command opens its dialog even when the dispatch
     /// reaches no focused window at all.
     #[gpui::test]
@@ -2907,7 +2933,9 @@ mod tests {
     }
 
     /// The save-as prompt resolves the fallback window and manager, so
-    /// the session-name dialog opens while focus is lost.
+    /// the session-name dialog opens while focus is lost. The name
+    /// field must carry a visible label, not only a placeholder that
+    /// vanishes on typing.
     #[gpui::test]
     fn save_session_as_opens_the_name_dialog(cx: &mut gpui::TestAppContext) {
         let (window, _manager, _rt) =
@@ -2916,6 +2944,42 @@ mod tests {
         assert!(
             dialog_is_open(cx, window),
             "Save session as… must open the name dialog"
+        );
+        let texts = painted_texts(cx, window);
+        assert!(
+            texts.iter().any(|text| text == "Session name"),
+            "the name field must paint a visible 'Session name' label; \
+             painted: {texts:?}"
+        );
+    }
+
+    /// The open-file prompt resolves the active text session and opens
+    /// its path dialog; the path field must carry a visible label.
+    #[gpui::test]
+    fn open_file_opens_the_path_dialog_with_a_label(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, manager, _rt) =
+            setup_folder_window(cx, "cocomo-menus-open-file");
+        // Open file… is pane-specific: it needs an active text compare.
+        manager.update(cx, |m, cx| {
+            m.add_text_diff_tab_from_texts(
+                "a\nb\n",
+                "a\nB\n",
+                "open-file-test".into(),
+                cx,
+            );
+        });
+        dispatch_menu_action(cx, window, OpenFile);
+        assert!(
+            dialog_is_open(cx, window),
+            "Open file… must open the path dialog"
+        );
+        let texts = painted_texts(cx, window);
+        assert!(
+            texts.iter().any(|text| text == "File path"),
+            "the path field must paint a visible 'File path' label; painted: \
+             {texts:?}"
         );
     }
 

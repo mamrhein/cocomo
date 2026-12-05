@@ -44,6 +44,7 @@ use gpui::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
+        label::Label,
         v_flex,
     },
     div,
@@ -215,14 +216,9 @@ fn open_credential_dialog(
         return;
     };
     let Ok((user_input, secret_input)) = window.update(cx, |_, window, cx| {
-        let user_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Username (optional)")
-        });
-        let secret_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Password")
-                .masked(true)
-        });
+        let user_input = cx.new(|cx| InputState::new(window, cx));
+        let secret_input =
+            cx.new(|cx| InputState::new(window, cx).masked(true));
         (user_input, secret_input)
     }) else {
         return;
@@ -249,8 +245,23 @@ fn open_credential_dialog(
                                      only.",
                                 )),
                         )
-                        .child(Input::new(&user_input))
-                        .child(Input::new(&secret_input).mask_toggle()),
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    Label::new("Username (optional)")
+                                        .text_sm(),
+                                )
+                                .child(Input::new(&user_input)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(Label::new("Password").text_sm())
+                                .child(
+                                    Input::new(&secret_input).mask_toggle(),
+                                ),
+                        ),
                 )
                 .footer(
                     h_flex()
@@ -352,5 +363,70 @@ mod tests {
             None
         );
         clear_credentials();
+    }
+
+    /// Minimal root view: the dialog under test is an overlay, so the
+    /// window content itself is irrelevant.
+    struct BareRoot;
+
+    impl gpui::Render for BareRoot {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div()
+        }
+    }
+
+    /// UI integration test: the credential dialog must label both
+    /// fields visibly, not rely on placeholders that vanish on typing.
+    #[gpui::test]
+    fn credential_dialog_labels_its_fields(cx: &mut gpui::TestAppContext) {
+        use gpui::test::TestWindowExt as _;
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+        let window = cx.update(|cx| {
+            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| BareRoot)
+            })
+            .expect("failed to open the test window")
+            .0
+        });
+        // The dialog opens on the active window; in a headless test a
+        // freshly opened window is not active until it is activated.
+        cx.update_window(window, |_, window, _cx| window.activate_window())
+            .expect("window is gone");
+        cx.update(|cx| {
+            open_credential_dialog(
+                "ftp://creds-test.example".into(),
+                "The session".into(),
+                Rc::new(|_| {}),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let painted = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                gpui::base::test_support::texts(window)
+                    .into_iter()
+                    .map(|text| text.text().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .expect("window is gone");
+        assert!(
+            painted.iter().any(|text| text == "Username (optional)"),
+            "the username field must paint a visible label; painted: \
+             {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|text| text == "Password"),
+            "the password field must paint a visible label; painted: \
+             {painted:?}"
+        );
     }
 }
