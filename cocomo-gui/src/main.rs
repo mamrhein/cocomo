@@ -48,14 +48,15 @@ use anyhow::Result;
 use clap::Parser;
 use cocomo_lib::Endpoint;
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, WindowBounds,
-    WindowId, WindowOptions, application as create_application,
+    App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, WeakEntity,
+    WindowBounds, WindowId, WindowOptions, application as create_application,
     component::WindowExt as _, px, size,
 };
 
 use crate::{
-    cli::{Cli, Startup, StartupSession},
+    cli::{Cli, PendingStartup, PendingStartupSession, StartupSession},
     file_formats::FileFormatRegistry,
+    log::LogLevel,
     menus::{register_menu_handlers, set_app_menus},
     options::AppOptions,
     session_manager::{GuiSessionManager, create_window_manager},
@@ -79,19 +80,20 @@ fn main() -> Result<()> {
     // can use `Handle::block_on`. The runtime guard is kept alive for the
     // entire duration of the gpui event loop.
     //
-    // The runtime must exist before the startup decision is resolved:
-    // remote endpoint arguments connect through tokio-based providers and
-    // validate via async metadata.
+    // The runtime must exist before the first window opens: the startup
+    // endpoints resolve inside that window, and remote endpoint arguments
+    // connect through tokio-based providers and validate via async
+    // metadata.
     let rt = tokio::runtime::Runtime::new()
         .expect("failed to create tokio runtime");
     let _rt_guard = rt.enter();
     runtime::set_handle();
 
-    // Parse the CLI arguments and resolve them into the startup decision.
-    // Argument-level problems (unresolvable endpoints, wrong types) exit
-    // with a message before any window is opened.
-    let cli = Cli::parse();
-    let startup = rt.block_on(cli.startup())?;
+    // Parse the CLI arguments into the pending startup decision. The
+    // endpoints resolve inside the first window, so argument-level
+    // problems (unresolvable endpoints, wrong types) are reported there
+    // instead of ending the run before any window is opened.
+    let pending = Cli::parse().pending_startup();
 
     create_application().with_assets(assets::AppAssets).run(
         move |cx: &mut App| {
@@ -156,7 +158,7 @@ fn main() -> Result<()> {
             })
             .detach();
 
-            open_initial_windows(startup, crashed, cx);
+            open_initial_windows(pending, crashed, cx);
             cx.activate(true);
         },
     );
@@ -175,30 +177,24 @@ fn on_window_closed(id: WindowId, cx: &mut App) {
 /// behind. Explicit CLI paths always win. Otherwise the saved workspace is
 /// restored when the user asked for it, and a run that did not quit
 /// cleanly is offered back the sessions it had open when it died.
-fn open_initial_windows(startup: Startup, crashed: bool, cx: &mut App) {
-    match startup {
-        Startup::Session(startup) => {
-            let StartupSession {
-                left,
-                right,
-                is_dir,
-                content,
-            } = *startup;
-            // An unset right side opens on an empty path: the view's path
-            // bar shows its placeholder and the user fills the side in.
-            let right = right.unwrap_or_else(|| Endpoint::local(""));
+fn open_initial_windows(pending: PendingStartup, crashed: bool, cx: &mut App) {
+    match pending {
+        PendingStartup::Session(session) => {
+            // The window opens on the Home tab right away: resolving a
+            // remote endpoint can take arbitrarily long, and the launch
+            // must not hang before it shows anything.
             let manager = create_window_manager(cx);
+            manager.update(cx, |m, cx| m.open_home(cx));
             open_window(manager.clone(), cx);
-            manager.update(cx, |m, cx| {
-                if is_dir {
-                    m.add_folder_tab(left, right, content, cx);
-                } else {
-                    let kind = FileFormatRegistry::view_kind(left.path(), cx);
-                    m.add_file_pair_tab(kind, left, right, None, cx);
-                }
-            });
+            log::push(LogLevel::Info, "Resolving the startup endpoints…", cx);
+            resolve_startup_in_window(
+                *session,
+                cli::DEFAULT_STARTUP_TIMEOUT,
+                manager,
+                cx,
+            );
         }
-        Startup::Welcome => {
+        PendingStartup::Welcome => {
             let restore =
                 cx.global::<AppOptions>().restore_workspace_on_launch;
             let mut restored = 0;
@@ -247,6 +243,105 @@ fn open_window(manager: Entity<GuiSessionManager>, cx: &mut App) {
     windows::register_window(handle, manager, cx);
 }
 
+/// Resolve the startup endpoints inside the already-open window.
+///
+/// The window shows its Home tab while the resolution runs on the tokio
+/// runtime; the gpui task only waits for the join handle. On success the
+/// session's tab is added to the window, on failure the problem is
+/// reported inside it (see [`report_startup_failure`]). A window closed
+/// mid-resolution leaves the registry, so its manager is no longer
+/// written to.
+fn resolve_startup_in_window(
+    session: PendingStartupSession,
+    timeout: Duration,
+    manager: Entity<GuiSessionManager>,
+    cx: &mut App,
+) {
+    let weak = manager.downgrade();
+    let resolution = crate::runtime::spawn_on_tokio(async move {
+        cli::resolve_startup(session, timeout).await
+    });
+    cx.spawn(|cx: &mut AsyncApp| {
+        let async_app = cx.clone();
+        async move {
+            let result = match resolution.await {
+                Ok(result) => result,
+                Err(err) => Err(anyhow::anyhow!(
+                    "the startup endpoint resolution failed: {err}"
+                )),
+            };
+            async_app.update(|cx| match result {
+                Ok(session) => add_startup_session(session, weak, cx),
+                Err(err) => report_startup_failure(err.to_string(), weak, cx),
+            });
+        }
+    })
+    .detach();
+}
+
+/// Add the resolved session's tab to the window it was launched for.
+///
+/// The result is dropped when the window closed while the endpoints
+/// resolved: the weak upgrade then fails, and the registry check confirms
+/// the window is gone before anything is written to it.
+fn add_startup_session(
+    session: StartupSession,
+    manager: WeakEntity<GuiSessionManager>,
+    cx: &mut App,
+) {
+    let StartupSession {
+        left,
+        right,
+        is_dir,
+        content,
+    } = session;
+    let Some(manager) = manager.upgrade() else {
+        return;
+    };
+    if windows::WindowRegistry::window_for(&manager, cx).is_none() {
+        return;
+    }
+    // An unset right side opens on an empty path: the view's path bar
+    // shows its placeholder and the user fills the side in.
+    let right = right.unwrap_or_else(|| Endpoint::local(""));
+    manager.update(cx, |m, cx| {
+        if is_dir {
+            m.add_folder_tab(left, right, content, cx);
+        } else {
+            let kind = FileFormatRegistry::view_kind(left.path(), cx);
+            m.add_file_pair_tab(kind, left, right, None, cx);
+        }
+    });
+}
+
+/// Report a failed startup resolution inside the window: a log entry
+/// plus an alert dialog naming the problem. The window stays on its Home
+/// tab, so the user can pick a session from it instead of losing the run.
+fn report_startup_failure(
+    message: String,
+    manager: WeakEntity<GuiSessionManager>,
+    cx: &mut App,
+) {
+    log::push(LogLevel::Error, message.clone(), cx);
+    let Some(handle) = manager
+        .upgrade()
+        .and_then(|manager| windows::WindowRegistry::window_for(&manager, cx))
+    else {
+        // The window is gone: there is no surface left to report to.
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        let message = message.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            // Clone per builder call: the builder is an `Fn` closure
+            // that may run on every layer rebuild.
+            alert
+                .title("Could not open the startup session")
+                .description(message.clone())
+        });
+    });
+}
+
 /// Ask whether to bring back the sessions snapshotted during the run that
 /// did not quit cleanly.
 ///
@@ -272,4 +367,232 @@ fn offer_crash_recovery(cx: &mut App) {
                 })
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use cocomo_lib::SessionType;
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div};
+
+    use super::*;
+    use crate::session_manager::SavedSessionStore;
+
+    /// Minimal root so a headless window can stand in for the startup
+    /// window without the full window chrome.
+    struct EmptyRoot;
+
+    impl Render for EmptyRoot {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// Open a headless window on a fresh manager's Home tab and register
+    /// it: the state a startup session begins from.
+    fn open_home_test_window(
+        cx: &mut TestAppContext,
+    ) -> Entity<GuiSessionManager> {
+        let store = cx.new(|_| {
+            SavedSessionStore::new(PathBuf::from("/tmp/cocomo-startup-tests"))
+        });
+        let manager = cx.new(|_| GuiSessionManager::new(store));
+        let handle = cx
+            .update(|cx| {
+                gpui::open_window(
+                    gpui::WindowOptions::default(),
+                    cx,
+                    |_, cx| cx.new(|_| EmptyRoot),
+                )
+            })
+            .expect("failed to open the test window")
+            .0;
+        cx.update(|cx| {
+            windows::register_window(handle, manager.clone(), cx);
+            manager.update(cx, |m, cx| m.open_home(cx));
+        });
+        manager
+    }
+
+    /// Install a tokio runtime handle so the startup resolution can run;
+    /// the returned runtime must outlive the test.
+    fn init_tokio_handle() -> tokio::runtime::Runtime {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        crate::runtime::set_handle();
+        rt
+    }
+
+    /// Redirect the cocomo config dir into `dir`, so nothing lands in the
+    /// user's real config.
+    fn redirect_config_dir(dir: &std::path::Path) {
+        // SAFETY: nextest runs every test in its own process, and no
+        // other thread reads the environment at this point.
+        unsafe {
+            std::env::set_var("HOME", dir);
+            std::env::set_var("XDG_CONFIG_HOME", dir);
+        }
+    }
+
+    /// Give the FTP test credentials, so a stalled FTP endpoint reaches
+    /// the network stage instead of failing on authentication first. The
+    /// variables are never restored: nextest runs every test in its own
+    /// process (see [`redirect_config_dir`]).
+    fn set_ftp_test_credentials() {
+        // SAFETY: nextest runs every test in its own process, and no
+        // other thread reads the environment at this point.
+        unsafe {
+            std::env::set_var("COCOMO_FTP_USER", "tester");
+            std::env::set_var("COCOMO_FTP_PASSWORD", "secret");
+        }
+    }
+
+    /// The globals the startup path reads or writes.
+    fn init_startup_globals(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(log::LogBuffer::default());
+            cx.set_global(log::LogPaneOpen(false));
+            cx.set_global(AppOptions::default());
+            windows::WindowRegistry::init_global(cx);
+        });
+    }
+
+    /// The session type of the first registered window's active tab.
+    fn active_session_type(cx: &mut App) -> SessionType {
+        let manager = windows::WindowRegistry::active_manager(cx)
+            .expect("the startup window is registered");
+        manager
+            .read(cx)
+            .active_config()
+            .expect("the window shows a session")
+            .session_type
+    }
+
+    /// The startup window is live on its Home tab while the endpoints
+    /// resolve, and the resolved session's tab takes over once they
+    /// answer.
+    #[gpui::test]
+    fn session_startup_resolves_inside_the_open_window(
+        cx: &mut TestAppContext,
+    ) {
+        let _rt = init_tokio_handle();
+        let dir = tempfile::tempdir().unwrap();
+        redirect_config_dir(dir.path());
+        init_startup_globals(cx);
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+
+        cx.update(|cx| {
+            open_initial_windows(
+                PendingStartup::Session(Box::new(PendingStartupSession {
+                    left: left.path().to_str().unwrap().to_owned(),
+                    right: Some(right.path().to_str().unwrap().to_owned()),
+                    profile: None,
+                    content: false,
+                })),
+                false,
+                cx,
+            )
+        });
+
+        // The window is live and shows Home before the resolution's wake
+        // can run: the completion task has had no chance to update the
+        // manager yet, however fast the local endpoints answer.
+        cx.update(|cx| {
+            assert_eq!(
+                cx.global::<windows::WindowRegistry>().window_count(),
+                1
+            );
+            assert_eq!(active_session_type(cx), SessionType::Home);
+        });
+
+        // Let the tokio resolution finish and its cross-thread wake land,
+        // as the scan tests in `state` do.
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(
+                active_session_type(cx),
+                SessionType::DirCompare,
+                "the resolved session must take over the window"
+            );
+        });
+    }
+
+    /// An endpoint that never answers is reported inside the window — a
+    /// log entry naming the timeout — instead of hanging the launch; the
+    /// window stays on its Home tab.
+    #[gpui::test]
+    fn stalled_startup_endpoint_is_reported_in_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        let _rt = init_tokio_handle();
+        let dir = tempfile::tempdir().unwrap();
+        redirect_config_dir(dir.path());
+        set_ftp_test_credentials();
+        init_startup_globals(cx);
+
+        // A listener that never accepts: the kernel completes the TCP
+        // handshake from the backlog, but the server never sends its
+        // greeting, so the metadata await stalls.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let manager = open_home_test_window(cx);
+        cx.update(|cx| {
+            resolve_startup_in_window(
+                PendingStartupSession {
+                    left: format!("ftp://127.0.0.1:{port}/pub"),
+                    right: None,
+                    profile: None,
+                    content: false,
+                },
+                // The budget is the one the launch would pass, made small
+                // so the test does not wait it out.
+                Duration::from_millis(200),
+                manager,
+                cx,
+            )
+        });
+
+        // The window shows Home while the resolution stalls.
+        cx.update(|cx| {
+            assert_eq!(active_session_type(cx), SessionType::Home);
+        });
+
+        // The timeout error must arrive well before this point.
+        std::thread::sleep(Duration::from_millis(500));
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            assert_eq!(
+                active_session_type(cx),
+                SessionType::Home,
+                "a failed startup must leave the window on Home"
+            );
+            let errors: Vec<String> = cx
+                .global::<log::LogBuffer>()
+                .entries()
+                .filter(|entry| entry.level == log::LogLevel::Error)
+                .map(|entry| entry.message.to_string())
+                .collect();
+            assert!(
+                errors.iter().any(|message| {
+                    message.contains("timed out")
+                        && message.contains(&format!("127.0.0.1:{port}"))
+                }),
+                "the timeout must be logged: {errors:?}"
+            );
+        });
+    }
 }

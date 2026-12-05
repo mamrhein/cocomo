@@ -9,10 +9,12 @@
 
 //! Command-line argument definitions and startup policy.
 //!
-//! [`Cli`] parses the arguments; [`Cli::startup`] resolves them into a
-//! [`Startup`] decision — parse each side as a path or URL, resolve it to
-//! an [`Endpoint`], and validate the pair — so `main` only has to seed the
-//! session manager and open the window.
+//! [`Cli`] parses the arguments; [`Cli::pending_startup`] turns them into
+//! a [`PendingStartup`] decision without resolving anything, so the first
+//! window can open immediately. The window resolves the arguments through
+//! [`resolve_startup`] — parse each side as a path or URL, resolve it to
+//! an [`Endpoint`], and validate the pair — bounded by
+//! [`DEFAULT_STARTUP_TIMEOUT`].
 //!
 //! Zero, one, or two paths are accepted: none opens the welcome screen,
 //! one opens the view matching the node type with only the left side set,
@@ -22,15 +24,17 @@
 //! the folder-compare view loads its comparison asynchronously and
 //! surfaces failures in the UI (see [`crate::state::AppState`]), which
 //! is the GUI equivalent of the TUI's startup comparison failures.
-//! Argument-level problems (unresolvable endpoints, wrong types) still
-//! exit with a message before the window is opened.
+//! Argument-level problems (unresolvable endpoints, wrong types) are
+//! reported inside the window that is already open — a log entry plus an
+//! alert dialog — instead of ending the run before any window exists;
+//! the window stays on its Home tab so the user can pick sessions from it.
 //!
 //! Remote endpoints resolve through the shared `cocomo-lib` resolver
-//! (profile store, environment, then keychain). Command-line endpoints
-//! are resolved before any window exists, so a [`NullPrompter`] backs
-//! that first resolution: whatever the profile store, the environment,
-//! and the keychain do not supply must come from a profile given with
-//! `--profile`. Once the window is up, runtime opens use the
+//! (profile store, environment, then keychain). The startup resolution
+//! runs with a [`NullPrompter`]: whatever the profile store, the
+//! environment, and the keychain do not supply must come from a profile
+//! given with `--profile`, because a GUI launch must never block on a
+//! terminal prompt. Once the window is up, runtime opens use the
 //! dialog-backed [`crate::credentials::DialogPrompter`].
 
 use std::{sync::Arc, time::Duration};
@@ -43,7 +47,7 @@ use cocomo_lib::{
 
 /// How long one startup side may take to resolve and answer its first
 /// metadata request before the run gives up on it.
-const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// cocomo — COmpare, COpy & MOve directories and files.
 #[derive(Parser, Debug)]
@@ -65,23 +69,12 @@ pub(crate) struct Cli {
     pub profile: Option<String>,
 }
 
-/// The startup decision derived from the parsed [`Cli`] arguments.
-pub(crate) enum Startup {
-    /// No paths were given: start with the Home tab, the start screen
-    /// for launching new sessions and reopening saved ones.
-    Welcome,
-
-    /// Valid paths were given: open a tab for them at startup. Boxed to
-    /// keep the enum small (`StartupSession` is larger than the other
-    /// variants' payloads).
-    Session(Box<StartupSession>),
-}
-
 /// The startup decision before any endpoint was resolved.
 ///
-/// The split from [`Startup`] lets the window open while the arguments are
-/// still raw: resolving a remote endpoint can take arbitrarily long (or
-/// never return), and a GUI launch must not hang before it shows anything.
+/// Splitting the decision from [`resolve_startup`] lets the window open
+/// while the arguments are still raw: resolving a remote endpoint can
+/// take arbitrarily long (or never return), and a GUI launch must not
+/// hang before it shows anything.
 pub(crate) enum PendingStartup {
     /// No paths were given: start with the Home tab, the start screen
     /// for launching new sessions and reopening saved ones.
@@ -244,30 +237,6 @@ impl Cli {
             content: self.content,
         }))
     }
-
-    /// Resolve the parsed arguments into a [`Startup`] decision, bounded
-    /// by [`DEFAULT_STARTUP_TIMEOUT`].
-    ///
-    /// Convenience for callers that resolve before any window exists.
-    ///
-    /// Must be called with a tokio runtime entered (the GUI creates its
-    /// runtime before resolving startup so remote providers can connect).
-    ///
-    /// Argument-level problems (an unparsable URL, an endpoint that
-    /// cannot be resolved, a mixed directory/file pair) are returned as
-    /// errors so the binary exits with a message; a comparison that fails
-    /// later on otherwise valid endpoints is surfaced in the UI by the
-    /// session's [`AppState`](crate::state::AppState).
-    pub(crate) async fn startup(&self) -> Result<Startup> {
-        match self.pending_startup() {
-            PendingStartup::Welcome => Ok(Startup::Welcome),
-            PendingStartup::Session(session) => {
-                let session =
-                    resolve_startup(*session, DEFAULT_STARTUP_TIMEOUT).await?;
-                Ok(Startup::Session(Box::new(session)))
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -281,16 +250,13 @@ mod tests {
     /// endpoint fails fast.
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// Resolve a parsed CLI into its startup decision through the
-    /// functions the window uses, bypassing the production timeout.
-    async fn startup_of(cli: &Cli) -> Result<Startup> {
-        match cli.pending_startup() {
-            PendingStartup::Welcome => Ok(Startup::Welcome),
-            PendingStartup::Session(session) => {
-                let session = resolve_startup(*session, TEST_TIMEOUT).await?;
-                Ok(Startup::Session(Box::new(session)))
-            }
-        }
+    /// Resolve a parsed CLI into the session its arguments describe,
+    /// bypassing the production timeout.
+    async fn startup_of(cli: &Cli) -> Result<StartupSession> {
+        let PendingStartup::Session(session) = cli.pending_startup() else {
+            panic!("a CLI without paths must not be resolved");
+        };
+        resolve_startup(*session, TEST_TIMEOUT).await
     }
 
     #[test]
@@ -331,12 +297,6 @@ mod tests {
         assert_eq!(cli.left.as_deref(), Some("ftp://host.example/pub"));
         assert_eq!(cli.right.as_deref(), Some("./mirror"));
         assert_eq!(cli.profile.as_deref(), Some("prod"));
-    }
-
-    #[tokio::test]
-    async fn no_paths_starts_at_the_welcome_screen() {
-        let cli = Cli::try_parse_from(["cocomo-gui"]).unwrap();
-        assert!(matches!(startup_of(&cli).await.unwrap(), Startup::Welcome));
     }
 
     #[test]
@@ -384,9 +344,9 @@ mod tests {
             right.path().to_str().unwrap(),
         ])
         .unwrap();
-        let Startup::Session(session) = startup_of(&cli).await.unwrap() else {
-            panic!("a directory pair must start a session");
-        };
+        let session = startup_of(&cli)
+            .await
+            .expect("a directory pair must start a session");
         assert!(session.is_dir);
         assert!(session.right.is_some());
     }
@@ -397,9 +357,9 @@ mod tests {
         let cli =
             Cli::try_parse_from(["cocomo-gui", left.path().to_str().unwrap()])
                 .unwrap();
-        let Startup::Session(session) = startup_of(&cli).await.unwrap() else {
-            panic!("a single directory must start a session");
-        };
+        let session = startup_of(&cli)
+            .await
+            .expect("a single directory must start a session");
         assert!(session.is_dir);
         assert!(session.right.is_none());
     }
@@ -411,9 +371,9 @@ mod tests {
         fs_err::tokio::write(&file, b"a").await.unwrap();
         let cli = Cli::try_parse_from(["cocomo-gui", file.to_str().unwrap()])
             .unwrap();
-        let Startup::Session(session) = startup_of(&cli).await.unwrap() else {
-            panic!("a single file must start a session");
-        };
+        let session = startup_of(&cli)
+            .await
+            .expect("a single file must start a session");
         assert!(!session.is_dir);
         assert!(session.right.is_none());
     }
@@ -428,10 +388,10 @@ mod tests {
             &format!("file://{}", right.path().display()),
         ])
         .unwrap();
-        assert!(matches!(
-            startup_of(&cli).await.unwrap(),
-            Startup::Session(_)
-        ));
+        let session = startup_of(&cli)
+            .await
+            .expect("a file URL pair must start a session");
+        assert!(session.right.is_some());
     }
 
     #[tokio::test]
@@ -496,9 +456,9 @@ mod tests {
             right.to_str().unwrap(),
         ])
         .unwrap();
-        let Startup::Session(session) = startup_of(&cli).await.unwrap() else {
-            panic!("a file pair must start a session");
-        };
+        let session = startup_of(&cli)
+            .await
+            .expect("a file pair must start a session");
         assert!(!session.is_dir);
         assert!(session.right.is_some());
     }

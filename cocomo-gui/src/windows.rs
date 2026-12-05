@@ -82,6 +82,25 @@ impl WindowRegistry {
         self.entries.iter().map(|e| &e.manager)
     }
 
+    /// The handle of the live window owned by `manager`, if that window is
+    /// still registered.
+    ///
+    /// Background completions use this to drop results whose window was
+    /// closed while they ran: a closed window leaves the registry, so its
+    /// manager must not be written to any more.
+    pub fn window_for(
+        manager: &Entity<GuiSessionManager>,
+        cx: &App,
+    ) -> Option<AnyWindowHandle> {
+        let registry = cx.try_global::<Self>()?;
+        let manager_id = manager.entity_id();
+        registry
+            .entries
+            .iter()
+            .find(|entry| entry.manager.entity_id() == manager_id)
+            .map(|entry| entry.handle)
+    }
+
     /// The handles of all live windows.
     fn handles(&self) -> Vec<AnyWindowHandle> {
         self.entries.iter().map(|e| e.handle).collect()
