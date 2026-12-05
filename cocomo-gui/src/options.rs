@@ -24,10 +24,10 @@ use cocomo_lib::{
 };
 use gpui::{
     AnyElement, App, AppContext as _, ElementId, Entity, FontWeight, Rgba,
-    SharedString, Window,
+    SharedString, TestSupportExt as _, Window,
     base::Selectable as _,
     component::{
-        ActiveTheme, Sizable as _, WindowExt as _,
+        ActiveTheme, Sizable as _, Theme, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -258,6 +258,12 @@ pub fn command_visible(id: &str, cx: &App) -> bool {
 /// The dialog's page tabs, in order.
 const PAGES: [&str; 3] = ["General", "Colors", "Commands"];
 
+/// Index of the Colors page in [`PAGES`].
+const COLORS_PAGE: usize = 1;
+
+/// Index of the Commands page in [`PAGES`].
+const COMMANDS_PAGE: usize = 2;
+
 /// The color fields of the Colors page, in display order.
 const COLOR_FIELDS: [(&str, &str); 4] = [
     ("important", "Important difference"),
@@ -287,6 +293,11 @@ struct OptionsDraft {
     color_inputs: Option<HashMap<String, Entity<InputState>>>,
     /// Binding inputs, created on first visit of the Commands page.
     binding_inputs: Option<HashMap<String, Entity<InputState>>>,
+    /// Validation problems that belong to one field, keyed
+    /// `"color:<key>"` for a [`COLOR_FIELDS`] entry or
+    /// `"binding:<command id>"`. They render under the row they describe;
+    /// [`Self::message`] keeps the dialog-wide summary.
+    errors: HashMap<String, SharedString>,
     /// Validation problem to show in the footer, if any.
     message: Option<SharedString>,
 }
@@ -305,6 +316,7 @@ pub fn open_options_dialog(window: &mut Window, cx: &mut App) {
         follow_links,
         color_inputs: None,
         binding_inputs: None,
+        errors: HashMap::new(),
         message: None,
     });
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -327,6 +339,7 @@ pub fn open_options_dialog(window: &mut Window, cx: &mut App) {
                         draft_tab.update(cx, |d, cx| {
                             d.page = i;
                             d.message = None;
+                            d.errors.clear();
                             cx.notify();
                         });
                     })
@@ -334,13 +347,18 @@ pub fn open_options_dialog(window: &mut Window, cx: &mut App) {
         ));
 
         let body = match page {
-            1 => render_colors_page(&draft, window, cx),
-            2 => render_commands_page(&draft, window, cx),
+            COLORS_PAGE => render_colors_page(&draft, window, cx),
+            COMMANDS_PAGE => render_commands_page(&draft, window, cx),
             _ => render_general_page(&draft, cx),
         };
 
         let footer_message = message.map(|text| {
-            div().text_xs().text_color(cx.theme().danger).child(text)
+            div()
+                .id("options_message")
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .test_support()
+                .child(text)
         });
 
         let draft_ok = draft.clone();
@@ -368,8 +386,14 @@ pub fn open_options_dialog(window: &mut Window, cx: &mut App) {
                                     .label("Save")
                                     .primary()
                                     .on_click(move |_, window, cx| {
-                                        apply_options(draft_ok.clone(), cx);
-                                        window.close_dialog(cx);
+                                        // A rejected draft keeps the
+                                        // dialog open so the inline
+                                        // messages next to its rows are
+                                        // actually seen.
+                                        if apply_options(draft_ok.clone(), cx)
+                                        {
+                                            window.close_dialog(cx);
+                                        }
                                     }),
                             ),
                     ),
@@ -597,6 +621,7 @@ fn render_colors_page(
     cx: &mut App,
 ) -> AnyElement {
     let inputs = ensure_color_inputs(draft, window, cx);
+    let errors = draft.read(cx).errors.clone();
     let theme = cx.theme();
 
     v_flex()
@@ -611,13 +636,41 @@ fn render_colors_page(
                 .get(*key)
                 .cloned()
                 .expect("color inputs created above");
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(div().w_40().flex_shrink_0().child(Label::new(*label)))
+            let error =
+                errors.get(&format!("color:{key}")).cloned().map(|text| {
+                    // The message belongs under the input, not under the
+                    // label, so it repeats the label column as a spacer
+                    // instead of hardcoding its width.
+                    h_flex()
+                        .gap_2()
+                        .child(div().w_40().flex_shrink_0())
+                        .child(div().flex_1().min_w_0().child(inline_error(
+                            format!("options_color_error_{key}"),
+                            text,
+                            theme,
+                        )))
+                        .into_any_element()
+                });
+            v_flex()
+                .gap_1()
                 .child(
-                    div().flex_1().min_w_0().child(Input::new(&input).small()),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_40()
+                                .flex_shrink_0()
+                                .child(Label::new(*label)),
+                        )
+                        .child(div().flex_1().min_w_0().child(
+                            Input::new(&input).small().id(ElementId::Name(
+                                format!("options_color_{key}").into(),
+                            )),
+                        )),
                 )
+                .children(error)
+                .into_any_element()
         }))
         .into_any_element()
 }
@@ -629,6 +682,7 @@ fn render_commands_page(
     cx: &mut App,
 ) -> AnyElement {
     let inputs = ensure_binding_inputs(draft, window, cx);
+    let errors = draft.read(cx).errors.clone();
     let theme = cx.theme();
     let specs = commands::all_commands();
 
@@ -671,20 +725,37 @@ fn render_commands_page(
             div()
                 .w_32()
                 .flex_shrink_0()
-                .child(Input::new(input).small())
+                .child(Input::new(input).small().id(ElementId::Name(
+                    format!("options_binding_{}", spec.id).into(),
+                )))
         } else {
             div().w_32().flex_shrink_0()
         };
 
-        rows.push(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(checkbox)
-                .child(div().flex_1().min_w_0().child(Label::new(spec.label)))
-                .child(binding_cell)
-                .into_any_element(),
-        );
+        let row = h_flex()
+            .items_center()
+            .gap_2()
+            .child(checkbox)
+            .child(div().flex_1().min_w_0().child(Label::new(spec.label)))
+            .child(binding_cell)
+            .into_any_element();
+        // A rejected sequence is shown under the row that carries it,
+        // inside the scroll container, so the message travels with the
+        // command it belongs to.
+        match errors.get(&format!("binding:{}", spec.id)).cloned() {
+            Some(text) => rows.push(
+                v_flex()
+                    .gap_0p5()
+                    .child(row)
+                    .child(inline_error(
+                        format!("options_binding_error_{}", spec.id),
+                        text,
+                        theme,
+                    ))
+                    .into_any_element(),
+            ),
+            None => rows.push(row),
+        }
     }
 
     v_flex()
@@ -778,9 +849,11 @@ fn ensure_binding_inputs(
 
 /// Validate the draft, then persist and apply it.
 ///
-/// An invalid color or binding aborts the apply and leaves the dialog
-/// open with a message, so a typo never silently drops a preference.
-fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) {
+/// Returns whether the draft was applied. Every invalid color and every
+/// invalid binding is reported before anything is written, so a typo
+/// never silently drops a preference and one bad field cannot hide
+/// another.
+fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) -> bool {
     let (working, copy, follow_links, color_inputs, binding_inputs) = {
         let d = draft.read(cx);
         (
@@ -792,22 +865,32 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) {
         )
     };
 
+    let mut errors: HashMap<String, SharedString> = HashMap::new();
+    // The page and text of the first problem, in display order. The
+    // footer quotes that text and its page comes into view, so a user
+    // who clicked Save from elsewhere still sees why nothing was saved.
+    let mut first: Option<(usize, SharedString)> = None;
+
     let mut colors = ColorOverrides::default();
     if let Some(inputs) = &color_inputs {
-        for (key, input) in inputs {
+        // `COLOR_FIELDS` rather than the inputs' map order, so the
+        // reported "first" problem is stable.
+        for (key, _) in COLOR_FIELDS {
+            let Some(input) = inputs.get(key) else {
+                continue;
+            };
             let value = input.read(cx).value().trim().to_string();
             if value.is_empty() {
                 continue;
             }
             if let Err(e) = Rgba::try_from(value.as_str()) {
-                set_message(
-                    &draft,
-                    format!("\"{value}\" is not a valid color. {e}"),
-                    cx,
-                );
-                return;
+                let text: SharedString =
+                    format!("\"{value}\" is not a valid color. {e}").into();
+                first.get_or_insert((COLORS_PAGE, text.clone()));
+                errors.insert(format!("color:{key}"), text);
+                continue;
             }
-            match key.as_str() {
+            match key {
                 "important" => colors.important = Some(value),
                 "minor" => colors.minor = Some(value),
                 "orphan" => colors.orphan = Some(value),
@@ -837,8 +920,10 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) {
                 continue;
             }
             if let Err(message) = commands::parse_binding(&spec, &value, cx) {
-                set_message(&draft, message, cx);
-                return;
+                let text: SharedString = message.into();
+                first.get_or_insert((COMMANDS_PAGE, text.clone()));
+                errors.insert(format!("binding:{}", spec.id), text);
+                continue;
             }
             options
                 .commands
@@ -848,9 +933,21 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) {
         }
     }
 
+    if !errors.is_empty() {
+        let (page, message) =
+            first.expect("a non-empty error map carries its first message");
+        draft.update(cx, |d, cx| {
+            d.errors = errors;
+            d.message = Some(message);
+            d.page = page;
+            cx.notify();
+        });
+        return false;
+    }
+
     if let Err(e) = save_options(&options) {
         set_message(&draft, format!("Couldn't save the options. {e}"), cx);
-        return;
+        return false;
     }
     // The copy defaults go to the lib's shared `config.toml`; a failed
     // write keeps the dialog open so the change is not silently lost.
@@ -860,7 +957,7 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) {
             format!("Couldn't save the copy defaults. {e}"),
             cx,
         );
-        return;
+        return false;
     }
     // The "Follow links" default shares the same `config.toml`.
     if let Err(e) = set_compare_defaults(follow_links) {
@@ -869,7 +966,7 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) {
             format!("Couldn't save the comparison defaults. {e}"),
             cx,
         );
-        return;
+        return false;
     }
     cx.set_global(options);
     // The theme global is set from the just-saved preference; `Theme`
@@ -879,9 +976,14 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) {
     menus::rebuild_menus(cx);
     crate::windows::refresh_all_windows(cx);
     log::push(log::LogLevel::Info, "Options updated".to_string(), cx);
+    true
 }
 
-/// Show a validation problem inside the open dialog.
+/// Show a dialog-wide problem in the footer.
+///
+/// Used for failures that belong to no single field, chiefly a refused
+/// write; the per-field messages are dropped because their fields are
+/// all valid by then.
 fn set_message(
     draft: &Entity<OptionsDraft>,
     message: impl Into<SharedString>,
@@ -889,9 +991,29 @@ fn set_message(
 ) {
     let message = message.into();
     draft.update(cx, |d, cx| {
+        d.errors.clear();
         d.message = Some(message);
         cx.notify();
     });
+}
+
+/// A validation message in the theme's `danger` hue, rendered directly
+/// under the row it describes.
+///
+/// The id is a stable handle for UI integration tests; `test_support`
+/// registers the element there and is a no-op in normal builds.
+fn inline_error(
+    id: impl Into<SharedString>,
+    text: SharedString,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .id(ElementId::Name(id.into()))
+        .text_xs()
+        .text_color(theme.danger)
+        .child(text)
+        .test_support()
+        .into_any_element()
 }
 
 /// The override values keyed by the [`COLOR_FIELDS`] keys.
@@ -913,7 +1035,154 @@ fn color_values(colors: &ColorOverrides) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use gpui::test::TestWindowExt as _;
+
     use super::*;
+
+    /// Minimal root view: the Options dialog is an overlay, so the
+    /// window content itself is irrelevant.
+    struct BareRoot;
+
+    impl gpui::Render for BareRoot {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div()
+        }
+    }
+
+    /// Opens a headless window with the Options dialog already up.
+    fn open_test_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) -> gpui::AnyWindowHandle {
+        cx.update(|cx| {
+            gpui::init(cx);
+            // Key dispatch reads the framework binding snapshot, so it
+            // must be captured just like at startup.
+            crate::commands::capture_framework_bindings(cx);
+            cx.set_global(AppOptions::default());
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+        let window = cx.update(|cx| {
+            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| BareRoot)
+            })
+            .expect("failed to open the test window")
+            .0
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            open_options_dialog(window, cx);
+        })
+        .expect("window is gone");
+        cx.run_until_parked();
+        window
+    }
+
+    /// Regression test for issue #66: a rejected color must be reported
+    /// under the row it belongs to, not only in the dialog footer, and
+    /// every invalid field must be reported rather than just the first.
+    #[gpui::test]
+    fn an_invalid_color_is_reported_under_its_own_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = open_test_dialog(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("options_page", 1usize), cx);
+            window.click("options_color_important", cx);
+            window.input("not-a-color", cx);
+            // A second invalid field: validation must not stop at the
+            // first failure.
+            window.click("options_color_minor", cx);
+            window.input("#zzz", cx);
+            window.click("options_ok", cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "an invalid color must keep the dialog open"
+            );
+            let input = window.find("options_color_important");
+            let error = window.find("options_color_error_important");
+            assert!(
+                error.visible(),
+                "the rejected color must be shown under its own field"
+            );
+            assert!(
+                error.bounds().top() >= input.bounds().bottom(),
+                "the message must sit below the field it describes"
+            );
+            assert!(
+                window.find("options_color_error_minor").visible(),
+                "every rejected color must be shown, not only the first"
+            );
+            assert!(
+                window.try_find("options_color_error_orphan").is_none(),
+                "a field the user left alone must not gain a message"
+            );
+            // The footer keeps its summary message, so the inline
+            // messages are an addition rather than a move.
+            let footer = window.find("options_message");
+            assert!(
+                footer.visible(),
+                "the footer must still show its summary message"
+            );
+        })
+        .expect("window is gone");
+    }
+
+    /// Regression test for issue #66: an unparseable key sequence must
+    /// be reported under its own command row. The user may have clicked
+    /// Save from another page, so the offending page must come into view.
+    #[gpui::test]
+    fn an_invalid_binding_is_reported_under_its_own_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = open_test_dialog(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("options_page", 2usize), cx);
+            window.click("options_binding_session.save", cx);
+            // The keystroke parser treats a stray segment after the key
+            // (here `-b`) as a dangling modifier chain; everything else
+            // it accepts as literal text, so this is the reliably
+            // unparseable shape.
+            window.input("a-b", cx);
+            assert!(
+                window
+                    .find("options_binding_session.save")
+                    .value()
+                    .is_some_and(|value| value.ends_with("a-b")),
+                "the binding field must hold the typed sequence"
+            );
+            window.click("options_ok", cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "an invalid binding must keep the dialog open"
+            );
+            let input = window.find("options_binding_session.save");
+            let error = window.find("options_binding_error_session.save");
+            assert!(
+                error.visible(),
+                "the rejected binding must be shown under its own row"
+            );
+            assert!(
+                error.bounds().top() >= input.bounds().bottom(),
+                "the message must sit below the binding field"
+            );
+        })
+        .expect("window is gone");
+        // Nothing may reach the options global or the keymap when
+        // validation fails; the draft is kept for the user to correct.
+        cx.update(|cx| {
+            assert_eq!(
+                cx.global::<AppOptions>().command_binding("session.save"),
+                None,
+                "a rejected binding must not be applied"
+            );
+        });
+    }
 
     #[test]
     fn defaults_restore_and_auto_save() {
