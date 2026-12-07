@@ -248,12 +248,24 @@ impl SavedSessionStore {
     }
 
     /// Load saved sessions from disk, together with the default marker.
+    ///
+    /// The session directory is created on demand, off the UI thread, so a
+    /// first run starts with an empty store instead of a blocking startup
+    /// I/O.
     pub fn load_recent_sessions(&self, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let session_dir = self.session_dir.clone();
 
         // Spawn the filesystem I/O on the tokio runtime.
         let load_task = crate::runtime::spawn_on_tokio(async move {
+            fs_err::tokio::create_dir_all(&session_dir)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to create session directory: {:?}",
+                        session_dir
+                    )
+                })?;
             reload_saved(&session_dir).await
         });
 
@@ -727,7 +739,6 @@ pub fn shared_store(cx: &mut App) -> Entity<SavedSessionStore> {
         return global.0.clone();
     }
     let session_dir = default_session_dir();
-    let _ = std::fs::create_dir_all(&session_dir);
     let store = cx.new(|_| SavedSessionStore::new(session_dir));
     store.update(cx, |s, cx| {
         s.load_recent_sessions(cx);
@@ -2061,14 +2072,6 @@ fn default_session_dir() -> PathBuf {
     }
 }
 
-/// Resolve the default session directory, creating it if necessary.
-#[allow(dead_code)]
-pub fn ensure_session_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| {
-        format!("failed to create session directory: {:?}", dir)
-    })
-}
-
 /// Turn a session name into a safe file-name stem.
 fn sanitize_file_name(name: &str) -> String {
     if name == "untitled" || name.is_empty() {
@@ -2796,6 +2799,69 @@ mod tests {
             "a failing session directory must be logged as an error: \
              {errors:?}"
         );
+    }
+
+    /// A session directory that cannot be created (its parent is a regular
+    /// file) must be surfaced as an error mentioning the failed creation,
+    /// not silently swallowed.
+    #[gpui::test]
+    fn load_recent_sessions_surfaces_a_session_dir_failure(
+        cx: &mut TestAppContext,
+    ) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(log::LogBuffer::default()));
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        // `blocker` is a regular file, so creating `blocker/sessions`
+        // fails with ENOTDIR.
+        let blocker = dir.path().join("blocker");
+        fs_err::write(&blocker, b"").unwrap();
+        let session_dir = blocker.join("sessions");
+        let store = cx.new(|_| SavedSessionStore::new(session_dir));
+        store.update(cx, |s, cx| s.load_recent_sessions(cx));
+
+        let errors = drive_until_logged(cx, LogLevel::Error);
+        assert!(
+            errors.iter().any(|message| message
+                .contains("failed to create session directory")),
+            "the creation failure must be surfaced: {errors:?}"
+        );
+        store.read_with(cx, |s, _| {
+            assert!(s.recent_sessions().is_empty());
+            assert!(s.sessions_load_error().is_some());
+        });
+    }
+
+    /// The async load creates a missing session directory, so the UI thread
+    /// never performs the blocking creation.
+    #[gpui::test]
+    fn load_recent_sessions_creates_a_missing_directory(
+        cx: &mut TestAppContext,
+    ) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(log::LogBuffer::default()));
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions");
+        assert!(!session_dir.exists());
+        let store = cx.new(|_| SavedSessionStore::new(session_dir.clone()));
+        store.update(cx, |s, cx| s.load_recent_sessions(cx));
+
+        drive_until(cx, |cx| {
+            session_dir.is_dir()
+                || store
+                    .read_with(cx, |s, _| s.sessions_load_error().is_some())
+        });
+        store.read_with(cx, |s, _| {
+            assert!(
+                s.sessions_load_error().is_none(),
+                "the load must not fail: {:?}",
+                s.sessions_load_error()
+            );
+        });
+        assert!(session_dir.is_dir());
     }
 
     /// Same as above, for the auto-saved history directory.
