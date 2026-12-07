@@ -1051,7 +1051,7 @@ impl Render for HomeView {
 
         // Copy the theme colors up front: `cx.theme()` borrows the app,
         // and building rows needs mutable app access.
-        let (bg, fg, border, muted_foreground, table_even) = {
+        let (bg, fg, border, muted_foreground, table_even, danger) = {
             let theme = cx.theme();
             (
                 theme.background,
@@ -1059,6 +1059,7 @@ impl Render for HomeView {
                 theme.border,
                 theme.muted_foreground,
                 theme.table_even,
+                theme.danger,
             )
         };
         let focus_handle = self.focus_handle(cx);
@@ -1075,7 +1076,10 @@ impl Render for HomeView {
             self.selected_index = None;
         }
 
-        let (history, default_name) = {
+        // Reading the store through the manager also registers it as a
+        // render dependency, so a load error landing later re-renders this
+        // view without an explicit subscription.
+        let (history, default_name, sessions_error, history_error) = {
             let mgr = self.session_manager.read(cx);
             (
                 if query_empty {
@@ -1084,6 +1088,8 @@ impl Render for HomeView {
                     Vec::new()
                 },
                 mgr.default_session_name(cx),
+                mgr.sessions_load_error(cx),
+                mgr.history_load_error(cx),
             )
         };
 
@@ -1224,15 +1230,29 @@ impl Render for HomeView {
                     .overflow_y_scroll()
                     .gap_0p5()
                     .when(saved.is_empty(), |list| {
+                        // A failed load explains the empty list instead of
+                        // the neutral hint, painted in the danger color so
+                        // the error state stays distinct from "nothing yet".
+                        let (message, color) = if query_empty {
+                            match sessions_error {
+                                Some(err) => (err, danger),
+                                None => (
+                                    SharedString::from(
+                                        "No saved sessions yet.",
+                                    ),
+                                    muted_foreground,
+                                ),
+                            }
+                        } else {
+                            (
+                                SharedString::from(
+                                    "No sessions match the search.",
+                                ),
+                                muted_foreground,
+                            )
+                        };
                         list.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_foreground)
-                                .child(if query_empty {
-                                    "No saved sessions yet."
-                                } else {
-                                    "No sessions match the search."
-                                }),
+                            div().text_xs().text_color(color).child(message),
                         )
                     })
                     .children(rows)
@@ -1245,11 +1265,20 @@ impl Render for HomeView {
                                 .child("History"),
                         )
                         .when(history.is_empty(), |list| {
+                            let (message, color) = match history_error {
+                                Some(err) => (err, danger),
+                                None => (
+                                    SharedString::from(
+                                        "No recently opened sessions.",
+                                    ),
+                                    muted_foreground,
+                                ),
+                            };
                             list.child(
                                 div()
                                     .text_xs()
-                                    .text_color(muted_foreground)
-                                    .child("No recently opened sessions."),
+                                    .text_color(color)
+                                    .child(message),
                             )
                         })
                         .children(history_rows)
