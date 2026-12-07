@@ -572,18 +572,20 @@ fn render_general_page(draft: &Entity<OptionsDraft>, cx: &App) -> AnyElement {
         .gap_3()
         .child(restore_switch)
         .child(auto_save_switch)
-        .child(single_row_switch)
-        .child(theme_row)
-        .child(last_tab_row)
         .child(
             div()
+                .id("options_auto_save_help")
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
+                .test_support()
                 .child(
                     "Auto-save writes a snapshot of open sessions so an \
                      unexpected quit can be recovered at the next launch.",
                 ),
         )
+        .child(single_row_switch)
+        .child(theme_row)
+        .child(last_tab_row)
         .child(div().w_full().h_px().bg(cx.theme().border))
         .child(compare_heading)
         .child(follow_links_switch)
@@ -1035,7 +1037,7 @@ fn color_values(colors: &ColorOverrides) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::test::TestWindowExt as _;
+    use gpui::{px, test::TestWindowExt as _};
 
     use super::*;
 
@@ -1182,6 +1184,39 @@ mod tests {
                 "a rejected binding must not be applied"
             );
         });
+    }
+
+    /// Regression test for issue #74: the auto-save explanation must sit
+    /// directly under the "Auto-save unsaved sessions" switch, not after
+    /// the theme and last-tab rows.
+    #[gpui::test]
+    fn the_auto_save_help_sits_directly_under_its_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = open_test_dialog(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let restore = window.find("options_restore_workspace");
+            let switch = window.find("options_auto_save");
+            let help = window.find("options_auto_save_help");
+            assert!(
+                help.bounds().top() >= switch.bounds().bottom(),
+                "the help text must sit below the switch it explains"
+            );
+            // Compare against the gap between two adjacent switches so
+            // the assertion survives rem scaling: the help text may add
+            // at most one layout gap (gap_3) plus rounding slack.
+            let switch_gap = switch.bounds().top() - restore.bounds().bottom();
+            let help_gap = help.bounds().top() - switch.bounds().bottom();
+            assert!(
+                help_gap <= switch_gap + px(2.),
+                "the help text sits {} px below the switch, more than the \
+                 one layout gap ({} px) that separates adjacent rows",
+                help_gap.as_f32(),
+                switch_gap.as_f32(),
+            );
+        })
+        .expect("window is gone");
     }
 
     #[test]
