@@ -2603,4 +2603,77 @@ mod tests {
         assert!(sessions.is_empty());
         assert_eq!(default_name, None);
     }
+
+    /// Drive the gpui and tokio executors until the global [`LogBuffer`]
+    /// records at least one error entry, or the pass budget runs out, and
+    /// return the error messages found. A tokio-bridged load's completion
+    /// wakes from a worker thread, so the executor is allowed to park
+    /// between passes.
+    fn drive_until_error_logged(cx: &mut TestAppContext) -> Vec<String> {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let errors: Vec<String> = cx.update(|cx| {
+                cx.global::<log::LogBuffer>()
+                    .entries()
+                    .filter(|entry| entry.level == LogLevel::Error)
+                    .map(|entry| entry.message.to_string())
+                    .collect()
+            });
+            if !errors.is_empty() {
+                return errors;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Vec::new()
+    }
+
+    /// A session directory that exists but is not a directory must be
+    /// reported as an error, not silently dropped.
+    #[gpui::test]
+    fn load_recent_sessions_logs_a_directory_error(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(log::LogBuffer::default()));
+        // The load completion wakes from a tokio worker thread, so the test
+        // executor must be allowed to park and wait for it.
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        // `session_dir` points at a regular file, so `read_dir` fails with
+        // ENOTDIR; a missing directory is a tolerated, non-error case.
+        let session_file = dir.path().join("sessions");
+        fs_err::write(&session_file, b"").unwrap();
+        let store = cx.new(|_| SavedSessionStore::new(session_file));
+        store.update(cx, |s, cx| s.load_recent_sessions(cx));
+
+        let errors = drive_until_error_logged(cx);
+        assert!(
+            !errors.is_empty(),
+            "a failing session directory must be logged as an error: \
+             {errors:?}"
+        );
+    }
+
+    /// Same as above, for the auto-saved history directory.
+    #[gpui::test]
+    fn load_history_logs_a_directory_error(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(log::LogBuffer::default()));
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        // `history_dir` is `session_dir`'s sibling `history`; make it a
+        // regular file so `read_dir` fails with ENOTDIR.
+        let history_file = dir.path().join("history");
+        fs_err::write(&history_file, b"").unwrap();
+        let session_dir = dir.path().join("sessions");
+        let store = cx.new(|_| SavedSessionStore::new(session_dir));
+        store.update(cx, |s, cx| s.load_history(cx));
+
+        let errors = drive_until_error_logged(cx);
+        assert!(
+            !errors.is_empty(),
+            "a failing history directory must be logged as an error: \
+             {errors:?}"
+        );
+    }
 }
