@@ -39,7 +39,7 @@ use cocomo_lib::{
     SessionType,
 };
 use gpui::{
-    App, AppContext as _, Context, Entity, Global, Task,
+    App, AppContext as _, Context, Entity, Global, SharedString, Task,
     component::{WindowExt as _, button::ButtonVariant},
 };
 
@@ -130,6 +130,10 @@ pub struct SavedSessionStore {
     history: Vec<SavedSession>,
     /// File name of the saved session marked as default, if any.
     default_name: Option<String>,
+    /// Error from the most recent failed saved-session load, if any.
+    sessions_load_error: Option<SharedString>,
+    /// Error from the most recent failed history load, if any.
+    history_load_error: Option<SharedString>,
 }
 
 // `build_session` and `session_dir` are the store's API for later phases;
@@ -150,6 +154,8 @@ impl SavedSessionStore {
             recent_sessions: Vec::new(),
             history: Vec::new(),
             default_name: None,
+            sessions_load_error: None,
+            history_load_error: None,
         }
     }
 
@@ -172,6 +178,17 @@ impl SavedSessionStore {
     /// Return the file name of the saved session marked as default.
     pub fn default_session_name(&self) -> Option<&str> {
         self.default_name.as_deref()
+    }
+
+    /// Return the error from the most recent failed saved-session load,
+    /// if any.
+    pub fn sessions_load_error(&self) -> Option<&SharedString> {
+        self.sessions_load_error.as_ref()
+    }
+
+    /// Return the error from the most recent failed history load, if any.
+    pub fn history_load_error(&self) -> Option<&SharedString> {
+        self.history_load_error.as_ref()
     }
 
     /// Persist `config` to its file, derived from its name.
@@ -237,25 +254,24 @@ impl SavedSessionStore {
 
         // Spawn the filesystem I/O on the tokio runtime.
         let load_task = crate::runtime::spawn_on_tokio(async move {
-            Ok::<_, anyhow::Error>(reload_saved(&session_dir).await)
+            reload_saved(&session_dir).await
         });
 
         // Observe the I/O task and update the GUI when complete.
         cx.spawn(|_, cx: &mut gpui::AsyncApp| {
             let async_app = cx.clone();
             async move {
-                // Silently ignore errors when loading saved sessions.
-                if let Ok(Ok((sessions, default_name))) = load_task.await {
-                    async_app.update(|cx| {
-                        if let Some(store) = weak.upgrade() {
-                            store.update(cx, |s, cx| {
-                                s.recent_sessions = sessions;
-                                s.default_name = default_name;
-                                cx.notify();
-                            });
-                        }
-                    });
-                }
+                let result = load_task
+                    .await
+                    .map_err(|e| anyhow::anyhow!("task panicked: {e}"))
+                    .and_then(|r| r);
+                async_app.update(|cx| {
+                    if let Some(store) = weak.upgrade() {
+                        store.update(cx, |s, cx| {
+                            s.note_reload_result(result, cx)
+                        });
+                    }
+                });
             }
         })
         .detach();
@@ -268,33 +284,104 @@ impl SavedSessionStore {
         let history_dir = self.history_dir.clone();
 
         let load_task = crate::runtime::spawn_on_tokio(async move {
-            let mut entries = read_bcs_sessions(&history_dir).await;
+            let (mut entries, unreadable) =
+                read_bcs_sessions(&history_dir).await?;
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-            Ok::<_, anyhow::Error>(
+            Ok::<_, anyhow::Error>((
                 entries
                     .into_iter()
                     .take(HISTORY_LIMIT)
                     .map(|(_, saved)| saved)
                     .collect::<Vec<_>>(),
-            )
+                unreadable,
+            ))
         });
 
         cx.spawn(|_, cx: &mut gpui::AsyncApp| {
             let async_app = cx.clone();
             async move {
-                if let Ok(Ok(history)) = load_task.await {
-                    async_app.update(|cx| {
-                        if let Some(store) = weak.upgrade() {
-                            store.update(cx, |s, cx| {
-                                s.history = history;
-                                cx.notify();
-                            });
-                        }
-                    });
-                }
+                let result = load_task
+                    .await
+                    .map_err(|e| anyhow::anyhow!("task panicked: {e}"))
+                    .and_then(|r| r);
+                async_app.update(|cx| {
+                    if let Some(store) = weak.upgrade() {
+                        store.update(cx, |s, cx| {
+                            s.note_history_result(result, cx)
+                        });
+                    }
+                });
             }
         })
         .detach();
+    }
+
+    /// Apply the result of a saved-session reload: on success replace the
+    /// cached list and warn about unreadable files, on failure keep the
+    /// stale list, record the error for the UI, and log it.
+    fn note_reload_result(
+        &mut self,
+        result: Result<(Vec<SavedSession>, Option<String>, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((sessions, default_name, unreadable)) => {
+                self.recent_sessions = sessions;
+                self.default_name = default_name;
+                self.sessions_load_error = None;
+                if unreadable > 0 {
+                    log::push(
+                        LogLevel::Warning,
+                        format!(
+                            "Skipped {unreadable} unreadable session file(s) \
+                             in {:?}.",
+                            self.session_dir
+                        ),
+                        cx,
+                    );
+                }
+            }
+            Err(e) => {
+                let message = format!("Couldn't load saved sessions: {e}.");
+                self.sessions_load_error = Some(message.clone().into());
+                log::push(LogLevel::Error, message, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Apply the result of a history reload: on success replace the cached
+    /// history and warn about unreadable files, on failure keep the stale
+    /// history, record the error for the UI, and log it.
+    fn note_history_result(
+        &mut self,
+        result: Result<(Vec<SavedSession>, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((history, unreadable)) => {
+                self.history = history;
+                self.history_load_error = None;
+                if unreadable > 0 {
+                    log::push(
+                        LogLevel::Warning,
+                        format!(
+                            "Skipped {unreadable} unreadable history file(s) \
+                             in {:?}.",
+                            self.history_dir
+                        ),
+                        cx,
+                    );
+                }
+            }
+            Err(e) => {
+                let message =
+                    format!("Couldn't load the session history: {e}.");
+                self.history_load_error = Some(message.clone().into());
+                log::push(LogLevel::Error, message, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Persist a snapshot of an opened session into the history directory,
@@ -383,36 +470,36 @@ impl SavedSessionStore {
             .find(|s| s.path == path)
             .map(|s| s.config.name.clone())
             .unwrap_or_else(|| path.display().to_string());
-        let session_dir = self.session_dir.clone();
 
         let join_handle = crate::runtime::spawn_on_tokio(async move {
             fs_err::tokio::remove_file(&path).await.with_context(|| {
                 format!("failed to delete session file: {:?}", path)
             })?;
-            Ok::<_, anyhow::Error>(reload_saved(&session_dir).await)
+            Ok::<_, anyhow::Error>(())
         });
 
         let weak = cx.entity().downgrade();
         cx.spawn(|_, cx: &mut gpui::AsyncApp| {
             let cx = cx.clone();
             async move {
-                match join_handle
+                let result = join_handle
                     .await
                     .map_err(|e| anyhow::anyhow!("task panicked: {e}"))
-                    .and_then(|r| r)
-                {
-                    Ok((sessions, default_name)) => {
+                    .and_then(|r| r);
+                match result {
+                    Ok(()) => {
                         cx.update(|cx| {
                             log::push(
                                 LogLevel::Info,
                                 format!("Deleted session: {name}"),
                                 cx,
                             );
+                            // The list refresh goes through the tracked
+                            // load, so a failing read is reported like any
+                            // other load failure.
                             if let Some(store) = weak.upgrade() {
                                 store.update(cx, |s, cx| {
-                                    s.recent_sessions = sessions;
-                                    s.default_name = default_name;
-                                    cx.notify();
+                                    s.load_recent_sessions(cx)
                                 });
                             }
                         });
@@ -473,7 +560,7 @@ impl SavedSessionStore {
                     .await;
                 }
             }
-            Ok::<_, anyhow::Error>(reload_saved(&session_dir).await)
+            Ok::<_, anyhow::Error>(())
         });
 
         let weak = cx.entity().downgrade();
@@ -485,18 +572,19 @@ impl SavedSessionStore {
                     .map_err(|e| anyhow::anyhow!("task panicked: {e}"))
                     .and_then(|r| r)
                 {
-                    Ok((sessions, default_name)) => {
+                    Ok(()) => {
                         cx.update(|cx| {
                             log::push(
                                 LogLevel::Info,
                                 format!("Renamed session to: {new_name}"),
                                 cx,
                             );
+                            // The list refresh goes through the tracked
+                            // load, so a failing read is reported like any
+                            // other load failure.
                             if let Some(store) = weak.upgrade() {
                                 store.update(cx, |s, cx| {
-                                    s.recent_sessions = sessions;
-                                    s.default_name = default_name;
-                                    cx.notify();
+                                    s.load_recent_sessions(cx)
                                 });
                             }
                         });
@@ -756,6 +844,17 @@ impl GuiSessionManager {
     /// first.
     pub fn history(&self, cx: &App) -> Vec<SavedSession> {
         self.store.read(cx).history().to_vec()
+    }
+
+    /// Return the error from the most recent failed saved-session load,
+    /// if any.
+    pub fn sessions_load_error(&self, cx: &App) -> Option<SharedString> {
+        self.store.read(cx).sessions_load_error().cloned()
+    }
+
+    /// Return the error from the most recent failed history load, if any.
+    pub fn history_load_error(&self, cx: &App) -> Option<SharedString> {
+        self.store.read(cx).history_load_error().cloned()
     }
 
     /// Return the file name of the saved session marked as default.
@@ -1996,26 +2095,46 @@ fn unix_now_secs() -> u64 {
 }
 
 /// Read every loadable `.bcs` file in `dir` with its modification time.
-async fn read_bcs_sessions(dir: &Path) -> Vec<(SystemTime, SavedSession)> {
-    let mut found = Vec::new();
-    let Ok(mut entries) = fs_err::tokio::read_dir(dir).await else {
-        return found;
+///
+/// A missing directory is tolerated and yields nothing; any other directory
+/// error fails the whole read. Files that cannot be parsed are skipped, and
+/// their number is returned so callers can warn about them.
+async fn read_bcs_sessions(
+    dir: &Path,
+) -> Result<(Vec<(SystemTime, SavedSession)>, usize)> {
+    let mut entries = match fs_err::tokio::read_dir(dir).await {
+        Ok(entries) => entries,
+        // A missing directory is not an error: nothing was saved (or
+        // recorded) yet.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), 0));
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("failed to read session directory: {:?}", dir)
+            });
+        }
     };
+    let mut found = Vec::new();
+    let mut unreadable = 0;
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("bcs") {
             continue;
         }
-        if let Ok(config) = SessionConfig::load_from_file(&path).await {
-            let mtime = entry
-                .metadata()
-                .await
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            found.push((mtime, SavedSession { config, path }));
+        match SessionConfig::load_from_file(&path).await {
+            Ok(config) => {
+                let mtime = entry
+                    .metadata()
+                    .await
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                found.push((mtime, SavedSession { config, path }));
+            }
+            Err(_) => unreadable += 1,
         }
     }
-    found
+    Ok((found, unreadable))
 }
 
 /// Read the default-session marker, if present.
@@ -2029,21 +2148,25 @@ async fn read_default_marker(session_dir: &Path) -> Option<String> {
 }
 
 /// Reload the saved sessions (sorted by name) and the default marker.
+///
+/// Returns the sessions, the default marker's file name, and the number of
+/// `.bcs` files that could not be parsed.
 async fn reload_saved(
     session_dir: &Path,
-) -> (Vec<SavedSession>, Option<String>) {
-    let mut sessions = read_bcs_sessions(session_dir).await;
+) -> Result<(Vec<SavedSession>, Option<String>, usize)> {
+    let (mut sessions, unreadable) = read_bcs_sessions(session_dir).await?;
     sessions.sort_by(|a, b| a.1.config.name.cmp(&b.1.config.name));
     let default_name = read_default_marker(session_dir).await;
-    (
+    Ok((
         sessions.into_iter().map(|(_, saved)| saved).collect(),
         default_name,
-    )
+        unreadable,
+    ))
 }
 
 /// Remove history snapshots beyond the newest [`HISTORY_LIMIT`].
 async fn prune_history(dir: &Path) -> Result<()> {
-    let mut entries = read_bcs_sessions(dir).await;
+    let (mut entries, _unreadable) = read_bcs_sessions(dir).await?;
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, stale) in entries.iter().skip(HISTORY_LIMIT) {
         let _ = fs_err::tokio::remove_file(&stale.path).await;
@@ -2588,7 +2711,8 @@ mod tests {
         fs_err::write(dir.path().join(DEFAULT_MARKER_FILE), "alpha.bcs\n")
             .unwrap();
 
-        let (sessions, default_name) = reload_saved(dir.path()).await;
+        let (sessions, default_name, _unreadable) =
+            reload_saved(dir.path()).await.unwrap();
         let names: Vec<&str> =
             sessions.iter().map(|s| s.config().name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "zeta"]);
@@ -2599,32 +2723,53 @@ mod tests {
     async fn reload_saved_tolerates_a_missing_directory() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope");
-        let (sessions, default_name) = reload_saved(&missing).await;
+        let (sessions, default_name, unreadable) =
+            reload_saved(&missing).await.unwrap();
         assert!(sessions.is_empty());
         assert_eq!(default_name, None);
+        assert_eq!(unreadable, 0);
     }
 
     /// Drive the gpui and tokio executors until the global [`LogBuffer`]
-    /// records at least one error entry, or the pass budget runs out, and
-    /// return the error messages found. A tokio-bridged load's completion
+    /// records at least one entry at `level`, or the pass budget runs out,
+    /// and return the messages found. A tokio-bridged load's completion
     /// wakes from a worker thread, so the executor is allowed to park
     /// between passes.
-    fn drive_until_error_logged(cx: &mut TestAppContext) -> Vec<String> {
+    fn drive_until_logged(
+        cx: &mut TestAppContext,
+        level: LogLevel,
+    ) -> Vec<String> {
         for _ in 0..500 {
             cx.run_until_parked();
-            let errors: Vec<String> = cx.update(|cx| {
+            let messages: Vec<String> = cx.update(|cx| {
                 cx.global::<log::LogBuffer>()
                     .entries()
-                    .filter(|entry| entry.level == LogLevel::Error)
+                    .filter(|entry| entry.level == level)
                     .map(|entry| entry.message.to_string())
                     .collect()
             });
-            if !errors.is_empty() {
-                return errors;
+            if !messages.is_empty() {
+                return messages;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         Vec::new()
+    }
+
+    /// Drive the gpui and tokio executors until `condition` holds, or the
+    /// pass budget runs out and the test panics.
+    fn drive_until(
+        cx: &mut TestAppContext,
+        condition: impl Fn(&mut TestAppContext) -> bool,
+    ) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if condition(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the expected state was not reached");
     }
 
     /// A session directory that exists but is not a directory must be
@@ -2645,7 +2790,7 @@ mod tests {
         let store = cx.new(|_| SavedSessionStore::new(session_file));
         store.update(cx, |s, cx| s.load_recent_sessions(cx));
 
-        let errors = drive_until_error_logged(cx);
+        let errors = drive_until_logged(cx, LogLevel::Error);
         assert!(
             !errors.is_empty(),
             "a failing session directory must be logged as an error: \
@@ -2669,11 +2814,117 @@ mod tests {
         let store = cx.new(|_| SavedSessionStore::new(session_dir));
         store.update(cx, |s, cx| s.load_history(cx));
 
-        let errors = drive_until_error_logged(cx);
+        let errors = drive_until_logged(cx, LogLevel::Error);
         assert!(
             !errors.is_empty(),
             "a failing history directory must be logged as an error: \
              {errors:?}"
         );
+    }
+
+    /// A failed load records the error on the store; a subsequent successful
+    /// load clears it and fills the list.
+    #[gpui::test]
+    fn load_recent_sessions_tracks_the_error_state(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(log::LogBuffer::default()));
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        // `session_dir` points at a regular file, so `read_dir` fails with
+        // ENOTDIR.
+        let session_dir = dir.path().join("sessions");
+        fs_err::write(&session_dir, b"").unwrap();
+        let store = cx.new(|_| SavedSessionStore::new(session_dir.clone()));
+        store.update(cx, |s, cx| s.load_recent_sessions(cx));
+
+        drive_until_logged(cx, LogLevel::Error);
+        store.read_with(cx, |s, _| {
+            assert!(s.sessions_load_error().is_some());
+        });
+
+        // Replace the file with a real directory holding a loadable
+        // session: the reload must clear the error and fill the list.
+        fs_err::remove_file(&session_dir).unwrap();
+        fs_err::create_dir(&session_dir).unwrap();
+        let config = config_named("alpha");
+        fs_err::write(
+            session_dir.join("alpha.bcs"),
+            config.to_toml().unwrap(),
+        )
+        .unwrap();
+        store.update(cx, |s, cx| s.load_recent_sessions(cx));
+
+        drive_until(cx, |cx| {
+            store.read_with(cx, |s, _| !s.recent_sessions().is_empty())
+        });
+        store.read_with(cx, |s, _| {
+            assert!(s.sessions_load_error().is_none());
+            assert_eq!(s.recent_sessions().len(), 1);
+        });
+    }
+
+    /// A failed history load records the error on the store; a missing
+    /// history directory is tolerated and clears it again.
+    #[gpui::test]
+    fn load_history_tracks_the_error_state(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(log::LogBuffer::default()));
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        // The history directory is `session_dir`'s sibling `history`; make
+        // it a regular file so `read_dir` fails with ENOTDIR.
+        let history_dir = dir.path().join("history");
+        fs_err::write(&history_dir, b"").unwrap();
+        let store =
+            cx.new(|_| SavedSessionStore::new(dir.path().join("sessions")));
+        store.update(cx, |s, cx| s.load_history(cx));
+
+        drive_until_logged(cx, LogLevel::Error);
+        store.read_with(cx, |s, _| {
+            assert!(s.history_load_error().is_some());
+        });
+
+        // A missing history directory is not an error: the reload clears
+        // the error and leaves the history empty.
+        fs_err::remove_file(&history_dir).unwrap();
+        store.update(cx, |s, cx| s.load_history(cx));
+        drive_until(cx, |cx| {
+            store.read_with(cx, |s, _| s.history_load_error().is_none())
+        });
+        store.read_with(cx, |s, _| {
+            assert!(s.history().is_empty());
+        });
+    }
+
+    /// A corrupted `.bcs` file is skipped with a warning, not a load error.
+    #[gpui::test]
+    fn unreadable_session_files_warn_but_do_not_fail(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(log::LogBuffer::default()));
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions");
+        fs_err::create_dir(&session_dir).unwrap();
+        fs_err::write(
+            session_dir.join("corrupt.bcs"),
+            b"this is not a session config",
+        )
+        .unwrap();
+        let store = cx.new(|_| SavedSessionStore::new(session_dir));
+        store.update(cx, |s, cx| s.load_recent_sessions(cx));
+
+        let warnings = drive_until_logged(cx, LogLevel::Warning);
+        assert!(
+            !warnings.is_empty(),
+            "a corrupted session file must be logged as a warning: \
+             {warnings:?}"
+        );
+        store.read_with(cx, |s, _| {
+            assert!(s.sessions_load_error().is_none());
+            assert!(s.recent_sessions().is_empty());
+        });
     }
 }
