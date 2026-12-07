@@ -34,6 +34,7 @@ use gpui::{
         input::{Input, InputState},
         label::Label,
         radio::Radio,
+        switch::Switch,
         v_flex,
     },
     div,
@@ -53,12 +54,25 @@ const KINDS: [ProviderType; 5] = [
     ProviderType::Zip,
 ];
 
+/// The kind of control a settings field is rendered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldKind {
+    /// A free-text value.
+    Text,
+    /// An independent true/false choice. The `default` is the value the
+    /// resolver chain uses when the profile carries no such setting, so
+    /// that the switch shows what saving would resolve to.
+    Bool { default: bool },
+}
+
 /// One settings field of a provider kind.
 struct FieldSpec {
     /// The profile settings key the field writes.
     key: &'static str,
     /// The form label.
     label: &'static str,
+    /// How the field is rendered and stored.
+    kind: FieldKind,
 }
 
 /// The settings fields of each offered provider kind, in display order.
@@ -68,81 +82,101 @@ fn fields_for(kind: ProviderType) -> &'static [FieldSpec] {
             FieldSpec {
                 key: "host",
                 label: "Host",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "port",
                 label: "Port",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "username",
                 label: "Username",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "tls",
-                label: "TLS (true/false)",
+                label: "TLS",
+                // `from_profile` resolves an absent `tls` to false for FTP.
+                kind: FieldKind::Bool { default: false },
             },
             FieldSpec {
                 key: "root_path",
                 label: "Root path",
+                kind: FieldKind::Text,
             },
         ],
         ProviderType::Sftp => &[
             FieldSpec {
                 key: "host",
                 label: "Host",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "port",
                 label: "Port",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "username",
                 label: "Username",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "key_file",
                 label: "Private key file",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "root_path",
                 label: "Root path",
+                kind: FieldKind::Text,
             },
         ],
         ProviderType::S3 => &[
             FieldSpec {
                 key: "region",
                 label: "Region",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "bucket",
                 label: "Bucket",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "prefix",
                 label: "Prefix",
+                kind: FieldKind::Text,
             },
         ],
         ProviderType::WebDav => &[
             FieldSpec {
                 key: "base_url",
                 label: "Base URL",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "username",
                 label: "Username",
+                kind: FieldKind::Text,
             },
             FieldSpec {
                 key: "tls",
-                label: "TLS (true/false)",
+                label: "TLS",
+                // `from_profile` resolves an absent `tls` to true for WebDAV.
+                kind: FieldKind::Bool { default: true },
             },
             FieldSpec {
                 key: "root_path",
                 label: "Root path",
+                kind: FieldKind::Text,
             },
         ],
         ProviderType::Zip => &[FieldSpec {
             key: "archive",
             label: "Archive file",
+            kind: FieldKind::Text,
         }],
         ProviderType::Local => &[],
     }
@@ -187,6 +221,9 @@ struct ProfilesBody {
     /// Settings inputs keyed by settings key, created per provider kind
     /// on first use.
     field_inputs: HashMap<&'static str, Entity<InputState>>,
+    /// Boolean settings keyed by settings key. The switches are stateless,
+    /// so this map owns their values.
+    bool_values: HashMap<&'static str, bool>,
     secret_input: Entity<InputState>,
     error: Option<String>,
 }
@@ -206,6 +243,7 @@ impl ProfilesBody {
             id_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Name")),
             field_inputs: HashMap::new(),
+            bool_values: HashMap::new(),
             secret_input: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Password")
@@ -279,6 +317,7 @@ impl ProfilesBody {
                 input.set_value(String::new(), window, cx);
             });
         }
+        self.bool_values.clear();
         cx.notify();
     }
 
@@ -325,11 +364,21 @@ impl ProfilesBody {
             );
         });
         for spec in fields_for(profile.provider_type) {
-            let value = profile.setting(spec.key).unwrap_or_default();
-            let input = self.field_input(spec.key, window, cx);
-            input.update(cx, |input, cx| {
-                input.set_value(value.to_string(), window, cx);
-            });
+            match spec.kind {
+                FieldKind::Text => {
+                    let value = profile.setting(spec.key).unwrap_or_default();
+                    let input = self.field_input(spec.key, window, cx);
+                    input.update(cx, |input, cx| {
+                        input.set_value(value.to_string(), window, cx);
+                    });
+                }
+                FieldKind::Bool { default } => {
+                    let value = profile
+                        .setting(spec.key)
+                        .map_or(default, |value| value == "true");
+                    self.bool_values.insert(spec.key, value);
+                }
+            }
         }
         cx.notify();
     }
@@ -349,12 +398,27 @@ impl ProfilesBody {
         }
         let mut profile = Profile::new(id.clone(), self.provider_type);
         for spec in fields_for(self.provider_type) {
-            let Some(input) = self.field_inputs.get(spec.key) else {
-                continue;
-            };
-            let value = input.read(cx).value().trim().to_string();
-            if !value.is_empty() {
-                profile.set_setting(spec.key.to_string(), value);
+            match spec.kind {
+                FieldKind::Text => {
+                    let Some(input) = self.field_inputs.get(spec.key) else {
+                        continue;
+                    };
+                    let value = input.read(cx).value().trim().to_string();
+                    if !value.is_empty() {
+                        profile.set_setting(spec.key.to_string(), value);
+                    }
+                }
+                // A switch always has a value, so the setting is always
+                // written, matching exactly what the form displayed.
+                FieldKind::Bool { default } => {
+                    let value = self
+                        .bool_values
+                        .get(spec.key)
+                        .copied()
+                        .unwrap_or(default);
+                    profile
+                        .set_setting(spec.key.to_string(), value.to_string());
+                }
             }
         }
         if has_secret(self.provider_type) {
@@ -464,6 +528,7 @@ impl ProfilesBody {
                 input.set_value(String::new(), window, cx);
             });
         }
+        self.bool_values.clear();
         cx.notify();
     }
 }
@@ -562,7 +627,6 @@ impl Render for ProfilesBody {
 
         let field_rows = v_flex().gap_2().children(
             fields_for(self.provider_type).iter().map(|spec| {
-                let input = self.field_input(spec.key, window, cx);
                 h_flex()
                     .items_center()
                     .gap_2()
@@ -572,12 +636,45 @@ impl Render for ProfilesBody {
                             .flex_shrink_0()
                             .child(Label::new(spec.label).text_sm()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&input).small()),
-                    )
+                    .child(match spec.kind {
+                        FieldKind::Text => {
+                            let input = self.field_input(spec.key, window, cx);
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&input).small())
+                        }
+                        // The switch is stateless: `ProfilesBody` owns the
+                        // value, the same pattern as the options dialog.
+                        FieldKind::Bool { default } => {
+                            let checked = self
+                                .bool_values
+                                .get(spec.key)
+                                .copied()
+                                .unwrap_or(default);
+                            div().flex_1().min_w_0().child(
+                                Switch::new(format!(
+                                    "profile-field-{}",
+                                    spec.key
+                                ))
+                                .small()
+                                .checked(checked)
+                                // The switch is drawn without a
+                                // visible label, so it needs an
+                                // accessible name of its own.
+                                .accessibility_label(spec.label)
+                                .on_change(
+                                    cx.listener(
+                                        move |this, checked, _, cx| {
+                                            this.bool_values
+                                                .insert(spec.key, *checked);
+                                            cx.notify();
+                                        },
+                                    ),
+                                ),
+                            )
+                        }
+                    })
             }),
         );
 
@@ -807,6 +904,59 @@ mod tests {
             );
         }
         assert!(fields_for(ProviderType::Local).is_empty());
+    }
+
+    /// The `tls` setting is an independent true/false choice, so it must be
+    /// offered as a switch rather than as free text that asks the user to
+    /// type `true` or `false` (issue #73).
+    #[test]
+    fn tls_is_a_switch_and_never_free_text() {
+        for kind in [ProviderType::Ftp, ProviderType::WebDav] {
+            let tls = fields_for(kind)
+                .iter()
+                .find(|spec| spec.key == "tls")
+                .unwrap_or_else(|| panic!("{kind} must offer a tls field"));
+            assert_eq!(
+                tls.label, "TLS",
+                "{kind} must not hint at true/false in the label"
+            );
+            assert!(
+                matches!(tls.kind, FieldKind::Bool { .. }),
+                "{kind} tls must be a boolean field"
+            );
+        }
+        // Everything else is still a free-text value.
+        for kind in KINDS {
+            for spec in fields_for(kind) {
+                if spec.key == "tls" {
+                    continue;
+                }
+                assert_eq!(
+                    spec.kind,
+                    FieldKind::Text,
+                    "{kind} {} must be free text",
+                    spec.key
+                );
+            }
+        }
+    }
+
+    /// The switch's fallback for a profile without a `tls` key must be the
+    /// value `from_profile` resolves, otherwise saving would silently flip
+    /// WebDAV from TLS on to TLS off (issue #73).
+    #[test]
+    fn tls_defaults_match_the_resolver() {
+        let default_of = |kind: ProviderType| match fields_for(kind)
+            .iter()
+            .find(|spec| spec.key == "tls")
+            .expect("tls field")
+            .kind
+        {
+            FieldKind::Bool { default } => default,
+            FieldKind::Text => panic!("{kind} tls must be boolean"),
+        };
+        assert!(!default_of(ProviderType::Ftp));
+        assert!(default_of(ProviderType::WebDav));
     }
 
     #[test]
