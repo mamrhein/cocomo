@@ -13,25 +13,20 @@
 //! status indicators, sortable entry columns, navigation, and entry
 //! rendering.
 
-use cocomo_lib::{
-    CopyOptions, DirEntryStatus, Endpoint, StatusColor, TransferAction,
-    TransferItem,
-};
+use cocomo_lib::{CopyOptions, Endpoint, TransferAction, TransferItem};
 use gpui::{
-    Action, Anchor, AnyElement, App, ClipboardItem, Context, Div, Entity,
-    FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, Render,
-    SharedString, Subscription, TestSupportExt as _, Window, actions,
+    Action, AnyElement, App, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, FontWeight, Hsla, KeyBinding, Render, Subscription,
+    TestSupportExt as _, Window, actions,
     assets::IconName,
     base::Disableable as _,
     component::{
         ActiveTheme, Sizable as _, Theme, WindowExt as _,
-        breadcrumb::{Breadcrumb, BreadcrumbItem},
         button::{Button, ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
-        popover::Popover,
         spinner::Spinner,
         status_bar::StatusBar,
         table::{TableEvent, TableState},
@@ -1804,8 +1799,6 @@ impl Render for FolderCompareView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .text_sm()
-            // Header bar
-            .child(self.render_header(cx))
             // Main content area
             .child(self.render_content(window, cx))
             // Status bar
@@ -1885,109 +1878,6 @@ impl Render for FolderCompareView {
 }
 
 impl FolderCompareView {
-    /// Render the header bar: the up-one-level control, the status
-    /// legend trigger, and the navigation breadcrumb.
-    ///
-    /// The compared paths themselves live in the per-pane path bars, so
-    /// this header only carries the pair-level controls.
-    fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (at_root, crumbs, root_label) = {
-            let state = self.state.read(cx);
-            let crumbs: Vec<(SharedString, usize)> = state
-                .nav_steps()
-                .iter()
-                .enumerate()
-                .map(|(i, step)| (step.label.clone(), i + 1))
-                .collect();
-            (state.nav_steps().is_empty(), crumbs, state.title().clone())
-        };
-        let theme = cx.theme();
-        let state_entity = self.state.clone();
-
-        // Up and the legend act on the pair as a whole; the window title
-        // already names the product, so nothing competes with them.
-        let path_row = h_flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .bg(theme.muted)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                Button::new("up_btn")
-                    .icon(IconName::ArrowUpToLine)
-                    .ghost()
-                    .small()
-                    .disabled(at_root)
-                    .tooltip("Up one level")
-                    .accessibility_label("Up one level")
-                    // Update the state directly rather than dispatching
-                    // `LeaveDir`: a mouse click on the header does not move
-                    // keyboard focus to the list, and the action is owned by
-                    // the (possibly unfocused) view.
-                    .on_click({
-                        let state = state_entity.clone();
-                        move |_, _, cx| {
-                            state.update(cx, |state, cx| {
-                                state.navigate_up(cx);
-                            });
-                        }
-                    }),
-            )
-            .child(div().flex_1())
-            // The legend explains every status marker; it belongs to this
-            // view (the toolbar is shared with the text-diff tabs), so the
-            // trigger sits at the trailing edge of the header.
-            .child(
-                Popover::new("status-legend")
-                    .anchor(Anchor::TopRight)
-                    .arrow(true)
-                    .trigger(
-                        Button::new("legend_btn")
-                            .icon(IconName::CircleQuestionMark)
-                            .ghost()
-                            .small()
-                            .tooltip("Status legend")
-                            .accessibility_label("Status legend"),
-                    )
-                    .child(status_legend(theme)),
-            );
-
-        // The breadcrumb appears only once the pair has descended into a
-        // subfolder: the root crumb re-roots the view, later crumbs step
-        // back partway. The current (last) crumb is not clickable.
-        let depth = crumbs.len();
-        let breadcrumb = (!crumbs.is_empty()).then(|| {
-            let mut trail = Breadcrumb::new().child({
-                let root_state = state_entity.clone();
-                BreadcrumbItem::new(root_label.clone()).on_click(
-                    move |_, _, cx| {
-                        root_state.update(cx, |state, cx| {
-                            state.navigate_to_depth(0, cx);
-                        });
-                    },
-                )
-            });
-            for (i, (label, target)) in crumbs.into_iter().enumerate() {
-                let crumb_state = state_entity.clone();
-                let is_current = i + 1 == depth;
-                trail = trail.child(
-                    BreadcrumbItem::new(label).disabled(is_current).on_click(
-                        move |_, _, cx| {
-                            crumb_state.update(cx, |state, cx| {
-                                state.navigate_to_depth(target, cx);
-                            });
-                        },
-                    ),
-                );
-            }
-            v_flex().px_3().py_1().child(trail)
-        });
-
-        v_flex().child(path_row).children(breadcrumb)
-    }
-
     /// Render the main content area: the base-dir bar above the single
     /// striped comparison table.
     fn render_content(
@@ -2015,22 +1905,17 @@ impl FolderCompareView {
             });
         }
 
-        let focus_handle = self.focus_handle(cx);
         let theme = cx.theme().clone();
-        let list_focused = focus_handle.is_focused(window);
 
         div()
+            .id("compare-content")
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .p_1()
             .rounded_md()
             .border_1()
-            .border_color(if list_focused {
-                theme.ring
-            } else {
-                theme.border
-            })
+            .border_color(theme.border)
             .bg(theme.background)
             .child(crate::folder_table::render_folder_table(
                 &self.state,
@@ -2040,6 +1925,7 @@ impl FolderCompareView {
                 window.rem_size(),
                 cx,
             ))
+            .test_support()
     }
 
     /// Create the comparison-table state on first use, wiring its events
@@ -2273,64 +2159,6 @@ pub(crate) fn status_count(
         .child(div().text_color(theme.foreground).child(count.to_string()))
 }
 
-// ---------------------------------------------------------------------------
-// Status legend
-// ---------------------------------------------------------------------------
-
-/// Status lane: colored dot plus the color-independent glyph, used by
-/// the legend popover.
-fn status_lane() -> Div {
-    div().w_16().flex_shrink_0().flex().items_center().gap_1()
-}
-
-/// Semantic color role for a directory entry status.
-///
-/// Statuses map onto a small set of semantic roles instead of a fixed RGB
-/// palette, so entry colors follow the active theme (light, dark, and
-/// custom). The glyph from [`status_indicator`] remains as a secondary,
-/// color-independent cue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StatusRole {
-    /// Entry matches on both sides.
-    Equal,
-    /// Entry differs or cannot be reconciled.
-    Danger,
-    /// Entry exists on only one side.
-    Info,
-}
-
-impl StatusRole {
-    /// Resolve this role to a color from the active theme.
-    ///
-    /// Equal entries stay muted rather than turning green: the TUI and the
-    /// CLI render them in the neutral foreground color, and the folder
-    /// table's status lane follows that role, so the legend has to agree.
-    fn color(self, theme: &Theme) -> Hsla {
-        match self {
-            Self::Equal => theme.muted_foreground,
-            Self::Danger => theme.danger,
-            Self::Info => theme.info,
-        }
-    }
-}
-
-/// Map an entry status to its semantic color role.
-///
-/// Delegates to the lib's [`StatusColor`] so the GUI and the other frontends
-/// agree on which statuses are equal, different, or orphaned.
-fn status_role(status: &DirEntryStatus) -> StatusRole {
-    match status.symbol().1 {
-        StatusColor::Equal => StatusRole::Equal,
-        StatusColor::Different => StatusRole::Danger,
-        StatusColor::Orphan => StatusRole::Info,
-    }
-}
-
-/// Get the status indicator character for an entry.
-fn status_indicator(status: &DirEntryStatus) -> &'static str {
-    status.symbol().0
-}
-
 /// Compact display for an RFC 3339 modification timestamp.
 ///
 /// Renders `2026-10-27T21:50:51+01:00` as `2026-10-27 21:50:51`; the
@@ -2347,81 +2175,6 @@ pub(crate) fn format_modified(modified: &str) -> String {
     } else {
         modified.to_string()
     }
-}
-
-/// Legend rows for the status markers, in status sort order.
-///
-/// Every single-bit [`DirEntryStatus`] the table can show appears here, so
-/// the dot and glyph are never a color-only or cryptic-symbol-only cue.
-/// Aggregated multi-bit statuses resolve to the `!` marker.
-const STATUS_LEGEND: [(DirEntryStatus, &str, &str); 7] = [
-    (DirEntryStatus::Same, "Same", "Identical node on both sides"),
-    (DirEntryStatus::Equal, "Equal", "Equal size and content"),
-    (
-        DirEntryStatus::LeftNewer,
-        "Left newer",
-        "Content differs, left side is newer",
-    ),
-    (
-        DirEntryStatus::RightNewer,
-        "Right newer",
-        "Content differs, right side is newer",
-    ),
-    (
-        DirEntryStatus::LeftOrphan,
-        "Left orphan",
-        "Exists only on the left side",
-    ),
-    (
-        DirEntryStatus::RightOrphan,
-        "Right orphan",
-        "Exists only on the right side",
-    ),
-    (
-        DirEntryStatus::Unresolvable,
-        "Unresolvable",
-        "A link whose final target cannot be resolved",
-    ),
-];
-
-/// Popover content documenting every status marker the table renders.
-fn status_legend(theme: &Theme) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .text_sm()
-        .child(div().font_weight(FontWeight(600.)).child("Status legend"))
-        .child(v_flex().gap_1().children(STATUS_LEGEND.iter().map(
-            |(status, label, description)| {
-                let color = status_role(status).color(theme);
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        status_lane()
-                            .child(
-                                div()
-                                    .size_2()
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(color),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight(700.))
-                                    .text_color(color)
-                                    .child(status_indicator(status)),
-                            ),
-                    )
-                    .child(
-                        v_flex().child(div().child(*label)).child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(*description),
-                        ),
-                    )
-            },
-        )))
 }
 
 // ---------------------------------------------------------------------------
@@ -3103,7 +2856,7 @@ pub(crate) fn open_folder_rules_dialog(
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::{DirEntry, EntryInfo};
+    use cocomo_lib::{DirEntry, DirEntryStatus, EntryInfo};
     use gpui::{ElementId, TestAppContext};
 
     use super::*;
@@ -3145,34 +2898,6 @@ mod tests {
     }
 
     #[test]
-    fn status_role_maps_every_status() {
-        assert_eq!(status_role(&DirEntryStatus::Same), StatusRole::Equal);
-        assert_eq!(status_role(&DirEntryStatus::Equal), StatusRole::Equal);
-        assert_eq!(
-            status_role(&DirEntryStatus::LeftNewer),
-            StatusRole::Danger
-        );
-        assert_eq!(
-            status_role(&DirEntryStatus::RightNewer),
-            StatusRole::Danger
-        );
-        assert_eq!(
-            status_role(&DirEntryStatus::DIFFERENT),
-            StatusRole::Danger
-        );
-        assert_eq!(status_role(&DirEntryStatus::LeftOrphan), StatusRole::Info);
-        assert_eq!(
-            status_role(&DirEntryStatus::RightOrphan),
-            StatusRole::Info
-        );
-        // An aggregated directory bitmap is a difference, not an orphan.
-        assert_eq!(
-            status_role(&(DirEntryStatus::Equal | DirEntryStatus::LeftOrphan)),
-            StatusRole::Danger
-        );
-    }
-
-    #[test]
     fn format_modified_keeps_date_and_time() {
         assert_eq!(
             format_modified("2026-10-27T21:50:51+01:00"),
@@ -3181,30 +2906,6 @@ mod tests {
         // Values that are not full timestamps pass through unchanged.
         assert_eq!(format_modified(""), "");
         assert_eq!(format_modified("unknown"), "unknown");
-    }
-
-    #[test]
-    fn status_legend_documents_every_status() {
-        let all = [
-            DirEntryStatus::Same,
-            DirEntryStatus::Equal,
-            DirEntryStatus::LeftNewer,
-            DirEntryStatus::RightNewer,
-            DirEntryStatus::LeftOrphan,
-            DirEntryStatus::RightOrphan,
-            DirEntryStatus::Unresolvable,
-        ];
-        for status in all {
-            assert!(
-                STATUS_LEGEND.iter().any(|(s, ..)| *s == status),
-                "legend is missing a row for {status:?}"
-            );
-        }
-        assert_eq!(
-            STATUS_LEGEND.len(),
-            all.len(),
-            "legend has a duplicate or stale row"
-        );
     }
 
     // Sync confirmation summary tests, ported from the TUI's
@@ -3487,6 +3188,132 @@ mod tests {
             assert!(state.is_sort_descending());
             assert_eq!(state.entry_at(0).unwrap().name, "alpha.txt");
         });
+    }
+
+    /// UI integration test: the comparison table's border must never
+    /// show the focus ring, whether or not the view has focus. Focusing
+    /// the view — as a click on the base-dir bar or the status bar does
+    /// — must not repaint the table wrapper's border in `theme.ring`;
+    /// the border keeps the theme's regular border color in every
+    /// state. Regression test for issue #92.
+    #[gpui::test]
+    fn table_border_never_paints_the_focus_ring(cx: &mut TestAppContext) {
+        use cocomo_lib::DirComparison;
+        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+
+        cx.update(|cx| {
+            gpui::init(cx);
+            // The view reads the options global when it renders.
+            cx.set_global(crate::options::AppOptions::default());
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "test".into(),
+                cx,
+            );
+            // A seeded comparison keeps `FolderCompareView::new` from
+            // auto-loading one over the tokio bridge.
+            state.set_comparison_for_test(DirComparison {
+                entries: vec![entry(
+                    "alpha.txt",
+                    Some(entry_info("alpha.txt", false)),
+                    Some(entry_info("alpha.txt", false)),
+                )],
+                counts: Default::default(),
+                errors: Vec::new(),
+            });
+            state
+        });
+        let store = cx.new(|_| {
+            SavedSessionStore::new(std::path::PathBuf::from(
+                "/tmp/cocomo-ui-tests",
+            ))
+        });
+        let manager = cx.new(|_| GuiSessionManager::new(store));
+
+        let (window, view) = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(
+                        Bounds::maximized(None, cx),
+                    )),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|cx| {
+                        FolderCompareView::new(
+                            state.clone(),
+                            manager.clone(),
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("failed to open the test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Focus the view the way a click inside it does, then let
+            // the focused state reach the render pass.
+            let focus = view.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+            window.render_frame(cx);
+
+            let theme = cx.theme();
+            let ring = theme.ring;
+            let border = theme.border;
+            assert_ne!(
+                (ring.h, ring.s, ring.l),
+                (border.h, border.s, border.l),
+                "the test theme must distinguish the focus ring from the \
+                 regular border color, or this test cannot tell them apart"
+            );
+
+            let content = window.find("compare-content").bounds();
+            let scale = window.scale_factor();
+            let left = content.origin.x.as_f32();
+            let top = content.origin.y.as_f32();
+            let right = left + content.size.width.as_f32();
+            let bottom = top + content.size.height.as_f32();
+            // Painted quad bounds are scaled pixels; un-scale them so
+            // they match the element's logical bounds.
+            let painted_ring =
+                window.painted_quads().into_iter().any(|quad| {
+                    let Some(solid) = quad.background.as_solid() else {
+                        return false;
+                    };
+                    // `Hsla::opacity` only varies alpha, so a
+                    // ring-derived stroke keeps the exact ring color in
+                    // its h/s/l channels.
+                    if solid.h != ring.h
+                        || solid.s != ring.s
+                        || solid.l != ring.l
+                    {
+                        return false;
+                    }
+                    let q = quad.bounds;
+                    let q_left = q.origin.x.0 / scale;
+                    let q_top = q.origin.y.0 / scale;
+                    let q_right = q_left + q.size.width.0 / scale;
+                    let q_bottom = q_top + q.size.height.0 / scale;
+                    q_right > left
+                        && q_bottom > top
+                        && q_left < right
+                        && q_top < bottom
+                });
+            assert!(
+                !painted_ring,
+                "the focused view must not paint any `ring`-colored quad \
+                 over the comparison table's border"
+            );
+        })
+        .expect("failed to inspect the painted table border");
     }
 
     /// UI integration test: the difference-walking and filter actions are
