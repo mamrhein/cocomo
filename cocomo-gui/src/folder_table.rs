@@ -88,13 +88,13 @@ const RIGHT_NAME_IX: usize = 4;
 
 /// Width of the table's trailing empty column, mirrored by
 /// [`FolderTableDelegate::render_last_empty_col`] as its minimum.
-const LAST_EMPTY_COL: Pixels = px(12.);
+pub(crate) const LAST_EMPTY_COL: Pixels = px(12.);
 
 /// Comparison table row height, derived from the base font so
 /// rem-scaled cell content never clips. Denser than the component
 /// library's `xsmall` (26 px at the default rem) to fit more entries on
 /// screen: `rems(1.5)`, i.e. 24 px at the default 16 px rem.
-fn row_height(rem: Pixels) -> Pixels {
+pub(crate) fn row_height(rem: Pixels) -> Pixels {
     px(rem.as_f32() * 1.5)
 }
 
@@ -104,7 +104,7 @@ fn row_height(rem: Pixels) -> Pixels {
 /// component library's custom-`Size` cell padding (`sizing.rs`:
 /// `table_cell_padding`'s 8 px on each side). Counted when sizing a
 /// column to its text.
-fn cell_pad_x(rem: Pixels) -> Pixels {
+pub(crate) fn cell_pad_x(rem: Pixels) -> Pixels {
     px(rem.as_f32())
 }
 
@@ -112,14 +112,15 @@ fn cell_pad_x(rem: Pixels) -> Pixels {
 /// and below the cell content so the lines run continuously from row to
 /// row instead of breaking at each cell's padding. Rem-derived like
 /// [`cell_pad_x`]: `rems(0.25)`, i.e. 4 px at the default rem.
-fn cell_pad_y(rem: Pixels) -> Pixels {
+pub(crate) fn cell_pad_y(rem: Pixels) -> Pixels {
     px(rem.as_f32() * 0.25)
 }
 
 /// The widest size text [`format_size`] can produce (four digits,
 /// decimal point, digit, unit letter), one per unit, so the `Size`
 /// column fits every unit the formatter may pick.
-const WORST_SIZES: [&str; 4] = ["0000.0B", "0000.0K", "0000.0M", "0000.0G"];
+pub(crate) const WORST_SIZES: [&str; 4] =
+    ["0000.0B", "0000.0K", "0000.0M", "0000.0G"];
 
 /// The widest date text [`crate::ui::format_modified`] can produce
 /// (`YYYY-MM-DD HH:MM:SS`).
@@ -911,7 +912,7 @@ fn format_modified_label(modified: &str) -> String {
 /// size, and the measurement runs inside that wrapper's text style, so
 /// measuring with the window's current text style reproduces the
 /// rendered metrics of a size or date cell.
-fn measure_text(text: &str, window: &Window) -> Pixels {
+pub(crate) fn measure_text(text: &str, window: &Window) -> Pixels {
     let style = window.text_style();
     let font_size = style.font_size.to_pixels(window.rem_size());
     let run = TextRun {

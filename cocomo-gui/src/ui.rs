@@ -2261,7 +2261,7 @@ impl FolderCompareView {
 }
 
 /// A neutral count in the status bar: muted label, emphasized number.
-fn status_count(
+pub(crate) fn status_count(
     label: &'static str,
     count: usize,
     theme: &Theme,

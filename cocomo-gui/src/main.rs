@@ -20,6 +20,7 @@ mod color;
 mod commands;
 mod credentials;
 mod file_formats;
+mod folder_report;
 mod folder_table;
 mod fsops;
 mod hex_diff;

@@ -3242,6 +3242,128 @@ mod tests {
         );
     }
 
+    /// The report dialog mirrors the compare view: the path header
+    /// renders both path halves, and the entry table renders one row
+    /// per comparison entry.
+    ///
+    /// The dialog's static content is painted once and then cached, so
+    /// the assertion reads the element observation registry — which
+    /// `render_frame` refreshes — instead of the per-frame text
+    /// registry behind [`painted_texts`], which only sees text
+    /// repainted in the last frame.
+    #[gpui::test]
+    fn report_dialog_paints_the_path_header_and_entry_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, manager, _rt) =
+            setup_folder_window(cx, "cocomo-menus-report-body");
+        inject_comparison(cx, &manager);
+        dispatch_menu_action(cx, window, SessionReport);
+        assert!(
+            dialog_is_open(cx, window),
+            "Report… must open the folder report dialog"
+        );
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            // The path header bar reached the screen on both sides.
+            for side in ["report-path-left", "report-path-right"] {
+                let half = window.try_find(side).unwrap_or_else(|| {
+                    panic!(
+                        "the report dialog must render the {side:?} path half"
+                    )
+                });
+                assert!(
+                    half.visible(),
+                    "the {side:?} path half must be visible"
+                );
+            }
+            // The entry table registered one visible row per injected
+            // entry, labelled with the cells' texts.
+            for name in ["only-left.txt", "shared.txt"] {
+                let row = window.try_find(name).unwrap_or_else(|| {
+                    panic!("the report dialog must render the {name:?} row")
+                });
+                assert_eq!(row.role(), Some(gpui::Role::Row));
+                assert!(row.visible(), "the {name:?} row must be visible");
+                let label = row.label().unwrap_or_else(|| {
+                    panic!("the {name:?} row must carry a label")
+                });
+                assert!(
+                    label.contains(name) && label.contains("4B"),
+                    "the {name:?} row label must name the entry and its \
+                     size: {label:?}"
+                );
+            }
+        })
+        .expect("window is gone");
+    }
+
+    /// The report table's row text must stay inside its row: the row
+    /// metrics are fixed while the font's line box can outgrow them,
+    /// so the cells center a content-sized text box instead of clipping
+    /// a cell-sized one.
+    ///
+    /// The dialog's content paints once and is then cached, so the test
+    /// resizes the window to force a full repaint before reading the
+    /// recorded text bounds.
+    #[gpui::test]
+    fn report_dialog_row_text_stays_inside_its_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, manager, _rt) =
+            setup_folder_window(cx, "cocomo-menus-report-row-geometry");
+        inject_comparison(cx, &manager);
+        dispatch_menu_action(cx, window, SessionReport);
+        assert!(
+            dialog_is_open(cx, window),
+            "Report… must open the folder report dialog"
+        );
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            let vp = window.viewport_size();
+            window.resize(gpui::size(vp.width + px(64.), vp.height + px(64.)));
+            window.render_frame(cx);
+            let texts = gpui::base::test_support::texts(window);
+            for name in ["only-left.txt", "shared.txt"] {
+                let row = window.try_find(name).unwrap_or_else(|| {
+                    panic!("the report dialog must render the {name:?} row")
+                });
+                let rb = row.bounds();
+                // The row owns every text whose vertical center falls
+                // in it — the entry name and the two size cells.
+                let owned: Vec<_> = texts
+                    .iter()
+                    .filter(|t| {
+                        let mid =
+                            t.bounds().origin.y + t.bounds().size.height / 2.;
+                        mid >= rb.origin.y
+                            && mid <= rb.origin.y + rb.size.height
+                    })
+                    .collect();
+                assert!(
+                    owned.len() >= 2,
+                    "the {name:?} row must carry its name and size texts; \
+                     found {:?}",
+                    owned.iter().map(|t| t.text()).collect::<Vec<_>>()
+                );
+                for t in owned {
+                    let tb = t.bounds();
+                    assert!(
+                        tb.origin.y >= rb.origin.y
+                            && tb.origin.y + tb.size.height
+                                <= rb.origin.y + rb.size.height,
+                        "the {name:?} row text {:?} must stay inside the row \
+                         {rb:?}",
+                        t.text()
+                    );
+                }
+            }
+        })
+        .expect("window is gone");
+    }
+
     /// Info… on a folder tab opens the session-summary dialog even
     /// before the comparison has landed: the pair paths exist either
     /// way.

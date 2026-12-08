@@ -129,6 +129,33 @@ pub fn generate_report(
     }
 }
 
+/// Return the flat list of entries that the text report would display.
+///
+/// Applies the same depth limiting and filtering as the serialized reports,
+/// so GUI consumers can render the same entry set. Subtree data is stripped:
+/// the result contains only the matched entries themselves.
+pub fn report_entries(
+    comparison: &DirComparison,
+    config: &ReportConfig,
+) -> Vec<DirEntry> {
+    let comparison = match config.max_depth {
+        Some(max_depth) => {
+            Cow::Owned(limit_comparison_depth(comparison, max_depth))
+        }
+        None => Cow::Borrowed(comparison),
+    };
+    let mut matched: Vec<&DirEntry> = Vec::new();
+    collect_matching_entries(&comparison.entries, config, &mut matched);
+    matched
+        .into_iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            entry.sub_entries = None;
+            entry
+        })
+        .collect()
+}
+
 /// Return a copy of `comparison` with entries deeper than `max_depth` (1 =
 /// top level only) removed and per-level counts recomputed accordingly.
 fn limit_comparison_depth(
@@ -597,5 +624,80 @@ mod tests {
 
         let report = generate_report(&comparison, ReportFormat::Csv, &config);
         assert!(report.contains("\"file,with,commas.txt\""));
+    }
+
+    #[test]
+    fn report_entries_applies_config_filtering() {
+        let comparison = make_comparison(vec![
+            make_entry("a.txt", DirEntryStatus::Equal, 100, Some(100)),
+            make_entry("b.txt", DirEntryStatus::LeftNewer, 100, Some(200)),
+            make_entry("c.txt", DirEntryStatus::RightOrphan, 0, Some(50)),
+        ]);
+
+        let entries = report_entries(&comparison, &ReportConfig::all());
+        let names: Vec<&str> =
+            entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+
+        let entries =
+            report_entries(&comparison, &ReportConfig::differences_only());
+        let names: Vec<&str> =
+            entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn report_entries_strips_sub_entries_and_limits_depth() {
+        let mut parent = make_entry("dir", DirEntryStatus::Equal, 0, Some(0));
+        parent.sub_entries =
+            Some(Arc::new(make_comparison(vec![make_entry(
+                "inner.txt",
+                DirEntryStatus::Equal,
+                10,
+                Some(10),
+            )])));
+        let comparison = make_comparison(vec![parent]);
+
+        // With subdirectory recursion the inner entry is listed, but the
+        // returned entries never carry subtree data.
+        let entries = report_entries(&comparison, &ReportConfig::all());
+        let names: Vec<&str> =
+            entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["dir", "inner.txt"]);
+        assert!(entries.iter().all(|e| e.sub_entries.is_none()));
+
+        // A depth limit of 1 drops the subtree entirely.
+        let config = ReportConfig {
+            max_depth: Some(1),
+            ..ReportConfig::all()
+        };
+        let entries = report_entries(&comparison, &config);
+        let names: Vec<&str> =
+            entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["dir"]);
+    }
+
+    #[test]
+    fn report_entries_matches_text_report_entry_set() {
+        let comparison = make_comparison(vec![
+            make_entry("a.txt", DirEntryStatus::Equal, 100, Some(100)),
+            make_entry("b.txt", DirEntryStatus::LeftNewer, 100, Some(200)),
+            make_entry("c.txt", DirEntryStatus::RightOrphan, 0, Some(50)),
+        ]);
+        let config = ReportConfig::differences_only();
+
+        let text = generate_report(&comparison, ReportFormat::Text, &config);
+        let entries = report_entries(&comparison, &config);
+        assert!(!entries.is_empty());
+        for entry in &entries {
+            assert!(
+                text.contains(&entry.name),
+                "entry {} missing from text report",
+                entry.name
+            );
+        }
+        // Filtered-out entries must not appear in either output.
+        assert!(!text.contains("a.txt"));
+        assert!(!entries.iter().any(|e| e.name == "a.txt"));
     }
 }
