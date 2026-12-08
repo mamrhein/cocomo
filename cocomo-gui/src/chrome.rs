@@ -826,21 +826,25 @@ pub(crate) fn open_folder_report_dialog(
             crate::folder_table::measure_cell_text(text, window, rem, &mono)
         });
     let width = desired.min(window.viewport_size().width * 0.95);
+    // The first frame must already show the final layout: the prepaint
+    // hook below sizes the columns from the rendered width, but a
+    // notify during prepaint cannot schedule the frame that would
+    // repaint them, so a table sized only by the hook would show
+    // placeholder widths until an unrelated event redraws the window.
+    // Prime the columns from the dialog width; the hook re-measures on
+    // the first prepaint and corrects if its rendered metrics differ.
+    let mut delegate =
+        crate::folder_report::ReportTableDelegate::new(rows, overrides, rem);
+    delegate.prime_for_dialog(window, &mono, width);
     let table_state = cx.new(|cx| {
-        gpui::component::table::TableState::new(
-            crate::folder_report::ReportTableDelegate::new(
-                rows, overrides, rem,
-            ),
-            window,
-            cx,
-        )
-        .row_selectable(false)
-        .col_selectable(false)
-        .cell_selectable(false)
-        .sortable(false)
-        .col_resizable(false)
-        .col_movable(false)
-        .loop_selection(false)
+        gpui::component::table::TableState::new(delegate, window, cx)
+            .row_selectable(false)
+            .col_selectable(false)
+            .cell_selectable(false)
+            .sortable(false)
+            .col_resizable(false)
+            .col_movable(false)
+            .loop_selection(false)
     });
     let fill_table = table_state.clone();
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -880,20 +884,46 @@ pub(crate) fn open_folder_report_dialog(
                             // the table entity on every call.
                             .on_prepaint({
                                 let fill_table = fill_table.clone();
+                                let repaint_table = fill_table.clone();
                                 move |bounds, window, cx| {
                                     let avail = bounds.size.width;
-                                    fill_table.update(cx, |table, cx| {
-                                        let mut changed = table
-                                            .delegate_mut()
-                                            .ensure_content_widths(window);
-                                        changed |= table
-                                            .delegate_mut()
-                                            .fit_name_column(avail);
-                                        if changed {
-                                            table.refresh(cx);
-                                            cx.notify();
-                                        }
-                                    });
+                                    let changed =
+                                        fill_table.update(cx, |table, cx| {
+                                            let mut changed = table
+                                                .delegate_mut()
+                                                .ensure_content_widths(window);
+                                            changed |= table
+                                                .delegate_mut()
+                                                .fit_name_column(avail);
+                                            if changed {
+                                                table.refresh(cx);
+                                            }
+                                            changed
+                                        });
+                                    if changed {
+                                        // The table view repaints only
+                                        // when it is dirty, and a notify
+                                        // during prepaint cannot dirty
+                                        // the window — it is already
+                                        // drawing, so no frame can be
+                                        // scheduled from here. Without
+                                        // this the corrected widths
+                                        // would wait for an unrelated
+                                        // event (a mouse hover) to
+                                        // redraw the window. The next
+                                        // frame's callback runs after
+                                        // this frame, where the notify
+                                        // can dirty the table and
+                                        // schedule the repaint.
+                                        window.on_next_frame(move |_, cx| {
+                                            repaint_table.update(
+                                                cx,
+                                                |_, cx| {
+                                                    cx.notify();
+                                                },
+                                            );
+                                        });
+                                    }
                                 }
                             })
                             .child(
@@ -997,11 +1027,13 @@ pub(crate) fn open_folder_info_dialog(
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::Endpoint;
+    use cocomo_lib::{
+        DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo,
+    };
     use gpui::{
         Bounds, TestAppContext, WindowBounds, WindowOptions,
         component::Theme,
-        px,
+        point, px, size,
         test::{TestQueryExt as _, TestWindowExt as _},
     };
 
@@ -1343,5 +1375,116 @@ mod tests {
             );
         })
         .expect("failed to re-measure the toolbar icons after zooming");
+    }
+
+    /// Minimal root view: the report dialog under test is an overlay,
+    /// so the window content itself is irrelevant.
+    struct BareRoot;
+
+    impl Render for BareRoot {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// A comparison entry present on both sides, for the report dialog
+    /// tests.
+    fn report_entry(name: &str) -> DirEntry {
+        let side = |root: &str| EntryInfo {
+            name: name.to_string(),
+            path: format!("{root}/{name}"),
+            size: 1234,
+            modified: "2026-01-02 03:04:05".to_string(),
+            is_dir: false,
+            is_symlink: false,
+            hash: None,
+        };
+        DirEntry {
+            name: name.to_string(),
+            status: DirEntryStatus::EQUAL,
+            left: Some(side("/left")),
+            right: Some(side("/right")),
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        }
+    }
+
+    /// Regression test: the report dialog must show its columns at
+    /// their fitted widths on the very first frame. The column fit
+    /// runs from the table's prepaint hook, and a notify during
+    /// prepaint cannot schedule the frame that would repaint the
+    /// table — without the dialog-width priming, the first frame
+    /// would show the delegate's placeholder widths (the Name column
+    /// at its 16 rem minimum) until an unrelated event, such as a
+    /// mouse hover, redraws the window.
+    #[gpui::test]
+    fn report_dialog_fits_its_columns_before_the_first_frame(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(crate::options::AppOptions::default());
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "test".into(),
+                cx,
+            );
+            state.set_comparison_for_test(DirComparison {
+                entries: vec![report_entry(
+                    "a-long-entry-name-that-the-dialog-must-size-itself-for",
+                )],
+                counts: Default::default(),
+                errors: Vec::new(),
+            });
+            state
+        });
+        let window = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| BareRoot),
+            )
+            .expect("failed to open the test window")
+            .0
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            open_folder_report_dialog(state.clone(), window, cx);
+            window.render_frame(cx);
+            let header =
+                window.find(("col-header", 0usize)).bounds().size.width;
+            let cell = window.find("table-cell-0:0").bounds().size.width;
+            // The header cell and the body cell lay the same column
+            // width out in different containers (the header's flex row
+            // versus the body's horizontal virtual list), which round a
+            // fractional column width to device pixels differently —
+            // allow a pixel of slack.
+            assert!(
+                (header - cell).abs() <= px(1.),
+                "the Name header cell ({header}) must match the column's \
+                 width ({cell})"
+            );
+            assert!(
+                cell > px(256.),
+                "the Name column must show its fitted width ({cell}), not \
+                 the delegate's 16 rem placeholder"
+            );
+        })
+        .expect("failed to render the report dialog");
     }
 }

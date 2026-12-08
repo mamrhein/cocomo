@@ -176,18 +176,38 @@ pub(crate) fn render_folder_table(
                 // columns to the available width. The hook runs every
                 // frame; both steps only report a change when a width
                 // actually moved, so a steady table is not repainted.
-                .on_prepaint(move |bounds, window, cx| {
-                    let avail = bounds.size.width;
-                    fill_table.update(cx, |table, cx| {
-                        let mut changed =
-                            table.delegate_mut().ensure_content_widths(window);
-                        changed |=
-                            table.delegate_mut().fit_name_columns(avail);
+                .on_prepaint({
+                    let repaint_table = fill_table.clone();
+                    move |bounds, window, cx| {
+                        let avail = bounds.size.width;
+                        let changed = fill_table.update(cx, |table, cx| {
+                            let mut changed = table
+                                .delegate_mut()
+                                .ensure_content_widths(window);
+                            changed |=
+                                table.delegate_mut().fit_name_columns(avail);
+                            if changed {
+                                table.refresh(cx);
+                            }
+                            changed
+                        });
                         if changed {
-                            table.refresh(cx);
-                            cx.notify();
+                            // The table view repaints only when it is
+                            // dirty, and a notify during prepaint cannot
+                            // dirty the window — it is already drawing,
+                            // so no frame can be scheduled from here.
+                            // Without this the corrected widths would
+                            // wait for an unrelated event to redraw the
+                            // window. The next frame's callback runs
+                            // after this frame, where the notify can
+                            // dirty the table and schedule the repaint.
+                            window.on_next_frame(move |_, cx| {
+                                repaint_table.update(cx, |_, cx| {
+                                    cx.notify();
+                                });
+                            });
                         }
-                    });
+                    }
                 })
                 .child(
                     DataTable::new(table_state)

@@ -354,6 +354,41 @@ impl ReportTableDelegate {
         changed
     }
 
+    /// Size every column for the dialog's first frame, before the
+    /// table is ever rendered: the content-fitted columns to the
+    /// worst-case cell text and the Name column to what the dialog's
+    /// width leaves for it.
+    ///
+    /// The first frame must already show the final layout. The
+    /// prepaint hook sizes the columns from the rendered width, but a
+    /// notify during prepaint cannot schedule the frame that would
+    /// repaint them — a table sized only by the hook would show
+    /// placeholder widths until an unrelated event (a mouse hover)
+    /// redraws the window.
+    ///
+    /// The columns are measured with the cell's own text metrics —
+    /// the monospace family at the `text_sm` size, the same basis
+    /// [`desired_width`] uses for the dialog width — because the
+    /// window's inherited style outside the table wrapper differs
+    /// from the style the hook measures with. The measurement cache
+    /// stays empty: the first prepaint re-measures with the rendered
+    /// metrics and corrects these widths through its change reporting
+    /// if they differ.
+    pub(crate) fn prime_for_dialog(
+        &mut self,
+        window: &Window,
+        mono: &SharedString,
+        dialog_width: Pixels,
+    ) {
+        let rem = window.rem_size();
+        let (size_w, date_w, status_w) = worst_case_widths(rem, &mut |text| {
+            folder_table::measure_cell_text(text, window, rem, mono)
+        });
+        self.apply_column_paddings(rem);
+        self.apply_content_widths(size_w, date_w, status_w);
+        self.fit_name_column(dialog_width - DIALOG_CHROME);
+    }
+
     /// Give the Name column the space `avail` leaves after the fixed
     /// columns, so the row content fills the table width and
     /// [`folder_table::LAST_EMPTY_COL`] stays as trailing padding.
