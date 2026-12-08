@@ -55,7 +55,7 @@ const NAME_IX: usize = 0;
 /// The Name column's minimum width, in rems: the stretchable column
 /// never shrinks below this, and the dialog width honours it so the
 /// table never overflows its surface.
-const NAME_MIN_REMS: f32 = 8.;
+const NAME_MIN_REMS: f32 = 16.;
 
 /// The report dialog's horizontal chrome the table width math must
 /// clear: the dialog surface's 16 px body padding on each side plus
@@ -853,12 +853,13 @@ mod tests {
     fn desired_width_fits_the_widest_name_cell() {
         let rem = px(16.);
         // The widest cell text is the depth-1 entry with its `└─ `
-        // prefix: 3 prefix characters plus 13 name characters.
+        // prefix: 3 prefix characters plus 34 name characters, wider
+        // than the Name column's minimum so the name drives the width.
         let rows = report_rows(&comparison(vec![entry(
             "dir",
             DirEntryStatus::Equal,
             Some(comparison(vec![entry(
-                "long-name.txt",
+                "a-name-wider-than-the-column-floor",
                 DirEntryStatus::Equal,
                 None,
             )])),
@@ -873,7 +874,7 @@ mod tests {
         let expected = size_w * 2.
             + date_w * 2.
             + status_w
-            + px(16. * 10.)
+            + px(37. * 10.)
             + folder_table::cell_pad_x(rem)
             + folder_table::LAST_EMPTY_COL
             + DIALOG_CHROME;
