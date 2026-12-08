@@ -765,14 +765,14 @@ pub(crate) fn write_export(
 }
 
 /// Open the comparison report of a folder session in a dialog that
-/// mirrors the folder compare view's layout: the two compared paths in
-/// a header bar above a striped entry table, a summary status strip
-/// below it.
+/// mirrors the TUI's dir view layout: the two compared paths separated
+/// by `⇄` in a header bar above the striped entry tree, a summary
+/// status strip below it.
 ///
 /// The table shows the same entries the text report lists — generated
-/// by cocomo-lib's report writer — and — mirroring the TUI's report
-/// flow, which writes the report to a chosen destination — the footer
-/// offers saving the text to a picked file.
+/// by cocomo-lib's report writer — as an indented tree, and — mirroring
+/// the TUI's report flow, which writes the report to a chosen
+/// destination — the footer offers saving the text to a picked file.
 pub(crate) fn open_folder_report_dialog(
     state: Entity<AppState>,
     window: &mut Window,
@@ -783,7 +783,7 @@ pub(crate) fn open_folder_report_dialog(
     // rebuild.
     let Some((
         text,
-        entries,
+        rows,
         counts,
         left_display,
         right_display,
@@ -798,7 +798,7 @@ pub(crate) fn open_folder_report_dialog(
                 cocomo_lib::report::ReportFormat::Text,
                 &config,
             ),
-            cocomo_lib::report::report_entries(comparison, &config),
+            crate::folder_report::report_rows(comparison),
             crate::folder_report::ReportCounts::from_comparison(comparison),
             state.left().display(),
             state.right().display(),
@@ -815,12 +815,21 @@ pub(crate) fn open_folder_report_dialog(
         return;
     };
     // The table state lives outside the dialog closure: the builder
-    // re-runs on every layer rebuild, and the delegate owns the entries.
+    // re-runs on every layer rebuild, and the delegate owns the rows.
     let rem = window.rem_size();
+    // The dialog is as wide as the widest name needs beside the fixed
+    // columns, capped at 95% of the window so it never covers the
+    // whole surface; under the cap every name shows in full.
+    let mono = cx.theme().mono_font_family.clone();
+    let desired =
+        crate::folder_report::desired_width(&rows, rem, &mut |text| {
+            crate::folder_table::measure_cell_text(text, window, rem, &mono)
+        });
+    let width = desired.min(window.viewport_size().width * 0.95);
     let table_state = cx.new(|cx| {
         gpui::component::table::TableState::new(
             crate::folder_report::ReportTableDelegate::new(
-                entries, overrides, rem,
+                rows, overrides, rem,
             ),
             window,
             cx,
@@ -838,7 +847,7 @@ pub(crate) fn open_folder_report_dialog(
         let theme = cx.theme();
         dialog
             .title("Comparison report")
-            .w(rems(45.).to_pixels(window.rem_size()))
+            .w(width)
             .child(
                 v_flex()
                     .w_full()

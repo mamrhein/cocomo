@@ -124,7 +124,7 @@ pub(crate) const WORST_SIZES: [&str; 4] =
 
 /// The widest date text [`crate::ui::format_modified`] can produce
 /// (`YYYY-MM-DD HH:MM:SS`).
-const WORST_DATE: &str = "0000-00-00 00:00:00";
+pub(crate) const WORST_DATE: &str = "0000-00-00 00:00:00";
 
 /// Render the folder comparison: the base-dir bar above the striped
 /// comparison table.
@@ -919,6 +919,43 @@ pub(crate) fn measure_text(text: &str, window: &Window) -> Pixels {
         len: text.len(),
         font: Font {
             family: style.font_family.clone(),
+            features: style.font_features.clone(),
+            fallbacks: style.font_fallbacks.clone(),
+            weight: style.font_weight,
+            style: style.font_style,
+        },
+        color: style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .layout_line(text, font_size, &[run], None)
+        .width
+}
+
+/// Width of `text` in the comparison tables' cell style: the given
+/// monospace family at the `text_sm` size (0.875 rem), with the
+/// window's current text style's weight, style, features, and
+/// fallbacks.
+///
+/// [`measure_text`] measures inside the table wrapper's own style
+/// during prepaint; this variant reproduces the same cell metrics
+/// outside that wrapper, for sizing a surface — the report dialog —
+/// from the cell content before the table exists in it.
+pub(crate) fn measure_cell_text(
+    text: &str,
+    window: &Window,
+    rem: Pixels,
+    family: &SharedString,
+) -> Pixels {
+    let style = window.text_style();
+    let font_size = rems(0.875).to_pixels(rem);
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: family.clone(),
             features: style.font_features.clone(),
             fallbacks: style.font_fallbacks.clone(),
             weight: style.font_weight,

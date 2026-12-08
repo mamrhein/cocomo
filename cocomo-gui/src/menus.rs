@@ -3173,6 +3173,26 @@ mod tests {
         });
     }
 
+    /// Injects `comparison` into the active folder session, dropping
+    /// the in-flight auto-compare whose late result would otherwise
+    /// clobber the injected one.
+    fn set_comparison(
+        cx: &mut gpui::TestAppContext,
+        manager: &Entity<GuiSessionManager>,
+        comparison: cocomo_lib::DirComparison,
+    ) {
+        let state = cx.update(|cx| {
+            manager
+                .read(cx)
+                .active_folder_session(cx)
+                .expect("folder tab must be active")
+        });
+        state.update(cx, |state, cx| {
+            state.stop(cx);
+            state.set_comparison_for_test(comparison);
+        });
+    }
+
     /// Aborts the auto-load and injects a two-entry comparison into the
     /// active folder session, so the folder session commands have a
     /// loaded result to act on without racing the async auto-compare.
@@ -3214,18 +3234,7 @@ mod tests {
             counts: Default::default(),
             errors: Vec::new(),
         };
-        let state = cx.update(|cx| {
-            manager
-                .read(cx)
-                .active_folder_session(cx)
-                .expect("folder tab must be active")
-        });
-        state.update(cx, |state, cx| {
-            // Drop the in-flight auto-compare; its late result would
-            // otherwise clobber the injected comparison.
-            state.stop(cx);
-            state.set_comparison_for_test(comparison);
-        });
+        set_comparison(cx, manager, comparison);
     }
 
     /// Report… on a folder tab opens the comparison-report dialog
@@ -3295,6 +3304,79 @@ mod tests {
                      size: {label:?}"
                 );
             }
+        })
+        .expect("window is gone");
+    }
+
+    /// The report dialog widens to the widest name, but the 95% cap
+    /// keeps it off the window's edges: a name too wide to fit asks
+    /// for more than the cap allows, and the surface stays at the cap
+    /// instead of running past it.
+    #[gpui::test]
+    fn report_dialog_width_stays_within_the_window_cap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, manager, _rt) =
+            setup_folder_window(cx, "cocomo-menus-report-width-cap");
+        // A name far wider than any window: the dialog must not grow
+        // past 95% of the viewport to show it in full.
+        use cocomo_lib::{DirComparison, DirEntry, EntryInfo};
+        let long_name = "x".repeat(200);
+        let info = || EntryInfo {
+            name: long_name.clone(),
+            path: long_name.clone(),
+            size: 4,
+            modified: "2026-01-01T00:00:00+00:00".to_string(),
+            is_dir: false,
+            is_symlink: false,
+            hash: None,
+        };
+        let comparison = DirComparison {
+            entries: vec![DirEntry {
+                name: long_name.clone(),
+                status: DirEntryStatus::Equal,
+                left: Some(info()),
+                right: Some(info()),
+                center: None,
+                sub_entries: None,
+                name_conflict: false,
+            }],
+            counts: Default::default(),
+            errors: Vec::new(),
+        };
+        set_comparison(cx, &manager, comparison);
+        // A known viewport makes the cap deterministic; the resize
+        // must precede the dispatch, whose width math reads it.
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.resize(gpui::size(px(1200.), px(800.)));
+            window.render_frame(cx);
+        })
+        .expect("window is gone");
+        dispatch_menu_action(cx, window, SessionReport);
+        assert!(
+            dialog_is_open(cx, window),
+            "Report… must open the folder report dialog"
+        );
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            let vp = window.viewport_size();
+            let surface = window
+                .try_find("surface")
+                .expect("the report dialog must render its surface");
+            let width = surface.bounds().size.width;
+            assert!(
+                width <= vp.width * 0.95 + px(1.),
+                "the dialog surface {width:?} must stay within 95% of the \
+                 {}-wide window",
+                vp.width
+            );
+            assert!(
+                width > vp.width * 0.8,
+                "the dialog surface {width:?} must still widen for the long \
+                 name",
+            );
         })
         .expect("window is gone");
     }

@@ -9,21 +9,22 @@
 
 //! Read-only comparison report table for the report dialog.
 //!
-//! The dialog mirrors the folder compare view's layout: a path header
-//! bar with the two compared roots, the striped entry table, and a
-//! summary status strip. [`ReportTableDelegate`] is a plain view over
-//! the flat entry list [`cocomo_lib::report::report_entries`] produces —
-//! the dialog shows a snapshot of one comparison, so there is no state
-//! to observe, no selection, and no sorting.
+//! The dialog mirrors the TUI's dir view layout: a path header bar
+//! with the two compared roots separated by `⇄`, the striped entry
+//! table as an indented tree, and a summary status strip.
+//! [`ReportTableDelegate`] is a plain view over the flat row list
+//! [`report_rows`] derives from the comparison — the dialog shows a
+//! snapshot of one comparison, so there is no state to observe, no
+//! selection, and no sorting.
 
-use cocomo_lib::{ColorOverrides, DirComparison, DirEntry};
+use cocomo_lib::{ColorOverrides, DirComparison, DirEntry, DirEntryStatus};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, FontWeight, IntoElement, Pixels,
     SharedString, Stateful, StatefulInteractiveElement as _,
     TestSupportExt as _, Window,
     base::TestTextExt as _,
     component::{
-        ActiveTheme, Theme, h_flex,
+        ActiveTheme, h_flex,
         status_bar::StatusBar,
         table::{Column, TableDelegate, TableState},
         tooltip::Tooltip,
@@ -37,17 +38,38 @@ use gpui::{
 use crate::{
     color::{self, Side},
     folder_table,
-    ui::status_count,
+    ui::{format_modified, status_count},
 };
 
 /// Column keys, matched in [`ReportTableDelegate::render_td`].
-const COL_STATUS: &str = "status";
 const COL_NAME: &str = "name";
 const COL_SIZE_L: &str = "size_l";
+const COL_DATE_L: &str = "date_l";
+const COL_STATUS: &str = "status";
 const COL_SIZE_R: &str = "size_r";
+const COL_DATE_R: &str = "date_r";
 
 /// Index of the stretchable Name column.
-const NAME_IX: usize = 1;
+const NAME_IX: usize = 0;
+
+/// The Name column's minimum width, in rems: the stretchable column
+/// never shrinks below this, and the dialog width honours it so the
+/// table never overflows its surface.
+const NAME_MIN_REMS: f32 = 8.;
+
+/// The report dialog's horizontal chrome the table width math must
+/// clear: the dialog surface's 16 px body padding on each side plus
+/// its 1 px border. The dialog component applies both around the
+/// content; its overlay scrollbar takes no layout width.
+const DIALOG_CHROME: Pixels = px(34.);
+
+/// The status glyphs the report's `S` lane can show: the set of
+/// [`DirEntryStatus::symbol`] plus the name-clash `≠` of
+/// [`crate::color::status_glyph`]. The report reaches the glyph with
+/// `ignored == false`, so the ignored entry's `*` never appears. The
+/// column is measured to the widest of them, so a single symbol always
+/// fits.
+const STATUS_GLYPHS: [&str; 8] = ["≡", "=", "▶", "◀", "¿", "?", "!", "≠"];
 
 /// Summary counts for the report dialog's status strip.
 ///
@@ -79,35 +101,179 @@ impl ReportCounts {
     }
 }
 
-/// Read-only [`TableDelegate`] over a fixed list of report entries.
+/// One report row: a comparison entry plus its tree position.
+pub(crate) struct ReportRow {
+    /// The comparison entry the row shows.
+    entry: DirEntry,
+    /// The box-drawing tree prefix, empty at the top level — the same
+    /// indicators as `cocomo-cli`'s tree output and the TUI's dir view.
+    tree_prefix: SharedString,
+}
+
+impl ReportRow {
+    /// The name cell's text: the tree prefix followed by the entry
+    /// name.
+    fn display_name(&self) -> String {
+        format!("{}{}", self.tree_prefix, self.entry.name)
+    }
+}
+
+/// Flatten `comparison` into the report's rows: depth-first, one row
+/// per listed entry, each carrying the tree prefix its depth earns.
 ///
-/// The columns read left-to-right as `Status`, `Name`, `Left Size`,
-/// `Right Size`, mirroring the text report's columns. The status glyph
-/// carries the comparison's verdict in its semantic color; the size
-/// columns are measured to their worst-case cell content and the Name
-/// column stretches over the remaining width, following
-/// [`crate::folder_table::FolderTableDelegate`]'s sizing pattern.
+/// The report dialog lists the full comparison tree — the listing
+/// [`cocomo_lib::report::ReportConfig::all`] produces: every entry the
+/// report's status masks match, recursed into every subdirectory. A
+/// changed dialog configuration must be mirrored in [`report_listed`].
+pub(crate) fn report_rows(comparison: &DirComparison) -> Vec<ReportRow> {
+    let mut rows = Vec::new();
+    collect_report_rows(&comparison.entries, "", 0, &mut rows);
+    rows
+}
+
+/// Recursively append the rows of one comparison level.
+///
+/// The listing filter applies at every depth, and the tree indicators
+/// are computed after filtering, so `└─` always marks the last *listed*
+/// sibling, exactly as in `cocomo-cli`'s tree rendering and the TUI's
+/// dir view.
+fn collect_report_rows(
+    entries: &[DirEntry],
+    prefix: &str,
+    depth: usize,
+    rows: &mut Vec<ReportRow>,
+) {
+    let listed: Vec<&DirEntry> = entries
+        .iter()
+        .filter(|entry| report_listed(entry))
+        .collect();
+    let count = listed.len();
+    for (ix, entry) in listed.into_iter().enumerate() {
+        // Box-drawing indicator and continuation, as in `cocomo-cli`:
+        // the top-most level is flush left, deeper levels carry a
+        // 3-character connector.
+        let (indicator, continuation) = if depth == 0 {
+            ("", "")
+        } else if ix == count - 1 {
+            ("\u{2514}\u{2500} ", "   ") // └─
+        } else {
+            ("\u{251c}\u{2500} ", "\u{2502}  ") // ├─ and │
+        };
+        rows.push(ReportRow {
+            entry: (*entry).clone(),
+            tree_prefix: SharedString::from(format!("{prefix}{indicator}")),
+        });
+        if let Some(sub) = &entry.sub_entries {
+            collect_report_rows(
+                &sub.entries,
+                &format!("{prefix}{continuation}"),
+                depth + 1,
+                rows,
+            );
+        }
+    }
+}
+
+/// The column widths that fit the widest `Size`, `Modified`, and `S`
+/// cell text the formatters can produce plus the wider header,
+/// measured with `measure` (text metrics, so tests can substitute a
+/// stand-in for the window's text system).
+fn worst_case_widths(
+    rem: Pixels,
+    measure: &mut dyn FnMut(&str) -> Pixels,
+) -> (Pixels, Pixels, Pixels) {
+    // The report table is not sortable, so the headers carry no
+    // sort arrow; the header label alone must fit.
+    let size_w = folder_table::WORST_SIZES
+        .iter()
+        .map(|worst| measure(worst))
+        .max()
+        .unwrap_or_default()
+        .max(measure("Size"))
+        + folder_table::cell_pad_x(rem);
+    let date_w = measure(folder_table::WORST_DATE).max(measure("Modified"))
+        + folder_table::cell_pad_x(rem);
+    let status_w = STATUS_GLYPHS
+        .iter()
+        .map(|glyph| measure(glyph))
+        .max()
+        .unwrap_or_default()
+        .max(measure("S"))
+        + folder_table::cell_pad_x(rem);
+    (size_w, date_w, status_w)
+}
+
+/// The report dialog's width that shows every entry name in full:
+/// the fixed columns at their worst-case widths, the widest name cell
+/// (tree prefix included) but never less than the Name column's
+/// minimum, the trailing filler, and the dialog's chrome.
+///
+/// `measure` produces cell-text widths in the table's style. The
+/// caller caps the result at the window width fraction the dialog may
+/// cover; under that cap the Name column then fits the widest name
+/// exactly.
+pub(crate) fn desired_width(
+    rows: &[ReportRow],
+    rem: Pixels,
+    measure: &mut dyn FnMut(&str) -> Pixels,
+) -> Pixels {
+    let (size_w, date_w, status_w) = worst_case_widths(rem, measure);
+    let fixed = size_w * 2. + date_w * 2. + status_w;
+    let name_w = rows
+        .iter()
+        .map(|row| measure(&row.display_name()))
+        .max()
+        .unwrap_or_default()
+        + folder_table::cell_pad_x(rem);
+    let name_w = name_w.max(rems(NAME_MIN_REMS).to_pixels(rem));
+    fixed + name_w + folder_table::LAST_EMPTY_COL + DIALOG_CHROME
+}
+
+/// Whether the report lists `entry`: the status masks of the dialog's
+/// [`cocomo_lib::report::ReportConfig::all`] — equal, different, and
+/// orphan — cover every status bitmap except a lone
+/// [`DirEntryStatus::Unresolvable`] link.
+fn report_listed(entry: &DirEntry) -> bool {
+    entry.status.intersects(
+        DirEntryStatus::EQUAL
+            | DirEntryStatus::DIFFERENT
+            | DirEntryStatus::ORPHAN,
+    )
+}
+
+/// Read-only [`TableDelegate`] over a fixed list of report rows.
+///
+/// The columns read left-to-right as `Name`, `Size`, `Modified`, `S`,
+/// `Size`, `Modified`, mirroring the TUI's dir view: the Name column
+/// carries the tree prefix and stretches over the remaining width, the
+/// two size columns are right-aligned and measured to their worst-case
+/// cell content, the two Modified columns carry left-aligned dates
+/// under a left-aligned header, and the `S` lane is a single centered
+/// glyph. Every header's alignment matches its column's data. The
+/// sizing follows [`crate::folder_table::FolderTableDelegate`]'s
+/// pattern.
 pub(crate) struct ReportTableDelegate {
-    entries: Vec<DirEntry>,
+    rows: Vec<ReportRow>,
     columns: Vec<Column>,
     /// The session's color overrides merged over the global ones at
     /// construction, so the dialog paints with the colors the session
     /// was configured with.
     overrides: ColorOverrides,
-    /// Measured width of the two size columns and the rem basis it was
-    /// measured at, sized from the worst-case cell content so the
-    /// columns never move as data changes. `None` until the first
-    /// prepaint measures it; a changed rem basis (a zoom) re-measures.
-    content_widths: Option<(Pixels, Pixels)>,
+    /// Measured widths of the `Size`, `Modified`, and `S` columns and
+    /// the rem basis they were measured at, sized from the worst-case
+    /// cell content so the columns never move as data changes. `None`
+    /// until the first prepaint measures them; a changed rem basis (a
+    /// zoom) re-measures.
+    content_widths: Option<(Pixels, Pixels, Pixels, Pixels)>,
 }
 
 impl ReportTableDelegate {
-    /// Create a delegate over `entries`, painting with `overrides`.
+    /// Create a delegate over `rows`, painting with `overrides`.
     ///
     /// `rem` is the window's rem size at construction; the cell paddings
     /// derive from it so they track zoom.
     pub(crate) fn new(
-        entries: Vec<DirEntry>,
+        rows: Vec<ReportRow>,
         overrides: ColorOverrides,
         rem: Pixels,
     ) -> Self {
@@ -117,29 +283,42 @@ impl ReportTableDelegate {
         // values are measured from the worst-case cell content on the
         // first prepaint. The Name column carries no maximum: it takes
         // whatever width the viewport leaves.
+        let size = |key: &str| {
+            Column::new(key, "Size")
+                .width(rem(5.))
+                .text_right()
+                .resizable(false)
+                .movable(false)
+        };
+        let date = |key: &str| {
+            // Left-aligned like the date cells, so the header sits
+            // directly above the column's data (see `render_td`).
+            Column::new(key, "Modified")
+                .width(rem(11.))
+                .resizable(false)
+                .movable(false)
+        };
         let mut delegate = Self {
-            entries,
+            rows,
             columns: vec![
-                Column::new(COL_STATUS, "Status")
-                    .width(rem(4.))
+                // The stretchable name column: the tree prefix indents
+                // the entry name by its depth.
+                Column::new(COL_NAME, "Name")
+                    .width(rem(16.))
+                    .min_width(rem(NAME_MIN_REMS))
+                    .resizable(false)
+                    .movable(false),
+                size(COL_SIZE_L),
+                date(COL_DATE_L),
+                // The single-glyph status lane between the two sides'
+                // data columns.
+                Column::new(COL_STATUS, "S")
+                    .width(rem(1.75))
                     .text_center()
                     .resizable(false)
                     .movable(false),
-                Column::new(COL_NAME, "Name")
-                    .width(rem(16.))
-                    .min_width(rem(8.))
-                    .resizable(false)
-                    .movable(false),
-                Column::new(COL_SIZE_L, "Left Size")
-                    .width(rem(6.))
-                    .text_right()
-                    .resizable(false)
-                    .movable(false),
-                Column::new(COL_SIZE_R, "Right Size")
-                    .width(rem(6.))
-                    .text_right()
-                    .resizable(false)
-                    .movable(false),
+                size(COL_SIZE_R),
+                date(COL_DATE_R),
             ],
             overrides,
             content_widths: None,
@@ -148,9 +327,9 @@ impl ReportTableDelegate {
         delegate
     }
 
-    /// Size the size columns to the worst-case cell text, headers
-    /// included, and keep every column's rendered cell padding in sync
-    /// with the rem basis.
+    /// Size the content-fitted columns to the worst-case cell text,
+    /// headers included, and keep every column's rendered cell padding
+    /// in sync with the rem basis.
     ///
     /// Runs from the table's prepaint hook — the only place with a
     /// `Window` for text measurement. The width depends on the cell
@@ -162,16 +341,16 @@ impl ReportTableDelegate {
         let rem = window.rem_size();
         if self
             .content_widths
-            .is_some_and(|(_, measured_rem)| measured_rem == rem)
+            .is_some_and(|(_, _, _, measured_rem)| measured_rem == rem)
         {
             return false;
         }
-        let size_w = self.worst_case_widths(rem, &mut |text| {
+        let (size_w, date_w, status_w) = worst_case_widths(rem, &mut |text| {
             folder_table::measure_text(text, window)
         });
         self.apply_column_paddings(rem);
-        let changed = self.apply_content_widths(size_w);
-        self.content_widths = Some((size_w, rem));
+        let changed = self.apply_content_widths(size_w, date_w, status_w);
+        self.content_widths = Some((size_w, date_w, status_w, rem));
         changed
     }
 
@@ -199,27 +378,6 @@ impl ReportTableDelegate {
         }
     }
 
-    /// The column width that fits the widest size text the formatter
-    /// can produce plus the wider header, measured with `measure`
-    /// (text metrics, so tests can substitute a stand-in for the
-    /// window's text system).
-    fn worst_case_widths(
-        &self,
-        rem: Pixels,
-        measure: &mut dyn FnMut(&str) -> Pixels,
-    ) -> Pixels {
-        // The report table is not sortable, so the headers carry no
-        // sort arrow; the header label alone must fit.
-        folder_table::WORST_SIZES
-            .iter()
-            .map(|worst| measure(worst))
-            .max()
-            .unwrap_or_default()
-            .max(measure("Left Size"))
-            .max(measure("Right Size"))
-            + folder_table::cell_pad_x(rem)
-    }
-
     /// Give every column the rem-derived cell padding so the library
     /// applies scaled padding to rendered cells instead of its
     /// fixed-px default, following [`crate::folder_table`]'s cell
@@ -238,18 +396,29 @@ impl ReportTableDelegate {
         }
     }
 
-    /// Apply the measured size width to both size columns. Returns
-    /// whether any width actually changed.
-    fn apply_content_widths(&mut self, size_w: Pixels) -> bool {
+    /// Apply the measured widths to the two size, two date, and status
+    /// columns. Returns whether any width actually changed.
+    fn apply_content_widths(
+        &mut self,
+        size_w: Pixels,
+        date_w: Pixels,
+        status_w: Pixels,
+    ) -> bool {
         let mut changed = false;
-        for key in [COL_SIZE_L, COL_SIZE_R] {
+        for (key, width) in [
+            (COL_SIZE_L, size_w),
+            (COL_DATE_L, date_w),
+            (COL_STATUS, status_w),
+            (COL_SIZE_R, size_w),
+            (COL_DATE_R, date_w),
+        ] {
             let col = self
                 .columns
                 .iter_mut()
                 .find(|col| col.key == key)
                 .expect("column defined in `new`");
-            if col.width != size_w {
-                col.width = size_w;
+            if col.width != width {
+                col.width = width;
                 changed = true;
             }
         }
@@ -263,7 +432,7 @@ impl TableDelegate for ReportTableDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.entries.len()
+        self.rows.len()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -292,17 +461,17 @@ impl TableDelegate for ReportTableDelegate {
         // The row id derives from the entry's domain path, falling back
         // to its name when neither side carries one.
         let id = self
-            .entries
+            .rows
             .get(row_ix)
-            .map(|entry| {
-                entry
+            .map(|row| {
+                row.entry
                     .left
                     .as_ref()
                     .map(|info| info.path.clone())
                     .or_else(|| {
-                        entry.right.as_ref().map(|info| info.path.clone())
+                        row.entry.right.as_ref().map(|info| info.path.clone())
                     })
-                    .unwrap_or_else(|| entry.name.clone())
+                    .unwrap_or_else(|| row.entry.name.clone())
             })
             .unwrap_or_default();
         div().id(ElementId::from(id))
@@ -315,9 +484,10 @@ impl TableDelegate for ReportTableDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let Some(entry) = self.entries.get(row_ix) else {
+        let Some(row) = self.rows.get(row_ix) else {
             return div().into_any_element();
         };
+        let entry = &row.entry;
         let theme = cx.theme();
         match self.columns[col_ix].key.as_ref() {
             COL_STATUS => {
@@ -339,18 +509,23 @@ impl TableDelegate for ReportTableDelegate {
                     )
                     .into_any_element()
             }
-            // The compare view centers the entry name in a
-            // content-sized truncate box. The line box can outgrow the
-            // row's fixed content height, so a `size_full` truncate box
-            // would clip the glyphs; centering a content-sized box keeps
-            // the text inside the row for any font metrics.
+            // The tree prefix indents the entry by its depth, as in the
+            // TUI's dir view. The line box can outgrow the row's fixed
+            // content height, so a `size_full` truncate box would clip
+            // the glyphs; centering a content-sized box keeps the text
+            // inside the row for any font metrics.
             COL_NAME => {
+                let name = row.display_name();
                 h_flex()
                     .size_full()
                     .items_center()
-                    .child(div().flex_1().min_w_0().truncate().child(
-                        entry.name.clone().test_text(entry.name.clone()),
-                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(name.clone().test_text(name)),
+                    )
                     .into_any_element()
             }
             COL_SIZE_L | COL_SIZE_R => {
@@ -375,6 +550,34 @@ impl TableDelegate for ReportTableDelegate {
                     .child(label.clone().test_text(label))
                     .into_any_element()
             }
+            COL_DATE_L | COL_DATE_R => {
+                let side = if self.columns[col_ix].key.as_ref() == COL_DATE_R {
+                    Side::Right
+                } else {
+                    Side::Left
+                };
+                let modified = match side {
+                    Side::Left => {
+                        entry.left.as_ref().map(|info| info.modified.as_str())
+                    }
+                    Side::Right => {
+                        entry.right.as_ref().map(|info| info.modified.as_str())
+                    }
+                };
+                let role = color::side_role(entry, side, false);
+                // The absent side of an orphan stays blank, as in the
+                // TUI's dir view. Left-aligned under the left-aligned
+                // header; centered vertically so the line box cannot
+                // sit low in the row.
+                let label = modified.map(format_modified).unwrap_or_default();
+                h_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_start()
+                    .text_color(role.resolve(theme, &self.overrides))
+                    .child(label.clone().test_text(label))
+                    .into_any_element()
+            }
             _ => div().into_any_element(),
         }
     }
@@ -385,9 +588,11 @@ impl TableDelegate for ReportTableDelegate {
         col_ix: usize,
         _: &App,
     ) -> Option<SharedString> {
-        let entry = self.entries.get(row_ix)?;
+        let row = self.rows.get(row_ix)?;
+        let entry = &row.entry;
         match self.columns[col_ix].key.as_ref() {
             COL_STATUS => Some(color::status_glyph(entry, false).0.into()),
+            // The tree prefix is decoration; the label names the entry.
             COL_NAME => Some(entry.name.as_str().into()),
             COL_SIZE_L => Some(
                 size_label(entry.left.as_ref().map(|info| info.size)).into(),
@@ -395,6 +600,14 @@ impl TableDelegate for ReportTableDelegate {
             COL_SIZE_R => Some(
                 size_label(entry.right.as_ref().map(|info| info.size)).into(),
             ),
+            COL_DATE_L => entry
+                .left
+                .as_ref()
+                .map(|info| format_modified(&info.modified).into()),
+            COL_DATE_R => entry
+                .right
+                .as_ref()
+                .map(|info| format_modified(&info.modified).into()),
             _ => None,
         }
     }
@@ -427,10 +640,9 @@ fn size_label(size: Option<u64>) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// The path header bar above the report table: the left compared path
-/// on the leading half, the right path on the trailing half, mirroring
-/// the folder view's base-dir bar. Each half truncates its path and
-/// carries the full path as a tooltip.
+/// The path header bar above the report table: the two compared paths
+/// separated by `⇄`, as the TUI's dir view titles its table. Each path
+/// truncates and carries the full path as a tooltip.
 pub(crate) fn render_path_header(
     left: &str,
     right: &str,
@@ -442,33 +654,27 @@ pub(crate) fn render_path_header(
         .bg(theme.muted)
         .border_b_1()
         .border_color(theme.border)
-        .child(path_half("Left", left, "report-path-left", theme))
-        .child(path_half("Right", right, "report-path-right", theme))
+        .child(path_half(left, "report-path-left"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground)
+                .child("⇄"),
+        )
+        .child(path_half(right, "report-path-right"))
         .into_any_element()
 }
 
-/// One side of the path header: a muted side label plus the truncated
-/// path with the full path as a tooltip.
-fn path_half(
-    label: &'static str,
-    path: &str,
-    id: &'static str,
-    theme: &Theme,
-) -> Div {
+/// One side of the path header: the truncated path with the full path
+/// as a tooltip.
+fn path_half(path: &str, id: &'static str) -> Div {
     let tooltip_path = path.to_string();
     h_flex()
         .flex_1()
         .min_w_0()
         .items_center()
-        .gap_1()
         .px_2()
         .py_1()
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(theme.muted_foreground)
-                .child(label),
-        )
         .child(
             div()
                 .id(ElementId::Name(id.into()))
@@ -513,7 +719,42 @@ pub(crate) fn render_summary_strip(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use cocomo_lib::{DirEntryStatus, EntryInfo};
+
     use super::*;
+
+    fn entry(
+        name: &str,
+        status: DirEntryStatus,
+        sub_entries: Option<DirComparison>,
+    ) -> DirEntry {
+        DirEntry {
+            name: name.to_string(),
+            status,
+            left: Some(EntryInfo {
+                name: name.to_string(),
+                path: format!("/left/{name}"),
+                size: 4,
+                modified: "2026-01-01T00:00:00+00:00".to_string(),
+                is_dir: sub_entries.is_some(),
+                ..Default::default()
+            }),
+            right: None,
+            center: None,
+            sub_entries: sub_entries.map(Arc::new),
+            name_conflict: false,
+        }
+    }
+
+    fn comparison(entries: Vec<DirEntry>) -> DirComparison {
+        DirComparison {
+            entries,
+            counts: Default::default(),
+            errors: Vec::new(),
+        }
+    }
 
     #[test]
     fn size_label_formats_sizes_and_marks_missing_sides() {
@@ -523,5 +764,139 @@ mod tests {
         assert_eq!(size_label(Some(1024 * 1024 * 3)), "3.0M");
         // The missing side reads as `-`, as in the text report.
         assert_eq!(size_label(None), "-");
+    }
+
+    #[test]
+    fn report_rows_prefixes_the_tree_indicators() {
+        // The fixture mirrors `cocomo-cli`'s tree rendering test:
+        //     level 1a/
+        //     ├─ level 2a
+        //     ├─ level 2b
+        //     │  └─ level 3a
+        //     └─ level 2c
+        //     level 1b
+        let comparison = comparison(vec![
+            entry(
+                "level 1a",
+                DirEntryStatus::Equal,
+                Some(comparison(vec![
+                    entry("level 2a", DirEntryStatus::Equal, None),
+                    entry(
+                        "level 2b",
+                        DirEntryStatus::Equal,
+                        Some(comparison(vec![entry(
+                            "level 3a",
+                            DirEntryStatus::Equal,
+                            None,
+                        )])),
+                    ),
+                    entry("level 2c", DirEntryStatus::Equal, None),
+                ])),
+            ),
+            entry("level 1b", DirEntryStatus::Equal, None),
+        ]);
+        let rows = report_rows(&comparison);
+        let prefixes: Vec<&str> =
+            rows.iter().map(|row| row.tree_prefix.as_str()).collect();
+        assert_eq!(
+            prefixes,
+            [
+                "",
+                "\u{251c}\u{2500} ",           // ├─
+                "\u{251c}\u{2500} ",           // ├─
+                "\u{2502}  \u{2514}\u{2500} ", // │  └─
+                "\u{2514}\u{2500} ",           // └─
+                "",
+            ]
+        );
+        let names: Vec<&str> =
+            rows.iter().map(|row| row.entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "level 1a", "level 2a", "level 2b", "level 3a", "level 2c",
+                "level 1b",
+            ]
+        );
+    }
+
+    #[test]
+    fn report_rows_skip_unlisted_statuses() {
+        // A lone `Unresolvable` link falls outside the report's status
+        // masks, exactly as the text report leaves it out.
+        let comparison = comparison(vec![
+            entry("same.txt", DirEntryStatus::Equal, None),
+            entry("broken.link", DirEntryStatus::Unresolvable, None),
+        ]);
+        let rows = report_rows(&comparison);
+        let names: Vec<&str> =
+            rows.iter().map(|row| row.entry.name.as_str()).collect();
+        assert_eq!(names, ["same.txt"]);
+    }
+
+    #[test]
+    fn content_widths_fit_the_worst_case_cell_and_header() {
+        let rem = px(16.);
+        // A stand-in measure: 10 px per character, no font metrics.
+        let (size_w, date_w, status_w) = worst_case_widths(rem, &mut |text| {
+            px(text.chars().count() as f32 * 10.)
+        });
+        let pad = folder_table::cell_pad_x(rem);
+        // The widest size text is 7 characters, the widest date text
+        // 19, the status lane a single glyph; every header is narrower.
+        assert_eq!(size_w, px(7. * 10. + pad.as_f32()));
+        assert_eq!(date_w, px(19. * 10. + pad.as_f32()));
+        assert_eq!(status_w, px(1. * 10. + pad.as_f32()));
+    }
+
+    #[test]
+    fn desired_width_fits_the_widest_name_cell() {
+        let rem = px(16.);
+        // The widest cell text is the depth-1 entry with its `└─ `
+        // prefix: 3 prefix characters plus 13 name characters.
+        let rows = report_rows(&comparison(vec![entry(
+            "dir",
+            DirEntryStatus::Equal,
+            Some(comparison(vec![entry(
+                "long-name.txt",
+                DirEntryStatus::Equal,
+                None,
+            )])),
+        )]));
+        // A stand-in measure: 10 px per character, no font metrics.
+        let width = desired_width(&rows, rem, &mut |text| {
+            px(text.chars().count() as f32 * 10.)
+        });
+        let (size_w, date_w, status_w) = worst_case_widths(rem, &mut |text| {
+            px(text.chars().count() as f32 * 10.)
+        });
+        let expected = size_w * 2.
+            + date_w * 2.
+            + status_w
+            + px(16. * 10.)
+            + folder_table::cell_pad_x(rem)
+            + folder_table::LAST_EMPTY_COL
+            + DIALOG_CHROME;
+        assert_eq!(width, expected);
+    }
+
+    #[test]
+    fn desired_width_honours_the_name_floor_for_short_lists() {
+        let rem = px(16.);
+        // An empty report has no name to fit; the dialog stays wide
+        // enough for the Name column's minimum.
+        let width = desired_width(&[], rem, &mut |text| {
+            px(text.chars().count() as f32 * 10.)
+        });
+        let (size_w, date_w, status_w) = worst_case_widths(rem, &mut |text| {
+            px(text.chars().count() as f32 * 10.)
+        });
+        let expected = size_w * 2.
+            + date_w * 2.
+            + status_w
+            + rems(NAME_MIN_REMS).to_pixels(rem)
+            + folder_table::LAST_EMPTY_COL
+            + DIALOG_CHROME;
+        assert_eq!(width, expected);
     }
 }
