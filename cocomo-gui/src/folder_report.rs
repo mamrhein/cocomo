@@ -55,7 +55,7 @@ const NAME_IX: usize = 0;
 /// The Name column's minimum width, in rems: the stretchable column
 /// never shrinks below this, and the dialog width honours it so the
 /// table never overflows its surface.
-const NAME_MIN_REMS: f32 = 8.;
+const NAME_MIN_REMS: f32 = 16.;
 
 /// The report dialog's horizontal chrome the table width math must
 /// clear: the dialog surface's 16 px body padding on each side plus
