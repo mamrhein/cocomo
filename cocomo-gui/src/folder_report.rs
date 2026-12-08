@@ -16,6 +16,11 @@
 //! [`report_rows`] derives from the comparison — the dialog shows a
 //! snapshot of one comparison, so there is no state to observe, no
 //! selection, and no sorting.
+//!
+//! The dialog's file export renders the same layout as a plain-text
+//! table ([`report_file_text`]).
+
+use std::fmt::Write as _;
 
 use cocomo_lib::{ColorOverrides, DirComparison, DirEntry, DirEntryStatus};
 use gpui::{
@@ -752,6 +757,134 @@ pub(crate) fn render_summary_strip(
     bar.into_any_element()
 }
 
+/// Format one row of the saved table — the header row or an entry row —
+/// at the given column widths: the dialog's column alignment in text,
+/// the Name column stretching left, the Size columns right-aligned, the
+/// Modified columns left-aligned, and the `S` lane centered. The
+/// `$`-suffixed specs capture the widths from this function's scope.
+fn format_file_row<S: AsRef<str>>(
+    cells: [S; 6],
+    widths: [usize; 6],
+) -> String {
+    let [name_w, size_l_w, date_l_w, status_w, size_r_w, date_r_w] = widths;
+    format!(
+        "{:<name_w$} {:>size_l_w$} {:<date_l_w$} {:^status_w$} {:>size_r_w$} \
+         {:<date_r_w$}",
+        cells[0].as_ref(),
+        cells[1].as_ref(),
+        cells[2].as_ref(),
+        cells[3].as_ref(),
+        cells[4].as_ref(),
+        cells[5].as_ref(),
+    )
+}
+
+/// The saved report's text: the dialog's layout as a plain-text table.
+///
+/// Mirrors what the dialog shows — the two compared paths separated by
+/// `⇄` above the entry table, the table's columns with the dialog's
+/// alignment and sizing, and the summary counts below. The cell texts
+/// are the dialog's own — the tree prefix included — and the column
+/// widths follow the dialog's: the size and Modified lanes never fall
+/// below their worst-case cell text, so every row lines up under the
+/// header.
+pub(crate) fn report_file_text(
+    left: &str,
+    right: &str,
+    rows: &[ReportRow],
+    counts: &ReportCounts,
+) -> String {
+    // The cell texts of every row in column order, formatted exactly
+    // as the dialog's cells are.
+    let cells: Vec<[String; 6]> = rows
+        .iter()
+        .map(|row| {
+            let entry = &row.entry;
+            [
+                row.display_name(),
+                size_label(entry.left.as_ref().map(|info| info.size)),
+                entry
+                    .left
+                    .as_ref()
+                    .map(|info| format_modified(&info.modified))
+                    .unwrap_or_default(),
+                color::status_glyph(entry, false).0.to_string(),
+                size_label(entry.right.as_ref().map(|info| info.size)),
+                entry
+                    .right
+                    .as_ref()
+                    .map(|info| format_modified(&info.modified))
+                    .unwrap_or_default(),
+            ]
+        })
+        .collect();
+    // The header labels, in column order.
+    let headers = ["Name", "Size", "Modified", "S", "Size", "Modified"];
+    // The widest actual cell text per column, in characters.
+    let content: [usize; 6] = std::array::from_fn(|col| {
+        cells
+            .iter()
+            .map(|cell| cell[col].chars().count())
+            .max()
+            .unwrap_or_default()
+    });
+    // Column widths in characters, mirroring the dialog's sizing: the
+    // Size and Modified lanes never fall below the worst-case cell
+    // text the formatters can produce — [`worst_case_widths`] counted
+    // in characters — and grow with the widest actual cell so nothing
+    // truncates. Both size columns share one width and both Modified
+    // columns the other, so the lanes sit where the dialog puts them.
+    let worst_size = folder_table::WORST_SIZES
+        .iter()
+        .map(|worst| worst.chars().count())
+        .max()
+        .unwrap_or_default();
+    let worst_date = folder_table::WORST_DATE.chars().count();
+    let size_w = content[1]
+        .max(content[4])
+        .max(worst_size)
+        .max(headers[1].chars().count());
+    let date_w = content[2]
+        .max(content[5])
+        .max(worst_date)
+        .max(headers[2].chars().count());
+    let widths = [
+        content[0].max(headers[0].chars().count()),
+        size_w,
+        date_w,
+        content[3].max(headers[3].chars().count()),
+        size_w,
+        date_w,
+    ];
+
+    let mut buf = String::new();
+    // The path header bar above the table.
+    writeln!(buf, "{left} ⇄ {right}").ok();
+    writeln!(buf).ok();
+    if cells.is_empty() {
+        // The dialog's empty-table state.
+        writeln!(buf, "No entries").ok();
+        writeln!(buf, "The compared folders have nothing to report.").ok();
+    } else {
+        writeln!(buf, "{}", format_file_row(headers, widths)).ok();
+        for cell in cells {
+            writeln!(buf, "{}", format_file_row(cell, widths)).ok();
+        }
+    }
+    writeln!(buf).ok();
+    // The summary strip below the table.
+    writeln!(
+        buf,
+        "Total {}  Same {}  Diff {}  Orphans {}",
+        counts.total, counts.same, counts.different, counts.orphans,
+    )
+    .ok();
+    if counts.errors > 0 {
+        writeln!(buf, "Errors: {}", counts.errors).ok();
+    }
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -934,5 +1067,78 @@ mod tests {
             + folder_table::LAST_EMPTY_COL
             + DIALOG_CHROME;
         assert_eq!(width, expected);
+    }
+
+    #[test]
+    fn report_file_text_resembles_the_dialog_layout() {
+        // A two-level tree — `docs` with one child — plus a lone entry.
+        let comparison = comparison(vec![
+            entry(
+                "docs",
+                DirEntryStatus::Equal,
+                Some(comparison(vec![entry(
+                    "readme.md",
+                    DirEntryStatus::Equal,
+                    None,
+                )])),
+            ),
+            entry("old.txt", DirEntryStatus::Equal, None),
+        ]);
+        let rows = report_rows(&comparison);
+        let counts = ReportCounts {
+            total: 3,
+            same: 3,
+            different: 0,
+            orphans: 0,
+            errors: 0,
+        };
+        let text =
+            report_file_text("/left/root", "/right/root", &rows, &counts);
+        let lines: Vec<&str> = text.lines().collect();
+        // The path header bar, then the table.
+        assert_eq!(lines[0], "/left/root ⇄ /right/root");
+        assert_eq!(lines[1], "");
+        // The widths the dialog's sizing earns: the tree-prefixed name
+        // is 12 characters, the size and Modified lanes sit at their
+        // worst-case widths (7 and 19 characters, shared by both
+        // sides), the `S` lane a single glyph.
+        let header = format!(
+            "{:<12} {:>7} {:<19} {:^1} {:>7} {:<19}",
+            "Name", "Size", "Modified", "S", "Size", "Modified",
+        );
+        assert_eq!(lines[2], header);
+        // The rows carry the tree prefixes and the dialog's cell
+        // texts; the missing right side reads `-` for its size and
+        // stays blank for its date.
+        let row = |name: &str| {
+            format!(
+                "{:<12} {:>7} {:<19} {:^1} {:>7} {:<19}",
+                name, "4B", "2026-01-01 00:00:00", "=", "-", "",
+            )
+        };
+        assert_eq!(lines[3], row("docs"));
+        assert_eq!(lines[4], row("\u{2514}\u{2500} readme.md"));
+        assert_eq!(lines[5], row("old.txt"));
+        // The summary strip below the table.
+        assert_eq!(lines[6], "");
+        assert_eq!(lines[7], "Total 3  Same 3  Diff 0  Orphans 0");
+        assert_eq!(lines.len(), 8);
+    }
+
+    #[test]
+    fn report_file_text_reports_the_empty_state_and_errors() {
+        let counts = ReportCounts {
+            total: 0,
+            same: 0,
+            different: 0,
+            orphans: 0,
+            errors: 2,
+        };
+        let text = report_file_text("/left", "/right", &[], &counts);
+        assert_eq!(
+            text,
+            "/left ⇄ /right\n\nNo entries\nThe compared folders have nothing \
+             to report.\n\nTotal 0  Same 0  Diff 0  Orphans 0\nErrors: 2\n"
+        );
     }
 }

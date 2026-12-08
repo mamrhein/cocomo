@@ -769,10 +769,11 @@ pub(crate) fn write_export(
 /// by `⇄` in a header bar above the striped entry tree, a summary
 /// status strip below it.
 ///
-/// The table shows the same entries the text report lists — generated
-/// by cocomo-lib's report writer — as an indented tree, and — mirroring
-/// the TUI's report flow, which writes the report to a chosen
-/// destination — the footer offers saving the text to a picked file.
+/// The table lists the comparison's entries as an indented tree, and —
+/// mirroring the TUI's report flow, which writes the report to a chosen
+/// destination — the footer offers saving the report to a picked file;
+/// the saved text mirrors the dialog's layout
+/// ([`crate::folder_report::report_file_text`]).
 pub(crate) fn open_folder_report_dialog(
     state: Entity<AppState>,
     window: &mut Window,
@@ -781,39 +782,35 @@ pub(crate) fn open_folder_report_dialog(
     // One read pass collects the snapshot; the comparison borrow must
     // not cross into the dialog closure, which re-runs on every layer
     // rebuild.
-    let Some((
-        text,
-        rows,
-        counts,
-        left_display,
-        right_display,
-        dir,
-        overrides,
-    )) = state.read_with(cx, |state, cx| {
-        let comparison = state.comparison()?;
-        let config = cocomo_lib::report::ReportConfig::all();
-        Some((
-            cocomo_lib::report::generate_report(
-                comparison,
-                cocomo_lib::report::ReportFormat::Text,
-                &config,
-            ),
-            crate::folder_report::report_rows(comparison),
-            crate::folder_report::ReportCounts::from_comparison(comparison),
-            state.left().display(),
-            state.right().display(),
-            // Suggest the left root as the save location.
-            state.left().path().to_path_buf(),
-            crate::color::merge_overrides(
-                &state.settings().color_overrides,
-                cx,
-            ),
-        ))
-    })
+    let Some((rows, counts, left_display, right_display, dir, overrides)) =
+        state.read_with(cx, |state, cx| {
+            let comparison = state.comparison()?;
+            Some((
+                crate::folder_report::report_rows(comparison),
+                crate::folder_report::ReportCounts::from_comparison(
+                    comparison,
+                ),
+                state.left().display(),
+                state.right().display(),
+                // Suggest the left root as the save location.
+                state.left().path().to_path_buf(),
+                crate::color::merge_overrides(
+                    &state.settings().color_overrides,
+                    cx,
+                ),
+            ))
+        })
     else {
         log::push(LogLevel::Info, "No comparison to report on", cx);
         return;
     };
+    // The saved file mirrors the dialog's table layout.
+    let text = crate::folder_report::report_file_text(
+        &left_display,
+        &right_display,
+        &rows,
+        &counts,
+    );
     // The table state lives outside the dialog closure: the builder
     // re-runs on every layer rebuild, and the delegate owns the rows.
     let rem = window.rem_size();
