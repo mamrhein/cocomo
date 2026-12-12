@@ -19,7 +19,14 @@
 //! with a blank (`None`) cell wherever the other side carries the
 //! difference.
 
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::HashSet,
+    fmt,
+    hash::{Hash, Hasher},
+    time::{Duration, Instant},
+};
+
+use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
 
 use crate::grammar::{Grammar, Importance};
 
@@ -607,12 +614,28 @@ impl TextDiff {
     }
 }
 
+/// Maximum time a single diff computation may take before the diff engine
+/// falls back to a coarser but still valid approximation. This bounds the
+/// worst case so that large files cannot freeze the GUI.
+const DIFF_DEADLINE: Duration = Duration::from_millis(500);
+
+/// Total line count (left plus right) above which the histogram algorithm
+/// replaces patience: on very large inputs patience's per-anchor recursion
+/// becomes the bottleneck, while histogram anchors on unique lines in a
+/// single pass.
+const LARGE_INPUT_LINES: usize = 10_000;
+
 /// Compare two text contents and return a `TextDiff` describing all
 /// differences.
 ///
-/// The comparison uses the `diff` crate's LCS algorithm on normalized lines.
-/// Lines are preprocessed according to `settings` (whitespace trimming,
-/// case folding, comment skipping, etc.) before the diff is computed.
+/// The comparison uses the `similar` crate's line diff on normalized lines:
+/// patience anchoring on lines unique to both sides keeps one-sided blocks
+/// intact even amid repeated lines, and histogram takes over for very large
+/// inputs. A deadline bounds the computation so large files cannot freeze
+/// the caller; when it expires, the engine falls back to a coarser but
+/// still valid diff. Lines are preprocessed according to `settings`
+/// (whitespace trimming, case folding, comment skipping, etc.) before the
+/// diff is computed.
 pub fn compare_texts(
     left: &str,
     right: &str,
@@ -637,7 +660,8 @@ pub fn compare_texts(
         .collect();
 
     // Pre-compute normalized forms for comparison. Use a wrapper type so
-    // that `diff::slice` can use `PartialEq` with custom numeric logic.
+    // that the diff engine compares lines through `PartialEq` with custom
+    // numeric logic.
     let ignore_numeric = settings.ignore_numeric_changes;
     let left_norm: Vec<NormLine> = left_filtered
         .iter()
@@ -652,14 +676,30 @@ pub fn compare_texts(
         })
         .collect();
 
-    // Compare using diff::slice on the wrapper type.
-    let changes = diff::slice(&left_norm[..], &right_norm[..]);
+    // Compare with the similar crate's line diff. Patience anchors on lines
+    // unique to both sides, which keeps one-sided blocks intact even amid
+    // repeated lines; histogram takes over for very large inputs. The
+    // deadline bounds the computation; when it expires, similar falls back
+    // to a coarser but still valid diff.
+    let algorithm = if left_norm.len() + right_norm.len() > LARGE_INPUT_LINES {
+        Algorithm::Histogram
+    } else {
+        Algorithm::Patience
+    };
+    let ops = capture_diff_slices_deadline(
+        algorithm,
+        &left_norm[..],
+        &right_norm[..],
+        Some(Instant::now() + DIFF_DEADLINE),
+    );
 
     // Use the settings grammar or fall back to plain text.
     let default_grammar = Grammar::plain_text();
     let grammar = settings.grammar.as_ref().unwrap_or(&default_grammar);
 
-    // Walk the diff results and build structured differences.
+    // Walk the diff ops and build structured differences. Change clusters
+    // are buffered until the next equal run, so a replacement surfaces as a
+    // single LinesChanged.
     let mut differences = Vec::new();
     let mut max_importance = Importance::Ignored;
 
@@ -667,37 +707,35 @@ pub fn compare_texts(
     let mut added_buf: Vec<LineInfo> = Vec::new();
     let mut left_start: Option<usize> = None;
 
-    let mut left_idx = 0usize;
-    let mut right_idx = 0usize;
-
-    for change in changes {
-        match change {
-            diff::Result::Left(_) => {
-                let (orig_num, raw) = left_filtered[left_idx];
+    for op in &ops {
+        if op.tag() == DiffTag::Equal {
+            flush_changes(
+                &mut differences,
+                left_start.take(),
+                std::mem::take(&mut removed_buf),
+                std::mem::take(&mut added_buf),
+            );
+            continue;
+        }
+        // Delete and Replace carry removed lines; Insert and Replace carry
+        // added lines.
+        if matches!(op.tag(), DiffTag::Delete | DiffTag::Replace) {
+            for index in op.old_range() {
+                let (orig_num, raw) = left_filtered[index];
                 let info = LineInfo::new(orig_num, raw.to_string())
                     .with_grammar(grammar);
                 update_max_importance(&mut max_importance, &info);
                 left_start.get_or_insert(orig_num);
                 removed_buf.push(info);
-                left_idx += 1;
             }
-            diff::Result::Right(_) => {
-                let (orig_num, raw) = right_filtered[right_idx];
+        }
+        if matches!(op.tag(), DiffTag::Insert | DiffTag::Replace) {
+            for index in op.new_range() {
+                let (orig_num, raw) = right_filtered[index];
                 let info = LineInfo::new(orig_num, raw.to_string())
                     .with_grammar(grammar);
                 update_max_importance(&mut max_importance, &info);
                 added_buf.push(info);
-                right_idx += 1;
-            }
-            diff::Result::Both(..) => {
-                flush_changes(
-                    &mut differences,
-                    left_start.take(),
-                    std::mem::take(&mut removed_buf),
-                    std::mem::take(&mut added_buf),
-                );
-                left_idx += 1;
-                right_idx += 1;
             }
         }
     }
@@ -766,6 +804,19 @@ impl PartialEq for NormLine {
 }
 
 impl Eq for NormLine {}
+
+impl Hash for NormLine {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // The numeric-tolerance equality in `PartialEq` is not transitive,
+        // so no hash function can be perfectly consistent with it. The
+        // `similar` crate only uses hashes to bucket candidate matches and
+        // documents that they never influence the diff result; matching
+        // itself goes through `PartialEq`, so numerically equal but
+        // textually different lines still compare equal.
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
 
 /// Update `max_importance` if any token in the line has higher importance.
 fn update_max_importance(max: &mut Importance, line: &LineInfo) {
@@ -1182,5 +1233,37 @@ mod tests {
         // the left-side block is one LinesRemoved at left lines 2-3.
         assert_eq!(added, [(1, vec!["beta", "alpha"])]);
         assert_eq!(removed, [(2, vec!["beta", "beta"])]);
+    }
+
+    #[test]
+    fn large_input_insertion_stays_single_cluster() {
+        // Inputs above LARGE_INPUT_LINES take the histogram branch; a
+        // unique block inserted into a large file must still surface as one
+        // LinesAdded at the correct position, and the computation must stay
+        // within the deadline.
+        let mut left_lines: Vec<String> = Vec::new();
+        let mut right_lines: Vec<String> = Vec::new();
+        for i in 1..=6_000 {
+            if i == 3_001 {
+                right_lines.push("UNIQUE_A".into());
+                right_lines.push("UNIQUE_B".into());
+                right_lines.push("UNIQUE_C".into());
+            }
+            left_lines.push(format!("line {i}"));
+            right_lines.push(format!("line {i}"));
+        }
+        let left = left_lines.join("\n");
+        let right = right_lines.join("\n");
+        let diff = compare_texts(&left, &right, &default_settings());
+        assert_eq!(diff.differences.len(), 1);
+        match &diff.differences[0] {
+            TextDifference::LinesAdded(start, lines) => {
+                assert_eq!(*start, 3_001);
+                let contents: Vec<&str> =
+                    lines.iter().map(|l| l.content.as_str()).collect();
+                assert_eq!(contents, ["UNIQUE_A", "UNIQUE_B", "UNIQUE_C"]);
+            }
+            other => panic!("unexpected difference: {other:?}"),
+        }
     }
 }

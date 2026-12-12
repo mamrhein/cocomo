@@ -1,8 +1,8 @@
 [package]
 name = "cocomo-lib"
-description = "COmpare, COpy & MOve directories and files [core library]."
 version.workspace = true
 edition.workspace = true
+description = "COmpare, COpy & MOve directories and files [core library]."
 readme.workspace = true
 repository.workspace = true
 license-file.workspace = true
@@ -42,6 +42,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha1 = "0.11"
 sha2 = "0.11"
+similar = "3.2"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["codec"] }
