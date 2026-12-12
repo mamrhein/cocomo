@@ -1139,4 +1139,48 @@ mod tests {
         assert_eq!(rows[2].left.as_ref().map(|l| l.number), Some(2));
         assert_eq!(rows[2].right.as_ref().map(|l| l.number), Some(3));
     }
+
+    #[test]
+    fn orphan_block_near_duplicate_lines_is_not_fragmented() {
+        // The repeated "beta" lines act as duplicate anchors that admit
+        // several equally good alignments. The old engine anchored on the
+        // wrong duplicate: it split the one-sided "beta", "beta" block into
+        // fragments and paired its tail with unrelated right-side content,
+        // surfacing as a bogus LinesChanged. The block must stay one clean
+        // cluster on each side at the correct line numbers.
+        let left = "alpha\nbeta\nbeta\n";
+        let right = "beta\nalpha\nalpha\n";
+        let diff = compare_texts(left, right, &default_settings());
+
+        assert!(
+            !diff.differences.iter().any(|d| matches!(
+                d,
+                TextDifference::LinesChanged(..)
+                    | TextDifference::LineDifferent(..)
+            )),
+            "expected clean added/removed clusters only, got {:#?}",
+            diff.differences
+        );
+
+        fn texts(lines: &[LineInfo]) -> Vec<&str> {
+            lines.iter().map(|l| l.content.as_str()).collect()
+        }
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        for difference in &diff.differences {
+            match difference {
+                TextDifference::LinesAdded(start, lines) => {
+                    added.push((*start, texts(lines)));
+                }
+                TextDifference::LinesRemoved(start, lines) => {
+                    removed.push((*start, texts(lines)));
+                }
+                _ => {}
+            }
+        }
+        // The right-side insertion is one LinesAdded at right line 1, and
+        // the left-side block is one LinesRemoved at left lines 2-3.
+        assert_eq!(added, [(1, vec!["beta", "alpha"])]);
+        assert_eq!(removed, [(2, vec!["beta", "beta"])]);
+    }
 }

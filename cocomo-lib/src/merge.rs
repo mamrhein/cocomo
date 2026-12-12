@@ -673,4 +673,24 @@ mod tests {
         assert_eq!(result.conflict_count(), 2);
         assert_concatenation(&result, anc, left, right);
     }
+
+    #[test]
+    fn one_sided_block_near_duplicates_does_not_conflict() {
+        // The ancestor's repeated "b" lines act as duplicate anchors that
+        // admit several equally good alignments. The old engine misanchored
+        // left's one-sided block and paired it with right's change on line
+        // 1, reporting a bogus conflict. The two changes touch different
+        // ancestor lines and must resolve separately without a conflict.
+        let anc = "a\nb\nb\n";
+        let left = "b\na\na\n";
+        let right = "A\nb\nb\n";
+        let result = merge_texts(Some(anc), left, right);
+        assert_concatenation(&result, anc, left, right);
+        assert_eq!(
+            result.conflict_count(),
+            0,
+            "sections: {:#?}",
+            result.sections()
+        );
+    }
 }

@@ -1152,4 +1152,31 @@ index abc1234..def5678 100644
         // Two separate change blocks (b->X and d->Y).
         assert_eq!(ranges.len(), 2);
     }
+
+    #[test]
+    fn orphan_block_near_duplicates_forms_one_truthful_hunk() {
+        // The repeated "b" lines act as duplicate anchors that admit several
+        // equally good alignments. The old engine fragmented the one-sided
+        // block and emitted hunk counts that exceed the file length (six
+        // lines from three-line files). The block must appear as one
+        // contiguous run of removals, and the hunk counts must match the
+        // files.
+        let left = "a\nb\nb";
+        let right = "b\na\na";
+        let diff = generate_unified_diff("left.txt", "right.txt", left, right);
+
+        let hunks = parse_patch(&diff).expect("generated diff must parse");
+        assert_eq!(hunks.len(), 1);
+        // Both files have three lines and the single hunk covers them all.
+        assert_eq!(hunks[0].old_start, 1);
+        assert_eq!(hunks[0].old_lines, 3);
+        assert_eq!(hunks[0].new_start, 1);
+        assert_eq!(hunks[0].new_lines, 3);
+
+        // The one-sided block stays contiguous instead of being split.
+        assert!(
+            diff.contains("-b\n-b"),
+            "orphan block must stay contiguous: {diff}"
+        );
+    }
 }
