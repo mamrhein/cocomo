@@ -25,7 +25,6 @@ blake3 = "1"
 bytes = "1"
 chacha20poly1305 = "0.11"
 chrono.workspace = true
-diff = "0.1"
 dirs.workspace = true
 fs-err.workspace = true
 futures = "0.3"
