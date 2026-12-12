@@ -1209,7 +1209,22 @@ pub(crate) fn process_session_action(action: SessionAction) {
                                 .set_comparison_keeping_selection(*comparison);
                         }
                         PostTransfer::Text(content) => {
-                            session.content = *content;
+                            let SessionContent::Text(fresh) = *content else {
+                                return;
+                            };
+                            // Apply the fresh diff field-wise through the
+                            // funnel rather than replacing the whole
+                            // content: `set_text_diff` bumps the revision
+                            // the row memoization keys on, while a wholesale
+                            // replacement would hand the session a fresh
+                            // `TextDiffView` whose revision restarts at 0
+                            // and could collide with the previous key.
+                            let Some(text) = session.text_mut() else {
+                                return;
+                            };
+                            text.grammar = fresh.grammar;
+                            text.source = fresh.source;
+                            text.set_text_diff(fresh.text_diff);
                             // The transferred file may have lost lines (or
                             // vanished), so drop the drag anchor and keep
                             // the selection in range.
@@ -2329,6 +2344,7 @@ mod tests {
     use ratatui_kit::crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
+    use crate::{diff_model::rows_memo_key, state::TransferOp};
 
     #[tokio::test]
     async fn read_text_file_returns_content() {
@@ -2960,6 +2976,56 @@ mod tests {
         assert_eq!(text.source.right, "gamma\n");
         // With equal contents the fresh diff holds no differences.
         assert!(text.text_diff.as_ref().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_transfer_refreshes_the_diff_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let left_dir = dir.path().join("left");
+        let right_dir = dir.path().join("right");
+        fs_err::create_dir_all(&left_dir).unwrap();
+        fs_err::create_dir_all(&right_dir).unwrap();
+        // Text transfers address one shared entry name on both sides.
+        let left = left_dir.join("a.txt");
+        let right = right_dir.join("a.txt");
+        fs_err::write(&left, "alpha\nbeta\n").unwrap();
+        fs_err::write(&right, "alpha\nBETA\n").unwrap();
+        let mut session = run_text_comparison(
+            Endpoint::local(left.clone()),
+            Endpoint::local(right.clone()),
+        )
+        .await
+        .unwrap();
+        let id = session.core.id;
+        let key_before = rows_memo_key(&session);
+        // Mirror the reported flow: the File > Copy > Right to Left menu
+        // entry transfers the selection without opening the dialog.
+        let action = keys::run_menu_command(
+            &mut session,
+            Cmd::TransferExecute(TransferOp::Copy, TransferChoice::Right),
+        );
+        let SessionAction::Transfer { items } = action else {
+            panic!("the menu copy must build a transfer");
+        };
+        let mut app = AppState::new();
+        app.add_session(session);
+        APP_STATE.set(app);
+
+        process_session_action(SessionAction::Transfer { items });
+        wait_for_pending_tasks().await;
+
+        let state = APP_STATE.state();
+        let app = state.read();
+        let session = app.session(id).expect("the transfer must keep the tab");
+        let text = session.text().unwrap();
+        // The right-to-left copy updated the left file on disk and the
+        // view's model re-read it.
+        assert_eq!(fs_err::read_to_string(&left).unwrap(), "alpha\nBETA\n");
+        assert_eq!(text.source.left, "alpha\nBETA\n");
+        // The fresh diff converged to the same merged row count as the
+        // old one, so only a change signal beyond the row count makes
+        // the view drop its memoized rows: the key must have changed.
+        assert_ne!(rows_memo_key(session), key_before);
     }
 
     /// Wait for spawned tasks to drain their busy registrations.

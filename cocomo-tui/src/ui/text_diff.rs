@@ -34,7 +34,7 @@ use crate::{
         dispatch_text_key, scroll_active, select_row, set_active_mode,
         set_mode_buffer, submit_command, submit_search,
     },
-    diff_model::current_diff_position,
+    diff_model::{current_diff_position, rows_memo_key},
     keys::{self, KeyScope},
     state::{APP_STATE, SessionMode},
 };
@@ -94,14 +94,11 @@ pub(super) fn TextCompareView(
     let session = app.active().filter(|s| s.content.is_text());
     let session_selected = session.and_then(|s| s.ui.table_state.selected());
 
-    // Memo key: the session identity plus the merged row count. The diff
-    // is only ever replaced through `TextDiffView::set_text_diff`, which
-    // rebuilds the merged rows together with it, so a changed diff that
-    // keeps the row count exactly re-renders on the next session switch
-    // (sessions are rebuilt, not mutated, on reload).
-    let rows_key = session.and_then(|s| {
-        s.text().map(|text| (s.core.id, text.merged_rows.len()))
-    });
+    // Memo key: the session identity plus the diff revision. Every diff
+    // replacement bumps the revision (`TextDiffView::set_text_diff` is
+    // the only replacement point), so the view re-renders even when a
+    // changed diff keeps the merged row count exactly.
+    let rows_key = session.and_then(rows_memo_key);
     let rows: Arc<Vec<TextDiffRow>> = hooks.use_memo(
         || match session {
             Some(s) => match s.text() {

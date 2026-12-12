@@ -67,6 +67,19 @@ pub fn current_diff_position(session: &SessionView) -> (usize, usize) {
     }
 }
 
+/// Return the memoization key of the text diff row model: the session
+/// identity plus the diff revision, which
+/// [`TextDiffView::set_text_diff`](crate::state::TextDiffView::set_text_diff)
+/// bumps on every replacement.
+///
+/// The revision subsumes the merged row count: the rows are only rebuilt
+/// together with the diff, and a fresh session gets a fresh id.
+///
+/// `None` for a directory session, which has no text row model to memoize.
+pub fn rows_memo_key(session: &SessionView) -> Option<(usize, u64)> {
+    session.text().map(|text| (session.core.id, text.revision))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -120,5 +133,28 @@ mod tests {
         session.text_mut().unwrap().set_text_diff(None);
         assert!(diff_group_starts(&session).is_empty());
         assert_eq!(current_diff_position(&session), (0, 0));
+    }
+
+    #[test]
+    fn rows_memo_key_changes_on_an_equal_row_count_diff_replacement() {
+        // Same line shape as the helper session's diff (identical common
+        // lines and differing positions), but different content on the
+        // differing lines.
+        let left = "l1\nl2\nC\nl4\nl5\nl6\nD\nl8\nl9\nl10\n";
+        let right = "l1\nl2\nE\nX\nY\nl4\nl5\nl6\nF\nl8\nl9\nl10\n";
+        let mut session = session();
+        let key_before = rows_memo_key(&session);
+        let rows_before = session.text().unwrap().merged_rows.len();
+        session
+            .text_mut()
+            .unwrap()
+            .set_text_diff(Some(compare_texts(
+                left,
+                right,
+                &TextCompareSettings::new(),
+            )));
+
+        assert_eq!(session.text().unwrap().merged_rows.len(), rows_before);
+        assert_ne!(rows_memo_key(&session), key_before);
     }
 }

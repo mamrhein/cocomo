@@ -1086,6 +1086,10 @@ pub struct TextDiffView {
     /// The compared contents and the rules the current diff was computed
     /// with (see [`TextSource`]).
     pub source: TextSource,
+    /// Bumped on every replacement of [`Self::text_diff`]. `TextDiff`
+    /// does not implement `PartialEq`, so this counter is the change
+    /// signal the text view uses as its row-memoization key.
+    pub revision: u64,
 }
 
 impl TextDiffView {
@@ -1096,6 +1100,7 @@ impl TextDiffView {
             .as_ref()
             .map_or_else(Vec::new, TextDiff::merged_rows);
         self.text_diff = text_diff;
+        self.revision += 1;
     }
 
     /// Re-run the diff from the retained [`Self::source`] contents with
@@ -1191,6 +1196,7 @@ impl SessionView {
                 merged_rows,
                 grammar,
                 source,
+                revision: 0,
             }),
             ui: UiState::default(),
         }
@@ -2650,6 +2656,40 @@ mod tests {
         // is the last candidate of the search).
         assert_eq!(session.find_row_matching("two", 1), Some(1));
         assert_eq!(session.find_row_matching("nine", 0), None);
+    }
+
+    #[test]
+    fn set_text_diff_and_recompare_bump_the_revision() {
+        let left = "alpha\nbeta\n";
+        let right = "alpha\nBETA\n";
+        let mut session = SessionView::new_text_compare(
+            Endpoint::local("/left"),
+            Endpoint::local("/right"),
+            compare_texts(left, right, &TextCompareSettings::new()),
+            Grammar::plain_text(),
+            TextSource {
+                left: left.into(),
+                right: right.into(),
+                rules: TextRules::default(),
+            },
+        );
+
+        // A fresh session starts at the initial revision.
+        let text = session.text_mut().unwrap();
+        assert_eq!(text.revision, 0);
+        // A replacement and the loading clear both bump it.
+        text.set_text_diff(None);
+        assert_eq!(text.revision, 1);
+        text.set_text_diff(Some(compare_texts(
+            left,
+            right,
+            &TextCompareSettings::new(),
+        )));
+        assert_eq!(text.revision, 2);
+        // Re-running the diff from the retained contents goes through
+        // the same funnel.
+        text.recompare_with_rules();
+        assert_eq!(text.revision, 3);
     }
 
     fn entry_with_sides(
