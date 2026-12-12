@@ -6445,15 +6445,16 @@ mod tests {
 
     #[gpui::test]
     fn align_override_forces_a_changed_row(cx: &mut App) {
-        // The swapped `b`/`c` lines align as two changed rows; the
-        // override re-pairs left 2 with right 3.
+        // The swapped `b`/`c` lines align with the equal `b` pair as a
+        // context row; the override re-pairs the left `c` (line 3) with
+        // the right `c` (line 2) as a changed row.
         let session = cx
             .new(|cx| TextDiffSession::for_test("a\nb\nc\n", "a\nc\nb\n", cx));
         session.update(cx, |s, cx| {
-            s.align_overrides.push((2, 3));
+            s.align_overrides.push((3, 2));
             s.recompare(cx);
-            assert!(s.rows.iter().any(|r| r.left == Some(2)
-                && r.right == Some(3)
+            assert!(s.rows.iter().any(|r| r.left == Some(3)
+                && r.right == Some(2)
                 && r.status == RowStatus::Changed));
             s.clear_alignments(cx);
             assert!(!s.has_align_overrides());
@@ -6461,7 +6462,7 @@ mod tests {
             assert!(
                 !s.rows
                     .iter()
-                    .any(|r| r.left == Some(2) && r.right == Some(3))
+                    .any(|r| r.left == Some(3) && r.right == Some(2))
             );
         });
     }

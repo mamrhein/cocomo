@@ -394,13 +394,17 @@ impl TextDiff {
                     ri += 1;
                 }
                 TextDifference::LinesAdded(start, lines) => {
+                    // The insertion anchors on the right side; its left
+                    // position follows from the cursor offset.
+                    let left_target =
+                        Self::shift_anchor(*start, l as i64 - r as i64);
                     Self::push_context(
                         &mut rows,
                         &mut l,
                         &mut r,
                         &mut li,
                         &mut ri,
-                        *start,
+                        left_target,
                         *start,
                         &self.left_filtered,
                         &self.right_filtered,
@@ -416,6 +420,10 @@ impl TextDiff {
                     }
                 }
                 TextDifference::LinesRemoved(start, lines) => {
+                    // The deletion anchors on the left side; its right
+                    // position follows from the cursor offset.
+                    let right_target =
+                        Self::shift_anchor(*start, r as i64 - l as i64);
                     Self::push_context(
                         &mut rows,
                         &mut l,
@@ -423,7 +431,7 @@ impl TextDiff {
                         &mut li,
                         &mut ri,
                         *start,
-                        *start,
+                        right_target,
                         &self.left_filtered,
                         &self.right_filtered,
                     );
@@ -438,9 +446,12 @@ impl TextDiff {
                     }
                 }
                 TextDifference::LinesChanged(start, removed, added) => {
-                    // Keep the right cursor's filtered partner aligned
-                    // with the removed block's start.
-                    let right_target = *start + r.saturating_sub(l);
+                    // The block anchors on the left side; the right context
+                    // end follows from the cursor offset, keeping the right
+                    // cursor's filtered partner aligned with the removed
+                    // block's start.
+                    let right_target =
+                        Self::shift_anchor(*start, r as i64 - l as i64);
                     Self::push_context(
                         &mut rows,
                         &mut l,
@@ -496,6 +507,17 @@ impl TextDiff {
             &self.right_filtered,
         );
         rows
+    }
+
+    /// Translate a 1-based line anchor between the two files.
+    ///
+    /// Equal runs pair one-to-one, so a cluster's anchors on the two sides
+    /// differ by exactly the cursor offset `r - l`; shifting an anchor known
+    /// on one side by that offset keeps the context pairing aligned even
+    /// after asymmetric clusters. The result clamps at zero, where the
+    /// context loop treats the side as exhausted.
+    fn shift_anchor(anchor: usize, offset: i64) -> usize {
+        (anchor as i64 + offset).max(0) as usize
     }
 
     /// Emit aligned context rows until both raw line cursors reach their
@@ -1237,6 +1259,31 @@ mod tests {
         // the left-side block is one LinesRemoved at left lines 2-3.
         assert_eq!(added, [(1, vec!["beta", "alpha"])]);
         assert_eq!(removed, [(2, vec!["beta", "beta"])]);
+    }
+
+    #[test]
+    fn merged_rows_do_not_repeat_lines_after_asymmetric_blocks() {
+        // A replacement that grows the right side, followed by a one-sided
+        // insertion, leaves the two side cursors offset. The merged view
+        // must translate the insertion's anchor to the left side instead of
+        // assuming both sides are in sync, or later lines get emitted twice
+        // (and earlier ones can vanish from the view).
+        let left = "alpha\nbeta\ngamma\ndelta\n";
+        let right = "one\ntwo\nthree\nbeta\nINSERTED\ngamma\ndelta2\n";
+        let diff = compare_texts(left, right, &default_settings());
+        let rows = diff.merged_rows();
+
+        let left_numbers: Vec<usize> = rows
+            .iter()
+            .filter_map(|row| row.left.as_ref().map(|l| l.number))
+            .collect();
+        let right_numbers: Vec<usize> = rows
+            .iter()
+            .filter_map(|row| row.right.as_ref().map(|r| r.number))
+            .collect();
+        // Every line of both files appears exactly once, in order.
+        assert_eq!(left_numbers, vec![1, 2, 3, 4]);
+        assert_eq!(right_numbers, vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
