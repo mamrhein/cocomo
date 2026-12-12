@@ -625,6 +625,17 @@ const DIFF_DEADLINE: Duration = Duration::from_millis(500);
 /// single pass.
 const LARGE_INPUT_LINES: usize = 10_000;
 
+/// Choose the line diff algorithm for a pair of sequences of the given
+/// total length. Shared by the text, merge, and patch engines so that all
+/// three agree on where changes sit.
+pub(crate) fn diff_algorithm(total_lines: usize) -> Algorithm {
+    if total_lines > LARGE_INPUT_LINES {
+        Algorithm::Histogram
+    } else {
+        Algorithm::Patience
+    }
+}
+
 /// Compare two text contents and return a `TextDiff` describing all
 /// differences.
 ///
@@ -676,18 +687,11 @@ pub fn compare_texts(
         })
         .collect();
 
-    // Compare with the similar crate's line diff. Patience anchors on lines
-    // unique to both sides, which keeps one-sided blocks intact even amid
-    // repeated lines; histogram takes over for very large inputs. The
-    // deadline bounds the computation; when it expires, similar falls back
-    // to a coarser but still valid diff.
-    let algorithm = if left_norm.len() + right_norm.len() > LARGE_INPUT_LINES {
-        Algorithm::Histogram
-    } else {
-        Algorithm::Patience
-    };
+    // Compare with the similar crate's line diff. The deadline bounds the
+    // computation; when it expires, similar falls back to a coarser but
+    // still valid diff.
     let ops = capture_diff_slices_deadline(
-        algorithm,
+        diff_algorithm(left_norm.len() + right_norm.len()),
         &left_norm[..],
         &right_norm[..],
         Some(Instant::now() + DIFF_DEADLINE),

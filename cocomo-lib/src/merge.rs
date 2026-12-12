@@ -16,6 +16,10 @@
 //! performed instead, where any difference between the sides is reported as
 //! a conflict.
 
+use similar::{DiffTag, capture_diff_slices};
+
+use crate::text::diff_algorithm;
+
 /// How a section of a merge came about.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MergeKind {
@@ -153,15 +157,21 @@ struct Region {
 
 /// Diff the anchor against a side and produce aligned chunks.
 fn diff_chunks(a: &[&str], b: &[&str]) -> Vec<Chunk> {
-    let changes = diff::slice(a, b);
+    let ops = capture_diff_slices(diff_algorithm(a.len() + b.len()), a, b);
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut ap = 0usize;
     let mut bp = 0usize;
-    for change in changes {
-        let (al, bl, changed) = match change {
-            diff::Result::Both(..) => (1, 1, false),
-            diff::Result::Left(..) => (1, 0, true),
-            diff::Result::Right(..) => (0, 1, true),
+    for op in &ops {
+        let (al, bl, changed) = match op.tag() {
+            DiffTag::Equal => {
+                let len = op.old_range().len();
+                (len, len, false)
+            }
+            DiffTag::Delete => (op.old_range().len(), 0, true),
+            DiffTag::Insert => (0, op.new_range().len(), true),
+            DiffTag::Replace => {
+                (op.old_range().len(), op.new_range().len(), true)
+            }
         };
         // Extend the previous chunk when the kind matches and both sides
         // are contiguous, so runs of equal or changed lines collapse.

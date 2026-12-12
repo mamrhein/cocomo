@@ -25,9 +25,10 @@ use std::{
 };
 
 use fs_err::tokio as tokio_fs;
+use similar::{DiffOp, DiffTag, capture_diff_slices};
 use thiserror::Error;
 
-use crate::text::{TextCompareSettings, compare_texts};
+use crate::text::{TextCompareSettings, compare_texts, diff_algorithm};
 
 // ---------------------------------------------------------------------------
 // Patch errors
@@ -213,24 +214,21 @@ pub fn generate_unified_diff_with_settings(
     let left_lines: Vec<&str> = left.lines().collect();
     let right_lines: Vec<&str> = right.lines().collect();
 
-    // Collect changed ranges by walking diff::slice on raw lines.
-    let changes: Vec<diff::Result<&str>> =
-        diff::slice(&left_lines, &right_lines)
-            .into_iter()
-            .map(|c| match c {
-                diff::Result::Left(s) => diff::Result::Left(*s),
-                diff::Result::Right(s) => diff::Result::Right(*s),
-                diff::Result::Both(a, b) => diff::Result::Both(*a, *b),
-            })
-            .collect();
-    let ranges = collect_change_ranges(&changes);
+    // Collect changed ranges by walking similar's ops on the raw lines.
+    let ops = capture_diff_slices(
+        diff_algorithm(left_lines.len() + right_lines.len()),
+        &left_lines,
+        &right_lines,
+    );
+    let ranges = collect_change_ranges(&ops);
 
     if ranges.is_empty() {
         return String::new();
     }
 
     // Merge adjacent ranges and expand with context.
-    let merged = merge_and_expand_ranges(&ranges);
+    let merged =
+        merge_and_expand_ranges(&ranges, left_lines.len(), right_lines.len());
 
     let mut output = String::new();
     output.push_str("--- ");
@@ -260,78 +258,60 @@ pub fn generate_unified_diff_with_settings(
         }
         output.push_str(" @@\n");
 
-        // Walk the diff::slice results to emit the hunk body.
+        // Walk the diff ops to emit the hunk body.
         emit_hunk_body(
             &mut output,
-            &changes,
-            *l_start,
-            *l_end,
-            *r_start,
-            *r_end,
+            &ops,
+            &left_lines,
+            &right_lines,
+            (*l_start, *l_end, *r_start, *r_end),
         );
     }
 
     output
 }
 
-/// Walk the diff::slice results and collect ranges of changed lines.
+/// Walk similar's diff ops and collect ranges of changed lines.
 ///
 /// Returns `(left_start_0, left_end_0, right_start_0, right_end_0)`
 /// tuples for each contiguous block of changes. Ranges are exclusive
 /// on the upper bound.
-fn collect_change_ranges(
-    changes: &[diff::Result<&str>],
-) -> Vec<(usize, usize, usize, usize)> {
+fn collect_change_ranges(ops: &[DiffOp]) -> Vec<(usize, usize, usize, usize)> {
     let mut ranges = Vec::new();
-    let mut in_change = false;
-    let mut l_start = 0usize;
-    let mut r_start = 0usize;
-    let mut l_pos = 0usize;
-    let mut r_pos = 0usize;
-
-    for change in changes {
-        match change {
-            diff::Result::Left(_) => {
-                if !in_change {
-                    l_start = l_pos;
-                    r_start = r_pos;
-                    in_change = true;
-                }
-                l_pos += 1;
+    for op in ops {
+        match op.tag() {
+            DiffTag::Equal => {}
+            DiffTag::Delete => {
+                // A deletion anchors at an empty right range.
+                let r = op.new_range().start;
+                ranges.push((op.old_range().start, op.old_range().end, r, r));
             }
-            diff::Result::Right(_) => {
-                if !in_change {
-                    l_start = l_pos;
-                    r_start = r_pos;
-                    in_change = true;
-                }
-                r_pos += 1;
+            DiffTag::Insert => {
+                // An insertion anchors at an empty left range.
+                let l = op.old_range().start;
+                ranges.push((l, l, op.new_range().start, op.new_range().end));
             }
-            diff::Result::Both(..) => {
-                if in_change {
-                    ranges.push((l_start, l_pos, r_start, r_pos));
-                    in_change = false;
-                }
-                l_pos += 1;
-                r_pos += 1;
-            }
+            DiffTag::Replace => ranges.push((
+                op.old_range().start,
+                op.old_range().end,
+                op.new_range().start,
+                op.new_range().end,
+            )),
         }
     }
-
-    // Flush trailing change.
-    if in_change {
-        ranges.push((l_start, l_pos, r_start, r_pos));
-    }
-
     ranges
 }
 
 /// Merge adjacent change ranges and expand with context lines.
 ///
 /// Two ranges are merged when the gap between them is less than
-/// 2×[`CONTEXT_LINES`], so that their context windows overlap.
+/// 2×[`CONTEXT_LINES`], so that their context windows overlap. The
+/// expansion is clamped to the file lengths so that hunk counts never
+/// exceed the available lines.
 fn merge_and_expand_ranges(
     ranges: &[(usize, usize, usize, usize)],
+    left_len: usize,
+    right_len: usize,
 ) -> Vec<(usize, usize, usize, usize)> {
     if ranges.is_empty() {
         return Vec::new();
@@ -343,9 +323,9 @@ fn merge_and_expand_ranges(
         .map(|(ls, le, rs, re)| {
             (
                 ls.saturating_sub(CONTEXT_LINES),
-                le + CONTEXT_LINES,
+                (le + CONTEXT_LINES).min(left_len),
                 rs.saturating_sub(CONTEXT_LINES),
-                re + CONTEXT_LINES,
+                (re + CONTEXT_LINES).min(right_len),
             )
         })
         .collect();
@@ -365,49 +345,73 @@ fn merge_and_expand_ranges(
     merged
 }
 
-/// Emit the body of a unified diff hunk by re-walking the diff::slice
-/// results and only outputting lines that fall within the merged range.
+/// Emit the body of a unified diff hunk by re-walking similar's diff ops
+/// and only outputting lines that fall within the merged range.
 fn emit_hunk_body(
     output: &mut String,
-    changes: &[diff::Result<&str>],
-    l_start: usize,
-    l_end: usize,
-    r_start: usize,
-    r_end: usize,
+    ops: &[DiffOp],
+    left_lines: &[&str],
+    right_lines: &[&str],
+    range: (usize, usize, usize, usize),
 ) {
-    let mut l_pos = 0usize;
-    let mut r_pos = 0usize;
+    let (l_start, l_end, r_start, r_end) = range;
+    let mut lp = 0usize;
+    let mut rp = 0usize;
 
-    for change in changes {
-        match change {
-            diff::Result::Left(left_line) => {
-                if l_pos >= l_start && l_pos < l_end {
-                    output.push('-');
-                    output.push_str(left_line);
-                    output.push('\n');
+    for op in ops {
+        match op.tag() {
+            DiffTag::Equal => {
+                for _ in op.old_range() {
+                    if lp >= l_start
+                        && lp < l_end
+                        && rp >= r_start
+                        && rp < r_end
+                    {
+                        output.push(' ');
+                        output.push_str(left_lines[lp]);
+                        output.push('\n');
+                    }
+                    lp += 1;
+                    rp += 1;
                 }
-                l_pos += 1;
             }
-            diff::Result::Right(right_line) => {
-                if r_pos >= r_start && r_pos < r_end {
-                    output.push('+');
-                    output.push_str(right_line);
-                    output.push('\n');
+            DiffTag::Delete => {
+                for _ in op.old_range() {
+                    if lp >= l_start && lp < l_end {
+                        output.push('-');
+                        output.push_str(left_lines[lp]);
+                        output.push('\n');
+                    }
+                    lp += 1;
                 }
-                r_pos += 1;
             }
-            diff::Result::Both(line, _) => {
-                if l_pos >= l_start
-                    && l_pos < l_end
-                    && r_pos >= r_start
-                    && r_pos < r_end
-                {
-                    output.push(' ');
-                    output.push_str(line);
-                    output.push('\n');
+            DiffTag::Insert => {
+                for _ in op.new_range() {
+                    if rp >= r_start && rp < r_end {
+                        output.push('+');
+                        output.push_str(right_lines[rp]);
+                        output.push('\n');
+                    }
+                    rp += 1;
                 }
-                l_pos += 1;
-                r_pos += 1;
+            }
+            DiffTag::Replace => {
+                for _ in op.old_range() {
+                    if lp >= l_start && lp < l_end {
+                        output.push('-');
+                        output.push_str(left_lines[lp]);
+                        output.push('\n');
+                    }
+                    lp += 1;
+                }
+                for _ in op.new_range() {
+                    if rp >= r_start && rp < r_end {
+                        output.push('+');
+                        output.push_str(right_lines[rp]);
+                        output.push('\n');
+                    }
+                    rp += 1;
+                }
             }
         }
     }
@@ -1094,61 +1098,50 @@ index abc1234..def5678 100644
 
     // -- Change range collection --
 
-    fn to_raw_changes<'a>(
-        changes: Vec<diff::Result<&&'a str>>,
-    ) -> Vec<diff::Result<&'a str>> {
-        changes
-            .into_iter()
-            .map(|c| match c {
-                diff::Result::Left(s) => diff::Result::Left(*s),
-                diff::Result::Right(s) => diff::Result::Right(*s),
-                diff::Result::Both(a, b) => diff::Result::Both(*a, *b),
-            })
-            .collect()
+    fn change_ranges(
+        left: &[&str],
+        right: &[&str],
+    ) -> Vec<(usize, usize, usize, usize)> {
+        let ops = similar::capture_diff_slices(
+            crate::text::diff_algorithm(left.len() + right.len()),
+            left,
+            right,
+        );
+        collect_change_ranges(&ops)
     }
 
     #[test]
     fn collect_ranges_identical() {
         let left = vec!["a", "b", "c"];
-        let right = vec!["a", "b", "c"];
-        let changes = to_raw_changes(diff::slice(&left, &right));
-        let ranges = collect_change_ranges(&changes);
-        assert!(ranges.is_empty());
+        assert!(change_ranges(&left, &left).is_empty());
     }
 
     #[test]
     fn collect_ranges_single_change() {
         let left = vec!["a", "b", "c"];
         let right = vec!["a", "X", "c"];
-        let changes = to_raw_changes(diff::slice(&left, &right));
-        let ranges = collect_change_ranges(&changes);
-        assert_eq!(ranges.len(), 1);
+        assert_eq!(change_ranges(&left, &right), [(1, 2, 1, 2)]);
     }
 
     #[test]
     fn collect_ranges_addition() {
         let left = vec!["a", "c"];
         let right = vec!["a", "b", "c"];
-        let changes = to_raw_changes(diff::slice(&left, &right));
-        let ranges = collect_change_ranges(&changes);
-        assert_eq!(ranges.len(), 1);
+        assert_eq!(change_ranges(&left, &right), [(1, 1, 1, 2)]);
     }
 
     #[test]
     fn collect_ranges_removal() {
         let left = vec!["a", "b", "c"];
         let right = vec!["a", "c"];
-        let changes = to_raw_changes(diff::slice(&left, &right));
-        let ranges = collect_change_ranges(&changes);
-        assert_eq!(ranges.len(), 1);
+        assert_eq!(change_ranges(&left, &right), [(1, 2, 1, 1)]);
     }
 
     #[test]
     fn collect_ranges_multiple_blocks() {
         let left = vec!["a", "b", "c", "d", "e"];
         let right = vec!["a", "X", "c", "Y", "e"];
-        let changes = to_raw_changes(diff::slice(&left, &right));
-        let ranges = collect_change_ranges(&changes);
+        let ranges = change_ranges(&left, &right);
         // Two separate change blocks (b->X and d->Y).
         assert_eq!(ranges.len(), 2);
     }
