@@ -36,7 +36,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
     Endpoint, FsError, ProviderRef, Session, SessionConfig, SessionSettings,
-    SessionType,
+    SessionType, sanitize_session_file_name,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, Global, SharedString, Task,
@@ -79,6 +79,13 @@ const HISTORY_LIMIT: usize = 10;
 /// saved session the user marked as the default.
 const DEFAULT_MARKER_FILE: &str = "default";
 
+/// Extension of the user-saved session files. Shared with the TUI, so a
+/// session saved by either frontend opens under the same file name.
+const SESSION_FILE_EXT: &str = "toml";
+
+/// Extension of the internal auto-saved history snapshots.
+const HISTORY_FILE_EXT: &str = "bcs";
+
 /// Process-wide tab-id source, so ids never collide between windows.
 static NEXT_TAB_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -87,7 +94,7 @@ fn next_tab_id() -> usize {
     NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A saved session config and the `.bcs` file it was loaded from.
+/// A saved session config and the `.toml` file it was loaded from.
 ///
 /// The path is part of the identity: two files may hold configs with the
 /// same name, and rename/delete operations act on the file.
@@ -103,7 +110,7 @@ impl SavedSession {
         &self.config
     }
 
-    /// The `.bcs` file this session was loaded from.
+    /// The `.toml` file this session was loaded from.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -120,7 +127,7 @@ impl SavedSession {
 /// disk once per application; keeping them in one entity means two windows
 /// cannot disagree about what is saved.
 pub struct SavedSessionStore {
-    /// Directory where `.bcs` session files are stored.
+    /// Directory where `.toml` session files are stored.
     session_dir: PathBuf,
     /// Directory where auto-saved history snapshots are stored.
     history_dir: PathBuf,
@@ -200,8 +207,11 @@ impl SavedSessionStore {
         let config = config.clone();
         let session_dir = self.session_dir.clone();
         let join_handle = crate::runtime::spawn_on_tokio(async move {
-            let file_name =
-                format!("{}.bcs", sanitize_file_name(&config.name));
+            let file_name = format!(
+                "{}.{}",
+                sanitize_session_file_name(&config.name),
+                SESSION_FILE_EXT
+            );
             let path = session_dir.join(&file_name);
 
             tokio::fs::create_dir_all(&session_dir).await.with_context(
@@ -227,7 +237,7 @@ impl SavedSessionStore {
         })
     }
 
-    /// Load a session from a `.bcs` file path.
+    /// Load a session from a `.toml` file path.
     pub fn load_session_file(
         &self,
         path: PathBuf,
@@ -297,7 +307,7 @@ impl SavedSessionStore {
 
         let load_task = crate::runtime::spawn_on_tokio(async move {
             let (mut entries, unreadable) =
-                read_bcs_sessions(&history_dir).await?;
+                read_session_files(&history_dir, HISTORY_FILE_EXT).await?;
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             Ok::<_, anyhow::Error>((
                 entries
@@ -414,9 +424,10 @@ impl SavedSessionStore {
         }
         let history_dir = self.history_dir.clone();
         let path = history_dir.join(format!(
-            "{}-{}.bcs",
-            sanitize_file_name(&config.name),
-            unix_now_secs()
+            "{}-{}.{}",
+            sanitize_session_file_name(&config.name),
+            unix_now_secs(),
+            HISTORY_FILE_EXT
         ));
         let task_config = config.clone();
         let saved = SavedSession {
@@ -548,8 +559,11 @@ impl SavedSessionStore {
                     format!("failed to load session file: {:?}", old_path)
                 })?;
             config.name = task_name.clone();
-            let new_path = session_dir
-                .join(format!("{}.bcs", sanitize_file_name(&task_name)));
+            let new_path = session_dir.join(format!(
+                "{}.{}",
+                sanitize_session_file_name(&task_name),
+                SESSION_FILE_EXT
+            ));
             config.save_to_file(&new_path).await.with_context(|| {
                 format!("failed to save renamed session to {:?}", new_path)
             })?;
@@ -2003,7 +2017,7 @@ impl GuiSessionManager {
             .update(cx, |store, cx| store.save_config(&config, cx))
     }
 
-    /// Load a session from a `.bcs` file path.
+    /// Load a session from a `.toml` file path.
     pub fn load_session_file(
         &self,
         path: PathBuf,
@@ -2072,22 +2086,6 @@ fn default_session_dir() -> PathBuf {
     }
 }
 
-/// Turn a session name into a safe file-name stem.
-fn sanitize_file_name(name: &str) -> String {
-    if name == "untitled" || name.is_empty() {
-        return "untitled".to_string();
-    }
-    name.chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 /// Current wall-clock seconds since the Unix epoch, used to keep history
 /// file names unique.
 fn unix_now_secs() -> u64 {
@@ -2097,13 +2095,15 @@ fn unix_now_secs() -> u64 {
         .as_secs()
 }
 
-/// Read every loadable `.bcs` file in `dir` with its modification time.
+/// Read every loadable file with the extension `ext` in `dir`, together
+/// with its modification time.
 ///
 /// A missing directory is tolerated and yields nothing; any other directory
 /// error fails the whole read. Files that cannot be parsed are skipped, and
 /// their number is returned so callers can warn about them.
-async fn read_bcs_sessions(
+async fn read_session_files(
     dir: &Path,
+    ext: &str,
 ) -> Result<(Vec<(SystemTime, SavedSession)>, usize)> {
     let mut entries = match fs_err::tokio::read_dir(dir).await {
         Ok(entries) => entries,
@@ -2122,7 +2122,7 @@ async fn read_bcs_sessions(
     let mut unreadable = 0;
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("bcs") {
+        if path.extension().and_then(|e| e.to_str()) != Some(ext) {
             continue;
         }
         match SessionConfig::load_from_file(&path).await {
@@ -2153,11 +2153,12 @@ async fn read_default_marker(session_dir: &Path) -> Option<String> {
 /// Reload the saved sessions (sorted by name) and the default marker.
 ///
 /// Returns the sessions, the default marker's file name, and the number of
-/// `.bcs` files that could not be parsed.
+/// session files that could not be parsed.
 async fn reload_saved(
     session_dir: &Path,
 ) -> Result<(Vec<SavedSession>, Option<String>, usize)> {
-    let (mut sessions, unreadable) = read_bcs_sessions(session_dir).await?;
+    let (mut sessions, unreadable) =
+        read_session_files(session_dir, SESSION_FILE_EXT).await?;
     sessions.sort_by(|a, b| a.1.config.name.cmp(&b.1.config.name));
     let default_name = read_default_marker(session_dir).await;
     Ok((
@@ -2169,7 +2170,8 @@ async fn reload_saved(
 
 /// Remove history snapshots beyond the newest [`HISTORY_LIMIT`].
 async fn prune_history(dir: &Path) -> Result<()> {
-    let (mut entries, _unreadable) = read_bcs_sessions(dir).await?;
+    let (mut entries, _unreadable) =
+        read_session_files(dir, HISTORY_FILE_EXT).await?;
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     for (_, stale) in entries.iter().skip(HISTORY_LIMIT) {
         let _ = fs_err::tokio::remove_file(&stale.path).await;
@@ -2551,14 +2553,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_file_name_replaces_unsafe_characters() {
-        assert_eq!(sanitize_file_name("my session/v1"), "my_session_v1");
-        assert_eq!(sanitize_file_name("keep-me_2"), "keep-me_2");
-        assert_eq!(sanitize_file_name("untitled"), "untitled");
-        assert_eq!(sanitize_file_name(""), "untitled");
-    }
-
-    #[test]
     fn dropped_single_directory_serves_both_sides() {
         let dir = tempfile::tempdir().unwrap();
         let (left, ancestor, right) = resolve_dropped_paths(
@@ -2704,14 +2698,14 @@ mod tests {
     async fn reload_saved_sorts_by_name_and_reads_the_marker() {
         let dir = tempfile::tempdir().unwrap();
         config_named("zeta")
-            .save_to_file(&dir.path().join("zeta.bcs"))
+            .save_to_file(&dir.path().join("zeta.toml"))
             .await
             .unwrap();
         config_named("alpha")
-            .save_to_file(&dir.path().join("alpha.bcs"))
+            .save_to_file(&dir.path().join("alpha.toml"))
             .await
             .unwrap();
-        fs_err::write(dir.path().join(DEFAULT_MARKER_FILE), "alpha.bcs\n")
+        fs_err::write(dir.path().join(DEFAULT_MARKER_FILE), "alpha.toml\n")
             .unwrap();
 
         let (sessions, default_name, _unreadable) =
@@ -2719,7 +2713,7 @@ mod tests {
         let names: Vec<&str> =
             sessions.iter().map(|s| s.config().name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "zeta"]);
-        assert_eq!(default_name.as_deref(), Some("alpha.bcs"));
+        assert_eq!(default_name.as_deref(), Some("alpha.toml"));
     }
 
     #[tokio::test]
@@ -2915,7 +2909,7 @@ mod tests {
         fs_err::create_dir(&session_dir).unwrap();
         let config = config_named("alpha");
         fs_err::write(
-            session_dir.join("alpha.bcs"),
+            session_dir.join("alpha.toml"),
             config.to_toml().unwrap(),
         )
         .unwrap();
@@ -2964,7 +2958,8 @@ mod tests {
         });
     }
 
-    /// A corrupted `.bcs` file is skipped with a warning, not a load error.
+    /// A corrupted session file is skipped with a warning, not a load
+    /// error.
     #[gpui::test]
     fn unreadable_session_files_warn_but_do_not_fail(cx: &mut TestAppContext) {
         let _rt = init_tokio_handle();
@@ -2975,7 +2970,7 @@ mod tests {
         let session_dir = dir.path().join("sessions");
         fs_err::create_dir(&session_dir).unwrap();
         fs_err::write(
-            session_dir.join("corrupt.bcs"),
+            session_dir.join("corrupt.toml"),
             b"this is not a session config",
         )
         .unwrap();
@@ -2992,5 +2987,36 @@ mod tests {
             assert!(s.sessions_load_error().is_none());
             assert!(s.recent_sessions().is_empty());
         });
+    }
+
+    /// A session whose name contains characters that are unsafe for file
+    /// names is saved under the sanitized stem with the shared `.toml`
+    /// extension, while the raw name survives as the display name inside
+    /// the file.
+    #[gpui::test]
+    fn save_config_writes_a_sanitized_toml_file(cx: &mut TestAppContext) {
+        let _rt = init_tokio_handle();
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions");
+        let store = cx.new(|_| SavedSessionStore::new(session_dir.clone()));
+
+        let task = store.update(cx, |s, cx| {
+            s.save_config(&config_named("abc vs zyx"), cx)
+        });
+        cx.spawn(|_| async move {
+            task.await.expect("the save must succeed");
+        })
+        .detach();
+
+        let saved = session_dir.join("abc_vs_zyx.toml");
+        drive_until(cx, |_| saved.exists());
+        assert!(!session_dir.join("abc vs zyx.toml").exists());
+        let content = fs_err::read_to_string(&saved).unwrap();
+        assert!(
+            content.contains("abc vs zyx"),
+            "the display name must stay raw: {content}"
+        );
     }
 }

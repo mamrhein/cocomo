@@ -1287,7 +1287,7 @@ pub fn register_menu_handlers(cx: &mut App) {
     });
 
     // File menu — open session through the native file dialog, then load
-    // the picked `.bcs` file and open it as a folder tab.
+    // the picked `.toml` file and open it as a folder tab.
     cx.on_action(move |_action: &OpenSession, cx: &mut App| {
         let Some(mgr) = active_manager(cx) else {
             return;
