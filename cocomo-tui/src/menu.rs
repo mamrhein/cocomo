@@ -222,7 +222,7 @@ const fn item(label: &'static str, cmd: Cmd, views: MenuViews) -> MenuEntry {
     MenuEntry::Item(MenuItemDef { label, cmd, views })
 }
 
-/// Every menu, in bar order: Sessions, File, Sync, Search, View,
+/// Every menu, in bar order: Session, File, Sync, Search, View,
 /// Options, Help.
 ///
 /// The File menu groups the per-entry reconcile transfers
@@ -237,25 +237,22 @@ const fn item(label: &'static str, cmd: Cmd, views: MenuViews) -> MenuEntry {
 /// comparison view only.
 pub const MENUS: &[MenuDef] = &[
     MenuDef {
-        title: "Sessions",
+        title: "Session",
         accel: 's',
         views: MenuViews::ALL,
         entries: &[
-            item(
-                "Open session\u{2026}",
-                Cmd::OpenSessionBrowser,
-                MenuViews::ALL,
-            ),
-            item("Save session", Cmd::StartSaveSession, MenuViews::ALL),
+            item("Open\u{2026}", Cmd::OpenSessionBrowser, MenuViews::ALL),
+            item("Save\u{2026}", Cmd::StartSaveSession, MenuViews::SESSION),
             MenuEntry::Separator,
             item(
                 "Session settings\u{2026}",
                 Cmd::OpenSettings,
-                MenuViews::ALL,
+                MenuViews::SESSION,
             ),
             MenuEntry::Separator,
             item("Swap sides", Cmd::SwapSides, MenuViews::SESSION),
             item("Reload", Cmd::Reload, MenuViews::SESSION),
+            item("Go up", Cmd::GoUp, MenuViews::DIR),
             MenuEntry::Separator,
             item("Report\u{2026}", Cmd::OpenReport, MenuViews::DIR),
             item("Info\u{2026}", Cmd::OpenSessionInfo, MenuViews::SESSION),
@@ -278,7 +275,6 @@ pub const MENUS: &[MenuDef] = &[
         views: MenuViews::ALL,
         entries: &[
             item("Open entry", Cmd::OpenEntry, MenuViews::DIR),
-            item("Go up", Cmd::GoUp, MenuViews::DIR),
             MenuEntry::Separator,
             // Per-entry transfers; not dir-only, since a text session can
             // transfer its two files just like `c`/`d`/`v` do.
@@ -866,19 +862,21 @@ mod tests {
     }
 
     #[test]
-    fn sessions_menu_lists_the_lifecycle_commands() {
+    fn session_menu_lists_the_lifecycle_commands() {
         let sessions = MENUS
             .iter()
-            .find(|m| m.title == "Sessions")
-            .expect("no Sessions menu");
-        // Session tools are view-independent; only the report needs a
-        // folder session.
+            .find(|m| m.title == "Session")
+            .expect("no Session menu");
+        // The open browser works from every view; the rest of the
+        // lifecycle tools need a session, and the report needs a folder
+        // session.
         for cmd in [
             Cmd::OpenSessionBrowser,
             Cmd::StartSaveSession,
             Cmd::OpenSettings,
             Cmd::SwapSides,
             Cmd::Reload,
+            Cmd::GoUp,
             Cmd::OpenSessionInfo,
             Cmd::CloseTab,
             Cmd::SaveWorkspace,
@@ -887,7 +885,7 @@ mod tests {
         ] {
             assert!(
                 lists(sessions.entries, cmd),
-                "Sessions menu misses the {cmd:?} item",
+                "Session menu misses the {cmd:?} item",
             );
         }
         let report = leaf(sessions.entries, Cmd::OpenReport);
@@ -901,10 +899,13 @@ mod tests {
                 &TransferMenuState::default()
             )
         );
-        // Swap sides, reload, the info modal and close-all run in either
-        // session view but stay dimmed on the welcome screen (where there
-        // is nothing to close).
+        // Swap sides, reload, save, the settings dialog, the info modal,
+        // and close-all run in either session view but stay dimmed on the
+        // welcome screen (where there is nothing to save, configure, or
+        // close).
         for cmd in [
+            Cmd::StartSaveSession,
+            Cmd::OpenSettings,
             Cmd::SwapSides,
             Cmd::Reload,
             Cmd::OpenSessionInfo,
@@ -924,6 +925,26 @@ mod tests {
                 "{cmd:?} must stay dimmed on the welcome screen"
             );
         }
+        // Go up is a folder-view command: it stays lit in the dir view
+        // and dims in the text view and on the welcome screen.
+        let go_up = leaf(sessions.entries, Cmd::GoUp);
+        assert!(
+            go_up
+                .available(Some(MenuView::Dir), &TransferMenuState::default())
+        );
+        assert!(
+            !go_up.available(
+                Some(MenuView::Text),
+                &TransferMenuState::default()
+            )
+        );
+        assert!(!go_up.available(None, &TransferMenuState::default()));
+        // The File menu no longer carries Go up.
+        let file = MENUS
+            .iter()
+            .find(|m| m.title == "File")
+            .expect("no File menu");
+        assert!(!lists(file.entries, Cmd::GoUp));
         // The workspace commands run everywhere: saving without an open
         // session is a harmless no-op, and restoring is exactly what the
         // welcome screen is for.
@@ -1252,9 +1273,9 @@ mod tests {
     #[test]
     fn item_navigation_wraps_at_both_ends() {
         let sessions =
-            MENUS.iter().position(|m| m.title == "Sessions").unwrap();
+            MENUS.iter().position(|m| m.title == "Session").unwrap();
         // The wrap counts selectable entries, while `item` addresses
-        // entry indices (the Sessions menu has separators), so the
+        // entry indices (the Session menu has separators), so the
         // expectations look up the selectable entry indices.
         let entries = &menu_at(sessions).unwrap().entries;
         let selectable: Vec<usize> = (0..entries.len())
@@ -1290,15 +1311,15 @@ mod tests {
 
     #[test]
     fn current_addresses_the_highlighted_item() {
-        let menu = MenuState::open(1).unwrap();
-        let MenuEntry::Item(first) = MENUS[1].entries[0] else {
-            panic!("first File entry is not a leaf");
+        let menu = MenuState::open(0).unwrap();
+        let MenuEntry::Item(first) = MENUS[0].entries[0] else {
+            panic!("first Session entry is not a leaf");
         };
         assert_eq!(menu.current().copied(), Some(first));
         let mut menu = menu;
         menu.move_item(1);
-        let MenuEntry::Item(second) = MENUS[1].entries[1] else {
-            panic!("second File entry is not a leaf");
+        let MenuEntry::Item(second) = MENUS[0].entries[1] else {
+            panic!("second Session entry is not a leaf");
         };
         assert_eq!(menu.current().copied(), Some(second));
     }

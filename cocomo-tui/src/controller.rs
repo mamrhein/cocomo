@@ -3229,7 +3229,7 @@ mod tests {
     #[test]
     fn confirm_menu_item_reports_quit_and_close_tab() {
         APP_STATE.set(dir_app_state());
-        let sessions = menu::menu_at(menu_index("Sessions")).unwrap();
+        let sessions = menu::menu_at(menu_index("Session")).unwrap();
         let quit = sessions
             .entries
             .iter()
@@ -3241,14 +3241,14 @@ mod tests {
             .position(|e| e.cmd() == Some(Cmd::CloseTab))
             .unwrap();
         APP_STATE.state().write().menu = Some(MenuState {
-            bar_index: menu_index("Sessions"),
+            bar_index: menu_index("Session"),
             item: quit,
             sub: None,
         });
         assert_eq!(confirm_menu_item(), MenuOutcome::Quit);
         assert_eq!(APP_STATE.state().read().menu, None);
         APP_STATE.state().write().menu = Some(MenuState {
-            bar_index: menu_index("Sessions"),
+            bar_index: menu_index("Session"),
             item: close,
             sub: None,
         });
@@ -3256,17 +3256,17 @@ mod tests {
         assert_eq!(APP_STATE.state().read().menu, None);
     }
 
-    /// Open the Sessions dropdown with the highlight resting on the leaf
+    /// Open the Session dropdown with the highlight resting on the leaf
     /// running `cmd` (the menu-state shape a click on that row produces).
     fn open_sessions_item(cmd: Cmd) {
-        let sessions = menu::menu_at(menu_index("Sessions")).unwrap();
+        let sessions = menu::menu_at(menu_index("Session")).unwrap();
         let item = sessions
             .entries
             .iter()
             .position(|e| e.cmd() == Some(cmd))
             .unwrap();
         APP_STATE.state().write().menu = Some(MenuState {
-            bar_index: menu_index("Sessions"),
+            bar_index: menu_index("Session"),
             item,
             sub: None,
         });
@@ -3324,9 +3324,9 @@ mod tests {
     #[tokio::test]
     async fn confirm_menu_item_opens_the_browser_without_a_session() {
         APP_STATE.set(AppState::new());
-        open_menu(menu_index("Sessions"));
-        // "Open session…" is the first Sessions item, so the fresh
-        // highlight already sits on it.
+        open_menu(menu_index("Session"));
+        // "Open…" is the first Session item, so the fresh highlight
+        // already sits on it.
         assert_eq!(confirm_menu_item(), MenuOutcome::Handled);
         let state = APP_STATE.state();
         let app = state.read();
@@ -3339,8 +3339,8 @@ mod tests {
     #[test]
     fn confirm_menu_item_skips_report_without_a_session() {
         APP_STATE.set(AppState::new());
-        open_menu(menu_index("Sessions"));
-        let sessions = menu::menu_at(menu_index("Sessions")).unwrap();
+        open_menu(menu_index("Session"));
+        let sessions = menu::menu_at(menu_index("Session")).unwrap();
         let report = sessions
             .entries
             .iter()
@@ -3567,15 +3567,14 @@ mod tests {
     #[test]
     fn pick_menu_item_confirms_the_clicked_row() {
         APP_STATE.set(dir_app_state());
-        open_menu(menu_index("Sessions"));
+        open_menu(menu_index("Session"));
         // A row the dropdown does not have changes neither the highlight
         // nor the open state.
-        let rows =
-            menu::menu_at(menu_index("Sessions")).unwrap().entries.len();
+        let rows = menu::menu_at(menu_index("Session")).unwrap().entries.len();
         assert_eq!(pick_menu_item(rows), MenuOutcome::Handled);
         assert_eq!(APP_STATE.state().read().menu.unwrap().item, 0);
         // The quit row is reported to the caller, and the dropdown closes.
-        let quit = menu::menu_at(menu_index("Sessions"))
+        let quit = menu::menu_at(menu_index("Session"))
             .unwrap()
             .entries
             .iter()

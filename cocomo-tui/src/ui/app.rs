@@ -997,15 +997,15 @@ mod render_tests {
         let screen = render(app);
         let rows: Vec<&str> = screen.lines().collect();
         // Row 0 keeps the bar, row 1 is the top border of the box anchored
-        // under the "Sessions" title, row 2 its first item.
-        assert!(rows[0].contains("Sessions"), "{rows:?}");
+        // under the "Session" title, row 2 its first item.
+        assert!(rows[0].contains("Session"), "{rows:?}");
         assert!(rows[1].contains('┌'), "{}", rows[1]);
-        assert!(rows[2].contains("Open session\u{2026}"), "{}", rows[2]);
+        assert!(rows[2].contains("Open\u{2026}"), "{}", rows[2]);
         assert!(rows[2].contains('\u{25b8}'), "{}", rows[2]);
         // With no open menu the overlay is gone and the view below it shows
         // through again.
         let closed = render(dir_session_state());
-        assert!(!closed.contains("Open session\u{2026}"), "{closed}");
+        assert!(!closed.contains("Open\u{2026}"), "{closed}");
         assert!(closed.contains("Loading comparison"), "{closed}");
     }
 
@@ -1531,7 +1531,7 @@ mod menu_mouse_tests {
         let mut exit = || exits += 1;
         APP_STATE.set(AppState::new());
         // Tabs pad each title by one cell, so "File" (index 1) spans
-        // x=13..=18 and the bar ends (after "Help") at x=59.
+        // x=12..=17 and the bar ends (after "Help") at x=67.
         menu_mouse(Position { x: 14, y: 0 }, &titles, &bar, &None, &mut exit);
         assert_eq!(
             APP_STATE.state().read().menu.map(|m| m.bar_index),
@@ -1583,7 +1583,7 @@ mod menu_mouse_tests {
             assert!(app.show_help, "the help item did not run");
             assert_eq!(app.menu, None);
         }
-        // The quit row of the Sessions menu hands the exit request to the
+        // The quit row of the Session menu hands the exit request to the
         // shell instead of running a command.
         let menu = MenuState::open(0).unwrap();
         let rect = dropdown_rect(
@@ -1597,13 +1597,13 @@ mod menu_mouse_tests {
         let dropdown = Some((menu, rect, None));
         APP_STATE.set(AppState::new());
         APP_STATE.state().write().menu = Some(menu);
-        // The quit row is the seventeenth entry (the info item and the
-        // workspace group shifted it down), i.e. the eighteenth content
-        // row of the box (below its top border).
+        // The quit row is the eighteenth entry (the Go up item shifted
+        // it down), i.e. the nineteenth content row of the box (below
+        // its top border).
         menu_mouse(
             Position {
                 x: rect.x + 2,
-                y: rect.y + 17,
+                y: rect.y + 18,
             },
             &titles,
             &bar,

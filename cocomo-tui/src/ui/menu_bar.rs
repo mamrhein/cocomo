@@ -529,28 +529,28 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::UNDERLINED)
         };
-        // Tabs pad each title by one cell, so "Sessions" spans x=1..=8,
-        // the divider x=10..=12, and "File" starts at x=14.
+        // Tabs pad each title by one cell, so "Session" spans x=1..=7,
+        // the divider x=9..=11, and "File" starts at x=13.
         assert_eq!(buf[(1, 0)].symbol(), "S");
         assert!(underlined(1));
-        // The further `s` letters of "Sessions" are not the accelerator.
+        // None of the further letters of "Session" is the accelerator.
         assert!(!underlined(2));
         assert!(!underlined(3));
-        assert!(!underlined(8));
-        // "File" marks its leading `F` (at x=14..=17).
-        assert_eq!(buf[(14, 0)].symbol(), "F");
-        assert!(underlined(14));
-        assert!(!underlined(15));
-        // "Search" is addressed by `Alt+/`, which is not a letter of the
-        // title, so nothing in it is underlined (title spans x=23..=28).
-        assert_eq!(buf[(23, 0)].symbol(), "S");
-        assert!(!underlined(23));
-        assert!(!underlined(28));
+        assert!(!underlined(4));
+        // "File" marks its leading `F` (at x=13..=16).
+        assert_eq!(buf[(13, 0)].symbol(), "F");
+        assert!(underlined(13));
+        assert!(!underlined(14));
+        // "Sync" underlines only its `y` accelerator (at x=23), not its
+        // leading `S` (title spans x=22..=25).
+        assert_eq!(buf[(22, 0)].symbol(), "S");
+        assert!(!underlined(22));
+        assert!(underlined(23));
     }
 
     #[test]
     fn selected_title_carries_the_highlight_style() {
-        // Index 2 of `MENUS` is "Search", which starts at x=23.
+        // Index 2 of `MENUS` is "Sync", whose title starts at x=22.
         let buf = render_frames(
             element!(PaletteProvider(palette: cocomo_palette()) {
                 MenuBar(
@@ -564,9 +564,9 @@ mod tests {
             1,
         );
         // The open title is highlighted, its neighbours are not.
-        assert_eq!(buf[(23, 0)].style().fg, Some(Color::Yellow));
+        assert_eq!(buf[(22, 0)].style().fg, Some(Color::Yellow));
         assert_ne!(buf[(1, 0)].style().fg, Some(Color::Yellow));
-        assert_ne!(buf[(34, 0)].style().fg, Some(Color::Yellow));
+        assert_ne!(buf[(33, 0)].style().fg, Some(Color::Yellow));
     }
 
     #[test]
@@ -630,7 +630,7 @@ mod tests {
     fn dropdown_marks_the_current_row_and_dims_disabled_items() {
         let items = titles();
         let menu = MenuState {
-            bar_index: menu_index("Sessions"),
+            bar_index: menu_index("Session"),
             item: 1,
             sub: None,
         };
@@ -674,10 +674,14 @@ mod tests {
         // The "Reload" row (seventh entry) also needs a session.
         assert_eq!(buf[(rect.x + 3, rect.y + 7)].symbol(), "R");
         assert_eq!(cell(3, 7).fg, Some(cocomo_palette().fg_dim));
-        // The "Report…" row (ninth entry) is directory-only and dimmed
+        // The "Go up" row (eighth entry) is directory-only and dimmed
         // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 9)].symbol(), "R");
-        assert_eq!(cell(3, 9).fg, Some(cocomo_palette().fg_dim));
+        assert_eq!(buf[(rect.x + 3, rect.y + 8)].symbol(), "G");
+        assert_eq!(cell(3, 8).fg, Some(cocomo_palette().fg_dim));
+        // The "Report…" row (tenth entry) is directory-only and dimmed
+        // on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 10)].symbol(), "R");
+        assert_eq!(cell(3, 10).fg, Some(cocomo_palette().fg_dim));
         // The box is drawn closed on the right, i.e. it is wide enough for
         // its longest label.
         assert_eq!(
@@ -690,8 +694,8 @@ mod tests {
     fn dropdown_rows_underline_their_key_hint() {
         let def = MENUS
             .iter()
-            .find(|m| m.title == "Sessions")
-            .expect("Sessions menu");
+            .find(|m| m.title == "Session")
+            .expect("Session menu");
         // The first item is keyboard-bound (`O`), so its hint must carry
         // the color-free underline cue like every other key code.
         let entry = def
