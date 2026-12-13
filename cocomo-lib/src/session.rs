@@ -11,7 +11,7 @@
 //!
 //! A session captures everything needed to restore a workspace: the providers
 //! (left, right, optionally center), their paths, and all comparison settings.
-//! Sessions are serialized to TOML files (`.bcs` extension) and can be shared
+//! Sessions are serialized to TOML files (`.toml` extension) and can be shared
 //! between users or cloned to create variant workspaces.
 //!
 //! # Architecture
@@ -124,7 +124,7 @@ pub struct ProviderRef {
 // Serializable session configuration
 // ---------------------------------------------------------------------------
 
-/// Serializable settings for a session. Written to `.bcs` files.
+/// Serializable settings for a session. Written to `.toml` files.
 ///
 /// This is the on-disk representation. To create a runtime [`Session`],
 /// use [`Session::from_config`] after resolving providers and paths.
@@ -411,6 +411,28 @@ pub async fn session_file_exists_in(dir: &Path, name: &str) -> Result<bool> {
     }
 }
 
+/// Turn a session name into a safe file-name stem for `{stem}.toml` files.
+///
+/// Alphanumerics, `-`, and `_` are kept; every other character is replaced
+/// with `_`. An empty name or the literal name `untitled` maps to
+/// `"untitled"`. Both frontends derive session file names with this
+/// function, so a session saved by one opens under the same file name in
+/// the other.
+pub fn sanitize_session_file_name(name: &str) -> String {
+    if name == "untitled" || name.is_empty() {
+        return "untitled".to_string();
+    }
+    name.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Runtime session
 // ---------------------------------------------------------------------------
@@ -560,7 +582,7 @@ impl Session {
         }
     }
 
-    /// Save this session to a `.bcs` file.
+    /// Save this session to a `.toml` file.
     pub async fn save(&self, path: &Path) -> Result<()> {
         self.to_config().save_to_file(path).await
     }
@@ -650,7 +672,7 @@ impl fmt::Debug for Session {
 ///
 /// Provides persistence of recent sessions and session listing.
 pub struct SessionManager {
-    /// Directory where `.bcs` session files are stored.
+    /// Directory where `.toml` session files are stored.
     session_dir: PathBuf,
     /// Currently loaded sessions.
     sessions: Vec<Session>,
@@ -695,11 +717,11 @@ impl SessionManager {
 
     /// Save a session to the session directory.
     pub async fn save_session(&self, session: &Session) -> Result<()> {
-        let path = self.session_dir.join(format!("{}.bcs", session.id));
+        let path = self.session_dir.join(format!("{}.toml", session.id));
         session.save(&path).await
     }
 
-    /// List all `.bcs` session files in the session directory.
+    /// List all `.toml` session files in the session directory.
     pub async fn list_session_files(&self) -> Result<Vec<PathBuf>> {
         let mut files = Vec::new();
         if !self.session_dir.exists() {
@@ -722,7 +744,7 @@ impl SessionManager {
             }
         })? {
             let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("bcs") {
+            if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
                 files.push(path);
             }
         }
@@ -1173,6 +1195,15 @@ path = "/y"
     fn default_session_dir_ends_in_cocomo_sessions() {
         let dir = default_session_dir();
         assert!(dir.ends_with("cocomo/sessions"), "unexpected: {dir:?}");
+    }
+
+    #[test]
+    fn sanitize_session_file_name_replaces_unsafe_characters() {
+        assert_eq!(sanitize_session_file_name("abc vs zyx"), "abc_vs_zyx");
+        assert_eq!(sanitize_session_file_name("a/b:c*d?"), "a_b_c_d_");
+        assert_eq!(sanitize_session_file_name("keep-able_1"), "keep-able_1");
+        assert_eq!(sanitize_session_file_name(""), "untitled");
+        assert_eq!(sanitize_session_file_name("untitled"), "untitled");
     }
 
     #[tokio::test]

@@ -145,7 +145,7 @@ pub use session::{
     ColorOverrides, ProviderRef, Session, SessionConfig, SessionManager,
     SessionSettings, SessionType, default_session_dir, list_saved_sessions,
     list_saved_sessions_in, resolve_copy_options, resolve_follow_links,
-    session_file_exists, session_file_exists_in,
+    sanitize_session_file_name, session_file_exists, session_file_exists_in,
 };
 pub use sftp::{SftpConfig, SftpDirId, SftpFileId, SftpFs, SftpNodeId};
 pub use snapshot::{
