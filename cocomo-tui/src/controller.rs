@@ -35,7 +35,8 @@ use cocomo_lib::{
     SyncOperation, SyncResult, SyncRules, compare_texts, default_session_dir,
     execute_transfers, list_saved_sessions,
     report::generate_report,
-    resolve_final_target, resolve_follow_links, session_file_exists_in,
+    resolve_final_target, resolve_follow_links, sanitize_session_file_name,
+    session_file_exists_in,
     workspace::{WindowWorkspace, Workspace},
 };
 use ratatui_kit::crossterm::event::{KeyCode, KeyEvent};
@@ -1062,15 +1063,20 @@ pub(crate) fn process_session_action(action: SessionAction) {
                     fs_err::tokio::create_dir_all(&session_dir)
                         .await
                         .map_err(|e| TuiError::io(&session_dir, e))?;
+                    // The file name is sanitized like in the GUI, so both
+                    // frontends write the same file; the display name in
+                    // the config stays raw.
+                    let file_name = sanitize_session_file_name(&name);
                     // Without the user's approval from the overwrite
                     // prompt, an existing file is never replaced; the clash
                     // is reported back so the prompt can open.
                     if !overwrite
-                        && session_file_exists_in(&session_dir, &name).await?
+                        && session_file_exists_in(&session_dir, &file_name)
+                            .await?
                     {
                         return Ok(SaveOutcome::Conflict { name });
                     }
-                    let path = session_dir.join(format!("{name}.toml"));
+                    let path = session_dir.join(format!("{file_name}.toml"));
                     config.save_to_file(&path).await?;
                     Ok(SaveOutcome::Saved)
                 },

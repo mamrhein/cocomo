@@ -17,7 +17,10 @@
 //! Both session kinds round-trip through the shared lib format: folder
 //! sessions persist as `DirCompare`, text sessions as `TextCompare` with
 //! their rule toggles in [`SessionSettings`], so a session file saved by
-//! the TUI opens in the GUI (and vice versa).
+//! the TUI opens in the GUI (and vice versa). Both frontends derive the
+//! file name from the session name with
+//! [`cocomo_lib::sanitize_session_file_name`], so the same session
+//! lands under the same `{name}.toml` file in either one.
 
 use cocomo_lib::{
     ProviderRef, SessionConfig, SessionSettings, SessionType as LibSessionType,
