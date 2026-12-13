@@ -1101,7 +1101,7 @@ impl GuiSessionManager {
 
     /// Open a file-pair tab of the given view kind and make it active.
     ///
-    /// This is the routing point of "Compare files using ▸" and of the
+    /// This is the routing point of "View as ▸" and of the
     /// file-format registry mapping: the same pair re-opens in the text,
     /// table, hex, or picture view.
     pub fn add_file_pair_tab(
@@ -2310,7 +2310,7 @@ mod tests {
     }
 
     /// `add_file_pair_tab` opens the view matching each kind, and the
-    /// tab reports its pair for "Compare files using ▸".
+    /// tab reports its pair for "View as ▸".
     #[gpui::test]
     fn add_file_pair_tab_opens_the_matching_view(cx: &mut TestAppContext) {
         let _rt = init_tokio_handle();

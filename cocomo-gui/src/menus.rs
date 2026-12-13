@@ -58,20 +58,18 @@ use crate::{
         AlignWithAnchor, ClearAlignments, CompareSelectionToClipboard,
         ConvertEndingsMac, ConvertEndingsPc, ConvertEndingsUnix,
         ConvertSpacesToTabs, ConvertTabsToSpaces, ConvertTrimTrailing,
-        CopyFileLeftNext, CopyFileRightNext, DeleteLine, DetailMode,
-        InsertLineAfter, InsertLineBefore, IsolateSelection,
-        NextDifferenceFiles, PrevDifferenceFiles, SelectSection,
-        SetDetailMode,
+        DeleteLine, DetailMode, InsertLineAfter, InsertLineBefore,
+        IsolateSelection, NextDifferenceFiles, PrevDifferenceFiles,
+        SelectSection, SetDetailMode,
     },
     text_merge::{
         SaveMergeOutput, SetMergeAncestor, TakeAncestor, TakeLeft, TakeRight,
     },
     ui::{
-        CopyToFolder, CopyToLeft, CopyToRight, DeleteBothSide, DeleteLeftSide,
-        DeleteRightSide, ExchangeEntry, GoBack, GoForward, MoveToFolder,
-        MoveToLeft, MoveToRight, NextDifference, PrevDifference, SwapSides,
-        SyncMirrorLeft, SyncMirrorRight, SyncUpdateBoth, SyncUpdateLeft,
-        SyncUpdateRight,
+        CopyToLeft, CopyToRight, DeleteBothSide, DeleteLeftSide,
+        DeleteRightSide, GoBack, GoForward, MoveToLeft, MoveToRight,
+        NextDifference, PrevDifference, SwapSides, SyncMirrorLeft,
+        SyncMirrorRight, SyncUpdateBoth, SyncUpdateLeft, SyncUpdateRight,
     },
 };
 
@@ -207,11 +205,6 @@ pub struct MenuState {
     pub can_delete_left: bool,
     /// Whether the selected entry can be deleted from the right.
     pub can_delete_right: bool,
-    /// Whether the selected entry can be exchanged between the sides.
-    pub can_exchange: bool,
-    /// Whether any entry is selected (enables the folder commands that
-    /// act on the selection: Copy/Move to folder, Open with ▸).
-    pub has_selection: bool,
     /// Whether a comparison is loaded (enables the Sync menu's items
     /// and the folder tab's Report…).
     pub can_sync: bool,
@@ -287,8 +280,6 @@ impl MenuState {
             can_move_right: false,
             can_delete_left: false,
             can_delete_right: false,
-            can_exchange: false,
-            has_selection: false,
             can_sync: false,
             has_comparison: false,
             can_merge: false,
@@ -379,31 +370,6 @@ fn filter_label(shown: bool, group: &str) -> SharedString {
     format!("{} {group} items", if shown { "Hide" } else { "Show" }).into()
 }
 
-/// The "Open with" submenu shared by the File menu's open groups; its
-/// commands need a concrete file to act on.
-fn open_with_submenu(
-    hidden: &HashSet<&'static str>,
-    can_open_file: bool,
-) -> Option<MenuItem> {
-    submenu(
-        "Open with",
-        items([
-            show(hidden, "file.open_with_app", || {
-                MenuItem::action("Associated app", OpenWithAssociatedApp)
-                    .disabled(!can_open_file)
-            }),
-            show(hidden, "file.open_with_text_edit", || {
-                MenuItem::action("Text edit", OpenWithTextEdit)
-                    .disabled(!can_open_file)
-            }),
-            show(hidden, "file.open_with_text_patch", || {
-                MenuItem::action("Text patch", OpenWithTextPatch)
-                    .disabled(!can_open_file)
-            }),
-        ]),
-    )
-}
-
 /// The ids of every command the user has hidden.
 fn hidden_command_ids(cx: &App) -> HashSet<&'static str> {
     let opts = cx.global::<crate::options::AppOptions>();
@@ -425,32 +391,27 @@ fn build_app_menus(
     hidden: &HashSet<&'static str>,
 ) -> Vec<Menu> {
     let is_home = state.is_home;
-    // The Open with commands need a concrete file: the focused pane of a
-    // text compare, or the selected entry of a folder compare.
-    let can_open_file =
-        state.is_text || (state.is_folder && state.has_selection);
     // A tab the File menu can act on: Home has neither a file pair nor a
     // folder pair, so the menu is hidden there.
     let has_file_view = state.is_folder || state.is_text || state.is_merge;
 
-    // Sessions: every session-related command; Quit closes the run.
-    let sessions = Menu::new("Sessions").items(groups(vec![
+    // Session: every session-related command; Quit closes the run.
+    let sessions = Menu::new("Session").items(groups(vec![
         items([
             show(hidden, "session.new_compare", || {
                 MenuItem::action("New compare", NewCompare)
             }),
             show(hidden, "session.open", || {
-                MenuItem::action("Open session…", OpenSession)
+                MenuItem::action("Open…", OpenSession)
             }),
         ]),
         // The save group needs a live session; Home has none.
         items([
             show(hidden, "session.save", || {
-                MenuItem::action("Save session", SaveSession).disabled(is_home)
+                MenuItem::action("Save…", SaveSession).disabled(is_home)
             }),
             show(hidden, "session.save_as", || {
-                MenuItem::action("Save session as…", SaveSessionAs)
-                    .disabled(is_home)
+                MenuItem::action("Save as…", SaveSessionAs).disabled(is_home)
             }),
             show(hidden, "session.settings", || {
                 MenuItem::action("Session settings…", SessionSettings)
@@ -510,38 +471,6 @@ fn build_app_menus(
                 MenuItem::action("Merge files", MergeFiles)
                     .disabled(!state.can_merge)
             }),
-            // The parent link exists only for text tabs opened out of a
-            // folder session that is still open.
-            show(hidden, "session.compare_parent", || {
-                MenuItem::action(
-                    "Compare parent folders",
-                    CompareParentFolders,
-                )
-                .disabled(!state.can_compare_parent)
-            }),
-            // Re-open the active file pair in another compare view; the
-            // items are disabled unless a pair is in reach.
-            submenu(
-                "Compare files using",
-                items([
-                    show(hidden, "session.compare_as_text", || {
-                        MenuItem::action("Text", CompareUsingText)
-                            .disabled(!state.can_compare_using)
-                    }),
-                    show(hidden, "session.compare_as_table", || {
-                        MenuItem::action("Table", CompareUsingTable)
-                            .disabled(!state.can_compare_using)
-                    }),
-                    show(hidden, "session.compare_as_hex", || {
-                        MenuItem::action("Hex", CompareUsingHex)
-                            .disabled(!state.can_compare_using)
-                    }),
-                    show(hidden, "session.compare_as_picture", || {
-                        MenuItem::action("Picture", CompareUsingPicture)
-                            .disabled(!state.can_compare_using)
-                    }),
-                ]),
-            ),
         ]),
         items([
             show(hidden, "session.close", || {
@@ -568,25 +497,15 @@ fn build_app_menus(
 
     // File: one bar entry whose groups vary with the active view. The
     // open and save groups serve text and merge tabs, the reconcile and
-    // to-folder groups serve folder tabs.
+    // path-copy groups serve folder tabs.
     let file_items = has_file_view.then(|| {
         groups(vec![
-            // Open file… retargets the focused pane of a text compare;
-            // the Open with commands act on the focused file (text) or
-            // the selected entry (folder).
-            if state.is_text {
-                items([
-                    show(hidden, "file.open_file", || {
-                        MenuItem::action("Open file…", OpenFile)
-                    }),
-                    show(hidden, "file.open_clipboard", || {
-                        MenuItem::action("Open clipboard", OpenClipboard)
-                    }),
-                    open_with_submenu(hidden, can_open_file),
-                ])
-            } else {
-                items([open_with_submenu(hidden, can_open_file)])
-            },
+            // Open file… retargets the focused pane of a text compare.
+            when(state.is_text, || {
+                items([show(hidden, "file.open_file", || {
+                    MenuItem::action("Open file…", OpenFile)
+                })])
+            }),
             // Saving writes the focused side's edited buffer; a merge
             // keeps the group but only its output can be saved so far.
             when(state.is_text || state.is_merge, || {
@@ -674,39 +593,19 @@ fn build_app_menus(
                             }),
                         ]),
                     ),
-                    show(hidden, "file.exchange", || {
-                        MenuItem::action("Exchange", ExchangeEntry)
-                            .disabled(!state.can_exchange)
-                    }),
                 ])
             }),
+            // Path copying serves folder tabs: the selected entry's side
+            // paths go to the clipboard.
             when(state.is_folder, || {
                 items([
-                    show(hidden, "file.copy_to_folder", || {
-                        MenuItem::action("Copy to folder…", CopyToFolder)
-                            .disabled(!state.has_selection)
+                    show(hidden, "edit.copy_path_left", || {
+                        MenuItem::action("Copy left path", CopyPathLeft)
+                            .disabled(!state.can_copy_path_left)
                     }),
-                    show(hidden, "file.move_to_folder", || {
-                        MenuItem::action("Move to folder…", MoveToFolder)
-                            .disabled(!state.has_selection)
-                    }),
-                ])
-            }),
-            // Text-sync commands: copy this pair's file and step the
-            // parent folder session to its next difference.
-            when(state.is_text, || {
-                items([
-                    show(hidden, "file.copy_file_right_next", || {
-                        MenuItem::action(
-                            "Copy file to right and open next",
-                            CopyFileRightNext,
-                        )
-                    }),
-                    show(hidden, "file.copy_file_left_next", || {
-                        MenuItem::action(
-                            "Copy file to left and open next",
-                            CopyFileLeftNext,
-                        )
+                    show(hidden, "edit.copy_path_right", || {
+                        MenuItem::action("Copy right path", CopyPathRight)
+                            .disabled(!state.can_copy_path_right)
                     }),
                 ])
             }),
@@ -717,25 +616,15 @@ fn build_app_menus(
         menus.push(Menu::new("File").items(items));
     }
 
-    // The Edit menu is view-specific: folder views offer path copying and
-    // entry selection, text views the full editing set; merge and home
-    // views have nothing to edit, so the menu stays hidden there.
+    // The Edit menu is view-specific: folder views offer entry selection,
+    // text views the full editing set; merge and home views have nothing
+    // to edit, so the menu stays hidden there.
     if state.is_folder {
-        menus.push(Menu::new("Edit").items(groups(vec![
-            items([
-                show(hidden, "edit.copy_path_left", || {
-                    MenuItem::action("Copy left path", CopyPathLeft)
-                        .disabled(!state.can_copy_path_left)
-                }),
-                show(hidden, "edit.copy_path_right", || {
-                    MenuItem::action("Copy right path", CopyPathRight)
-                        .disabled(!state.can_copy_path_right)
-                }),
-            ]),
-            items([show(hidden, "edit.select_all_entries", || {
-                MenuItem::action("Select all entries", SelectAllEntries)
-            })]),
-        ])));
+        menus.push(Menu::new("Edit").items(groups(vec![items([show(
+            hidden,
+            "edit.select_all_entries",
+            || MenuItem::action("Select all entries", SelectAllEntries),
+        )])])));
     } else if state.is_text {
         // Text-editing commands act on the focused editor and are only
         // meaningful while the text view is in edit mode.
@@ -1019,6 +908,29 @@ fn build_app_menus(
     }
 
     menus.push(Menu::new("View").items(groups(vec![
+        // Re-open the active file pair in another compare view; the
+        // items are disabled unless a pair is in reach.
+        items([submenu(
+            "View as",
+            items([
+                show(hidden, "session.compare_as_text", || {
+                    MenuItem::action("Text", CompareUsingText)
+                        .disabled(!state.can_compare_using)
+                }),
+                show(hidden, "session.compare_as_table", || {
+                    MenuItem::action("Table", CompareUsingTable)
+                        .disabled(!state.can_compare_using)
+                }),
+                show(hidden, "session.compare_as_hex", || {
+                    MenuItem::action("Hex", CompareUsingHex)
+                        .disabled(!state.can_compare_using)
+                }),
+                show(hidden, "session.compare_as_picture", || {
+                    MenuItem::action("Picture", CompareUsingPicture)
+                        .disabled(!state.can_compare_using)
+                }),
+            ]),
+        )]),
         // Folder tree commands: the directory pair acts on the
         // selection, the all pair on the whole loaded tree. Both share
         // the expansion state with the toolbar's expand/collapse
@@ -2156,8 +2068,8 @@ pub fn register_menu_handlers(cx: &mut App) {
         });
     });
 
-    // Sessions menu — "Compare files using ▸": re-open the active pair
-    // in the chosen file view kind.
+    // View menu — "View as ▸": re-open the active pair in the chosen
+    // file view kind.
     cx.on_action(move |_action: &CompareUsingText, cx: &mut App| {
         compare_active_pair(crate::file_formats::FileViewKind::Text, cx);
     });
@@ -2349,12 +2261,11 @@ to open a two-pane diff.
   pairing the automatic diff cannot infer.
 - Toggle edit mode to edit either side; **File ▸ Save File** writes the
   focused pane. **Convert file** fixes whitespace and line endings.
-- **File ▸ Open clipboard** compares the focused pane against the
-  clipboard; **Compare selection to clipboard** uses just the selection.
+- **Compare selection to clipboard** uses just the selection.
 
 ## Text merge
 
-**Sessions ▸ Merge files** opens the active pair as a three-pane merge.
+**Session ▸ Merge files** opens the active pair as a three-pane merge.
 **Merge ▸ Take left/right/ancestor** adopts a section from one pane;
 **Save merge output** writes the result.
 
@@ -2369,8 +2280,8 @@ formats** controls which view opens each file type.
 | Key | Action |
 | --- | --- |
 | `cmd-n` | New compare |
-| `cmd-o` | Open session |
-| `cmd-s` / `cmd-shift-s` | Save session / Save as |
+| `cmd-o` | Open… |
+| `cmd-s` / `cmd-shift-s` | Save… / Save as… |
 | `cmd-w` | Close session |
 | `cmd-shift-r` | Reload / recompare |
 | `cmd-]` / `cmd-[` | Next / previous difference |
@@ -2398,8 +2309,6 @@ mod tests {
             MenuState::empty(),
             MenuState {
                 is_folder: true,
-                has_selection: true,
-                can_exchange: true,
                 can_sync: true,
                 ..MenuState::empty()
             },
@@ -2431,24 +2340,23 @@ mod tests {
     #[test]
     fn hidden_commands_leave_their_items_out() {
         let visible = build_app_menus(MenuState::empty(), &HashSet::new());
-        let session = visible.iter().find(|m| m.name == "Sessions").unwrap();
+        let session = visible.iter().find(|m| m.name == "Session").unwrap();
         let all = build_app_menus(
             MenuState::empty(),
             &HashSet::from(["session.save", "session.save_as"]),
         );
-        let hidden_session =
-            all.iter().find(|m| m.name == "Sessions").unwrap();
+        let hidden_session = all.iter().find(|m| m.name == "Session").unwrap();
         assert!(
             hidden_session.items.len() < session.items.len(),
-            "hiding two commands must shrink the Sessions menu"
+            "hiding two commands must shrink the Session menu"
         );
     }
 
-    /// Export filenames… sits directly before Report… in the Sessions
+    /// Export filenames… sits directly before Report… in the Session
     /// menu and is only enabled while a folder tab is active: the
     /// command exports the folder table's visible file rows.
     #[test]
-    fn sessions_menu_offers_export_filenames_before_report() {
+    fn session_menu_offers_export_filenames_before_report() {
         let folder_menus = build_app_menus(
             MenuState {
                 is_folder: true,
@@ -2457,10 +2365,10 @@ mod tests {
             &HashSet::new(),
         );
         let plain_menus = build_app_menus(MenuState::empty(), &HashSet::new());
-        fn sessions_items(menus: &[Menu]) -> &[MenuItem] {
+        fn session_items(menus: &[Menu]) -> &[MenuItem] {
             menus
                 .iter()
-                .find(|m| m.name == "Sessions")
+                .find(|m| m.name == "Session")
                 .unwrap()
                 .items
                 .as_slice()
@@ -2474,11 +2382,11 @@ mod tests {
                 )
             })
         };
-        let folder_items = sessions_items(&folder_menus);
+        let folder_items = session_items(&folder_menus);
         let export = action_at(folder_items, "Export filenames…")
-            .expect("Sessions menu must carry Export filenames…");
+            .expect("Session menu must carry Export filenames…");
         let report = action_at(folder_items, "Report…")
-            .expect("Sessions menu must carry Report…");
+            .expect("Session menu must carry Report…");
         assert_eq!(
             export + 1,
             report,
@@ -2494,7 +2402,7 @@ mod tests {
             ),
             "Export filenames… must be enabled on a folder tab"
         );
-        let plain_items = sessions_items(&plain_menus);
+        let plain_items = session_items(&plain_menus);
         let export = action_at(plain_items, "Export filenames…").unwrap();
         assert!(
             matches!(
@@ -2512,14 +2420,14 @@ mod tests {
         let menus = build_app_menus(MenuState::empty(), &HashSet::new());
         let names: Vec<String> =
             menus.iter().map(|m| m.name.to_string()).collect();
-        assert_eq!(names, ["Sessions", "View", "Options", "Help"]);
+        assert_eq!(names, ["Session", "View", "Options", "Help"]);
     }
 
-    /// The Edit menu's path-copy items are gated on the selected entry
+    /// The File menu's path-copy items are gated on the selected entry
     /// existing on the respective side, so an orphan's missing side
     /// shows its item disabled.
     #[test]
-    fn edit_menu_gates_the_path_copy_items_on_the_sides() {
+    fn file_menu_gates_the_path_copy_items_on_the_sides() {
         let path_items = |can_left: bool, can_right: bool| {
             let menus = build_app_menus(
                 MenuState {
@@ -2530,8 +2438,8 @@ mod tests {
                 },
                 &HashSet::new(),
             );
-            let edit = menus.iter().find(|m| m.name == "Edit").unwrap();
-            edit.items
+            let file = menus.iter().find(|m| m.name == "File").unwrap();
+            file.items
                 .iter()
                 .filter_map(|item| match item {
                     MenuItem::Action { name, disabled, .. }
@@ -2577,7 +2485,7 @@ mod tests {
             menus.iter().map(|m| m.name.to_string()).collect();
         assert_eq!(
             names,
-            ["Sessions", "File", "Merge", "View", "Options", "Help"]
+            ["Session", "File", "Merge", "View", "Options", "Help"]
         );
     }
 
@@ -2595,7 +2503,6 @@ mod tests {
                 can_move_right: true,
                 can_delete_left: true,
                 can_delete_right: true,
-                has_selection: true,
                 can_sync: true,
                 ..MenuState::empty()
             },
@@ -2700,7 +2607,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Sessions", "File", "Edit", "Sync", "Search", "View",
+                "Session", "File", "Edit", "Sync", "Search", "View",
                 "Options", "Help"
             ]
         );
@@ -2734,25 +2641,23 @@ mod tests {
         );
     }
 
-    /// The "Compare files using" submenu carries the four file views,
-    /// and hiding one command removes just that entry.
+    /// The "View as" submenu carries the four file views, and hiding one
+    /// command removes just that entry.
     #[test]
-    fn compare_using_submenu_lists_the_four_file_views() {
+    fn view_as_submenu_lists_the_four_file_views() {
         let submenu = |hidden: &HashSet<&'static str>| {
             build_app_menus(MenuState::empty(), hidden)
                 .into_iter()
-                .find(|m| m.name == "Sessions")
+                .find(|m| m.name == "View")
                 .and_then(|m| {
                     m.items.into_iter().find_map(|item| match item {
-                        MenuItem::Submenu(menu)
-                            if menu.name == "Compare files using" =>
-                        {
+                        MenuItem::Submenu(menu) if menu.name == "View as" => {
                             Some(menu)
                         }
                         _ => None,
                     })
                 })
-                .expect("Sessions menu must carry the compare submenu")
+                .expect("View menu must carry the View as submenu")
         };
         assert_eq!(submenu(&HashSet::new()).items.len(), 4);
         assert_eq!(
@@ -2761,6 +2666,65 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    /// The menu restructure moves the path-copy items to the File menu
+    /// and the compare-view submenu to View ▸ View as, and drops the
+    /// removed entries from the bar.
+    #[test]
+    fn restructured_menus_move_and_drop_entries() {
+        let folder = build_app_menus(
+            MenuState {
+                is_folder: true,
+                can_copy_path_left: true,
+                can_copy_path_right: true,
+                ..MenuState::empty()
+            },
+            &HashSet::new(),
+        );
+        let text = build_app_menus(
+            MenuState {
+                is_text: true,
+                ..MenuState::empty()
+            },
+            &HashSet::new(),
+        );
+        let has_item = |menus: &[Menu], menu_name: &str, entry: &str| {
+            menus.iter().find(|m| m.name == menu_name).is_some_and(|m| {
+                m.items.iter().any(|item| match item {
+                    MenuItem::Action { name, .. } => name == entry,
+                    MenuItem::Submenu(menu) => menu.name == entry,
+                    _ => false,
+                })
+            })
+        };
+        assert!(has_item(&folder, "Session", "Open…"));
+        assert!(has_item(&folder, "Session", "Save…"));
+        assert!(has_item(&folder, "Session", "Save as…"));
+        assert!(!has_item(&folder, "Session", "Compare parent folders"));
+        assert!(!has_item(&folder, "Session", "Compare files using"));
+        assert!(has_item(&folder, "View", "View as"));
+        assert!(has_item(&folder, "File", "Copy left path"));
+        assert!(has_item(&folder, "File", "Copy right path"));
+        assert!(!has_item(&folder, "File", "Open with"));
+        assert!(!has_item(&folder, "File", "Exchange"));
+        assert!(!has_item(&folder, "File", "Copy to folder…"));
+        assert!(!has_item(&folder, "File", "Move to folder…"));
+        assert!(!has_item(
+            &folder,
+            "File",
+            "Copy file to right and open next"
+        ));
+        assert!(!has_item(
+            &folder,
+            "File",
+            "Copy file to left and open next"
+        ));
+        assert!(!has_item(&text, "File", "Open clipboard"));
+        assert!(!has_item(&text, "File", "Open with"));
+        assert!(has_item(&folder, "Edit", "Select all entries"));
+        assert!(!has_item(&folder, "Edit", "Copy left path"));
+        assert!(!has_item(&folder, "Edit", "Copy right path"));
     }
 
     /// The Options menu offers the folder-sync presets dialog.

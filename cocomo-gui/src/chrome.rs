@@ -194,7 +194,7 @@ pub fn tab_bar_element(
                         // The save command acts on the active session;
                         // offering it on an inactive tab would lie about
                         // its scope.
-                        PopupMenuItem::new("Save session")
+                        PopupMenuItem::new("Save…")
                             .disabled(i != active_index)
                             .on_click(|_, _, cx| {
                                 cx.dispatch_action(&SaveSession);

@@ -158,7 +158,7 @@ impl TabEntity {
     /// The file pair this tab compares, if it is a file-pair view (text,
     /// table, hex, or picture compare).
     ///
-    /// "Compare files using ▸" re-opens this pair in another view kind.
+    /// "View as ▸" re-opens this pair in another view kind.
     pub fn pair_endpoints(
         &self,
         cx: &App,
@@ -826,7 +826,7 @@ impl Render for WindowRoot {
         // The merged-toolbar layout is a global option; reading it here
         // both drives the View checkmark and the row composition below.
         let single_row = cx.global::<AppOptions>().single_row_toolbar;
-        // "Compare files using ▸" acts on the active file pair, or on the
+        // "View as ▸" acts on the active file pair, or on the
         // selected file of a folder tab. Reading the folder selection
         // here registers the dependency, so selection changes refresh the
         // menu snapshot.
@@ -866,8 +866,6 @@ impl Render for WindowRoot {
                         .can_transfer(TransferAction::DeleteLeft),
                     can_delete_right: state
                         .can_transfer(TransferAction::DeleteRight),
-                    can_exchange: state.can_exchange(),
-                    has_selection: state.selected_entry().is_some(),
                     selected_is_dir: state.selected_is_dir(),
                     show_hidden: state.show_hidden(),
                     show_statuses: state.filters().show_statuses,

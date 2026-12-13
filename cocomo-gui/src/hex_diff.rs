@@ -473,7 +473,7 @@ impl HexDiffSession {
         &self.title
     }
 
-    /// The compared endpoints, for "Compare files using ▸".
+    /// The compared endpoints, for "View as ▸".
     pub fn pair_endpoints(&self) -> (Endpoint, Endpoint) {
         (self.left.clone(), self.right.clone())
     }
@@ -704,7 +704,7 @@ impl HexDiffView {
         self.state.read(cx).title().clone()
     }
 
-    /// The compared endpoints, for "Compare files using ▸".
+    /// The compared endpoints, for "View as ▸".
     pub fn pair_endpoints(&self, cx: &App) -> (Endpoint, Endpoint) {
         self.state.read(cx).pair_endpoints()
     }

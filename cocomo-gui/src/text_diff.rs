@@ -2958,7 +2958,7 @@ impl TextDiffView {
         self.state.clone()
     }
 
-    /// The compared endpoints, for "Compare files using ▸".
+    /// The compared endpoints, for "View as ▸".
     pub fn pair_endpoints(
         &self,
         cx: &App,
@@ -4008,8 +4008,6 @@ impl Render for TextDiffView {
         let menu_flags = RowMenuFlags {
             anchor: session.align_anchor(),
             has_overrides: session.has_align_overrides(),
-            can_copy_file_next: session.parent.is_some()
-                && session.manager.is_some(),
         };
         // The format switcher lists every registered format; only text-view
         // formats are selectable until the other views ship.
@@ -4884,8 +4882,6 @@ struct RowMenuFlags {
     anchor: Option<(Side, usize)>,
     /// Whether alignment overrides are in effect.
     has_overrides: bool,
-    /// Whether "copy file and open next" can run (child session).
-    can_copy_file_next: bool,
 }
 
 /// Render one display row of one pane: the collapsed-section header or
@@ -5174,26 +5170,6 @@ fn render_diff_row(
                             "Isolate section",
                             Box::new(IsolateSelection),
                         );
-                    }
-                    if menu_flags.can_copy_file_next {
-                        if crate::commands::is_visible(
-                            "file.copy_file_right_next",
-                            cx,
-                        ) {
-                            menu = menu.menu(
-                                "Copy file to right & open next",
-                                Box::new(CopyFileRightNext),
-                            );
-                        }
-                        if crate::commands::is_visible(
-                            "file.copy_file_left_next",
-                            cx,
-                        ) {
-                            menu = menu.menu(
-                                "Copy file to left & open next",
-                                Box::new(CopyFileLeftNext),
-                            );
-                        }
                     }
                     menu
                 })
