@@ -43,7 +43,7 @@ use crate::{
     session_manager::GuiSessionManager,
     state::AppState,
     table_diff::TableDiffView,
-    text_diff::{TextDiffSession, TextDiffView},
+    text_diff::{ChunkStatus, TextDiffSession, TextDiffView},
     text_merge::{MergeSession, MergeView},
     ui::FolderCompareView,
 };
@@ -869,6 +869,7 @@ impl Render for WindowRoot {
                     selected_is_dir: state.selected_is_dir(),
                     show_hidden: state.show_hidden(),
                     show_statuses: state.filters().show_statuses,
+                    show_chunks: ChunkStatus::all(),
                     can_sync: state.has_comparison(),
                     has_comparison: state.has_comparison(),
                     can_merge: state.selected_merge_pair().is_some(),
@@ -892,6 +893,7 @@ impl Render for WindowRoot {
                     MenuState {
                         is_text: true,
                         can_merge: true,
+                        show_chunks: state.chunk_filters(),
                         word_wrap: state.is_word_wrap(),
                         show_thumbnails: state.is_show_thumbnail(),
                         is_text_editing: state.is_editing(),

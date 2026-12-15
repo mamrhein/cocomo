@@ -55,12 +55,12 @@ use crate::{
     session_manager::GuiSessionManager,
     state::StatusFilter,
     text_diff::{
-        AlignWithAnchor, ClearAlignments, CompareSelectionToClipboard,
-        ConvertEndingsMac, ConvertEndingsPc, ConvertEndingsUnix,
-        ConvertSpacesToTabs, ConvertTabsToSpaces, ConvertTrimTrailing,
-        DeleteLine, DetailMode, InsertLineAfter, InsertLineBefore,
-        IsolateSelection, NextDifferenceFiles, PrevDifferenceFiles,
-        SelectSection, SetDetailMode,
+        AlignWithAnchor, ChunkFilter, ChunkStatus, ClearAlignments,
+        CompareSelectionToClipboard, ConvertEndingsMac, ConvertEndingsPc,
+        ConvertEndingsUnix, ConvertSpacesToTabs, ConvertTabsToSpaces,
+        ConvertTrimTrailing, DeleteLine, DetailMode, InsertLineAfter,
+        InsertLineBefore, IsolateSelection, NextDifferenceFiles,
+        PrevDifferenceFiles, SelectSection, SetDetailMode,
     },
     text_merge::{
         SaveMergeOutput, SetMergeAncestor, TakeAncestor, TakeLeft, TakeRight,
@@ -237,6 +237,9 @@ pub struct MenuState {
     /// The status show-mask the View menu's filter toggles read and
     /// flip (drives their Show/Hide labels).
     pub show_statuses: DirEntryStatus,
+    /// The chunk show-mask the View menu's text-view filter toggles read
+    /// and flip (drives their Show/Hide labels).
+    pub show_chunks: ChunkStatus,
     /// Whether the toolbars render in a single merged row (checkmark on
     /// the View toggle).
     pub single_row_toolbar: bool,
@@ -291,6 +294,7 @@ impl MenuState {
             selected_is_dir: false,
             show_hidden: true,
             show_statuses: DirEntryStatus::all(),
+            show_chunks: ChunkStatus::all(),
             single_row_toolbar: false,
             word_wrap: false,
             show_thumbnails: false,
@@ -365,9 +369,11 @@ fn when(cond: bool, part: impl FnOnce() -> Vec<MenuItem>) -> Vec<MenuItem> {
 ///
 /// The label states the result of invoking the item, so the pair reads
 /// `Show …` while the group is filtered out and `Hide …` while it is
-/// shown (matching the log-pane toggle; no checkmark is needed).
-fn filter_label(shown: bool, group: &str) -> SharedString {
-    format!("{} {group} items", if shown { "Hide" } else { "Show" }).into()
+/// shown (matching the log-pane toggle; no checkmark is needed). `unit`
+/// names what the view counts: `items` in the folder view, `lines` in
+/// the text view.
+fn filter_label(shown: bool, group: &str, unit: &str) -> SharedString {
+    format!("{} {group} {unit}", if shown { "Hide" } else { "Show" }).into()
 }
 
 /// The ids of every command the user has hidden.
@@ -963,7 +969,7 @@ fn build_app_menus(
             items([
                 show(hidden, "view.show_hidden", || {
                     MenuItem::action(
-                        filter_label(state.show_hidden, "hidden"),
+                        filter_label(state.show_hidden, "hidden", "items"),
                         ToggleShowHidden,
                     )
                 }),
@@ -972,6 +978,7 @@ fn build_app_menus(
                         filter_label(
                             StatusFilter::Equal.is_shown(shown),
                             "identical",
+                            "items",
                         ),
                         ToggleShowSame,
                     )
@@ -981,6 +988,7 @@ fn build_app_menus(
                         filter_label(
                             StatusFilter::Different.is_shown(shown),
                             "different",
+                            "items",
                         ),
                         ToggleShowDifferent,
                     )
@@ -990,6 +998,7 @@ fn build_app_menus(
                         filter_label(
                             StatusFilter::LeftNewer.is_shown(shown),
                             "left newer",
+                            "items",
                         ),
                         ToggleShowLeftNewer,
                     )
@@ -999,6 +1008,7 @@ fn build_app_menus(
                         filter_label(
                             StatusFilter::RightNewer.is_shown(shown),
                             "right newer",
+                            "items",
                         ),
                         ToggleShowRightNewer,
                     )
@@ -1008,6 +1018,7 @@ fn build_app_menus(
                         filter_label(
                             StatusFilter::Orphans.is_shown(shown),
                             "orphan",
+                            "items",
                         ),
                         ToggleShowOrphans,
                     )
@@ -1017,6 +1028,7 @@ fn build_app_menus(
                         filter_label(
                             StatusFilter::LeftOnly.is_shown(shown),
                             "left-only",
+                            "items",
                         ),
                         ToggleShowLeftOnly,
                     )
@@ -1026,6 +1038,61 @@ fn build_app_menus(
                         filter_label(
                             StatusFilter::RightOnly.is_shown(shown),
                             "right-only",
+                            "items",
+                        ),
+                        ToggleShowRightOnly,
+                    )
+                }),
+                show(hidden, "view.show_all", || {
+                    MenuItem::action("Show all", ShowAllFilters)
+                }),
+            ])
+        }),
+        // Chunk-level display filters for the text view. The groups map
+        // onto the row statuses of the alignment (`Equal` is the
+        // context, `LeftOnly`/`RightOnly` the one-sided blocks); the
+        // side-newer and hidden groups have no chunk-level meaning, so
+        // they stay folder-only. Like the folder filters these only
+        // affect what is displayed, never the sync or transfer scope.
+        when(state.is_text, || {
+            let shown = state.show_chunks;
+            items([
+                show(hidden, "view.show_same", || {
+                    MenuItem::action(
+                        filter_label(
+                            ChunkFilter::Equal.is_shown(shown),
+                            "identical",
+                            "lines",
+                        ),
+                        ToggleShowSame,
+                    )
+                }),
+                show(hidden, "view.show_different", || {
+                    MenuItem::action(
+                        filter_label(
+                            ChunkFilter::Different.is_shown(shown),
+                            "changed",
+                            "lines",
+                        ),
+                        ToggleShowDifferent,
+                    )
+                }),
+                show(hidden, "view.show_left_only", || {
+                    MenuItem::action(
+                        filter_label(
+                            ChunkFilter::LeftOnly.is_shown(shown),
+                            "left-only",
+                            "lines",
+                        ),
+                        ToggleShowLeftOnly,
+                    )
+                }),
+                show(hidden, "view.show_right_only", || {
+                    MenuItem::action(
+                        filter_label(
+                            ChunkFilter::RightOnly.is_shown(shown),
+                            "right-only",
+                            "lines",
                         ),
                         ToggleShowRightOnly,
                     )
@@ -1508,8 +1575,10 @@ pub fn register_menu_handlers(cx: &mut App) {
     // Edit menu — copy paths and Select all entries are handled by the
     // focused folder view, which owns the selection.
 
-    // View menu — display filters are handled by the focused folder view,
-    // which owns the filter state; there is no global handler here.
+    // View menu — display filters are handled by the focused view, which
+    // owns its filter state: the folder view toggles the entry status
+    // groups, the text view the chunk groups; there is no global handler
+    // here.
 
     // View menu — word wrap is handled by the focused text view, which
     // owns the wrap state; there is no global handler here.
@@ -2819,6 +2888,73 @@ mod tests {
             has("Hide identical items"),
             "an untouched group must still offer hiding"
         );
+    }
+
+    /// On a text tab the View menu carries the chunk-level filters with
+    /// line-appropriate labels, and leaves out the groups that have no
+    /// chunk-level meaning.
+    #[test]
+    fn text_view_menu_carries_the_chunk_filter_group() {
+        let menus = build_app_menus(
+            MenuState {
+                is_text: true,
+                ..MenuState::empty()
+            },
+            &HashSet::new(),
+        );
+        let view = menus.iter().find(|m| m.name == "View").unwrap();
+        let has = |target: &str| {
+            view.items.iter().any(|item| {
+                matches!(item, MenuItem::Action { name, .. } if name == target)
+            })
+        };
+        for expected in [
+            "Hide identical lines",
+            "Hide changed lines",
+            "Hide left-only lines",
+            "Hide right-only lines",
+            "Show all",
+        ] {
+            assert!(has(expected), "View menu must carry {expected}");
+        }
+        for absent in [
+            "Hide hidden items",
+            "Hide left newer items",
+            "Hide right newer items",
+            "Hide orphan items",
+            "Expand directory",
+        ] {
+            assert!(
+                !has(absent),
+                "{absent} has no chunk-level meaning and must stay out"
+            );
+        }
+    }
+
+    /// A text snapshot with a hidden chunk group flips that toggle to
+    /// `Show …` while the untouched groups keep offering `Hide …`.
+    #[test]
+    fn text_filter_toggles_read_show_for_hidden_chunks() {
+        let menus = build_app_menus(
+            MenuState {
+                is_text: true,
+                show_chunks: ChunkStatus::all()
+                    .difference(ChunkStatus::EQUAL)
+                    .difference(ChunkStatus::RIGHT_ONLY),
+                ..MenuState::empty()
+            },
+            &HashSet::new(),
+        );
+        let view = menus.iter().find(|m| m.name == "View").unwrap();
+        let has = |target: &str| {
+            view.items.iter().any(|item| {
+                matches!(item, MenuItem::Action { name, .. } if name == target)
+            })
+        };
+        assert!(has("Show identical lines"));
+        assert!(has("Show right-only lines"));
+        assert!(has("Hide changed lines"));
+        assert!(has("Hide left-only lines"));
     }
 
     /// Without a folder tab the tree and filter groups have nothing to

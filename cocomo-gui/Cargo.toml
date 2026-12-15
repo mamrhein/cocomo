@@ -24,6 +24,7 @@ category = "public.app-category.utilities"
 
 [dependencies]
 anyhow.workspace = true
+bitflags = "2"
 chrono.workspace = true
 clap.workspace = true
 cocomo-lib.workspace = true

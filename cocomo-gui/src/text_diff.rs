@@ -19,6 +19,10 @@
 //! The alignment model inserts blank counterpart cells so both panes show
 //! the same row at the same height; difference rows group into *sections*
 //! that can be collapsed to a "N FILTERED LINES" header in either pane.
+//!
+//! Like the folder view, the text view separates what it *displays* from
+//! what it *compares*: the View menu's chunk filters ([`ChunkFilter`])
+//! drop rows from the display list only, never from the diff model.
 
 use std::{
     cell::Cell, collections::HashSet, path::Path, rc::Rc, sync::Arc,
@@ -69,7 +73,9 @@ use crate::{
     log::{self, LogLevel},
     menus::{
         NextSection, PrevSection, ReloadCompare, SessionInfo, SessionReport,
-        ShowThumbnails, StopCompare, ToggleWordWrap,
+        ShowAllFilters, ShowThumbnails, StopCompare, ToggleShowDifferent,
+        ToggleShowLeftOnly, ToggleShowRightOnly, ToggleShowSame,
+        ToggleWordWrap,
     },
     session_manager::GuiSessionManager,
     state::AppState,
@@ -324,6 +330,84 @@ impl RowStatus {
             Self::Deleted => "Delete",
         }
     }
+
+    /// The display-filter group this row's chunk belongs to.
+    pub(crate) fn chunk_status(self) -> ChunkStatus {
+        match self {
+            Self::Same => ChunkStatus::EQUAL,
+            Self::Changed => ChunkStatus::DIFFERENT,
+            Self::Deleted => ChunkStatus::LEFT_ONLY,
+            Self::Inserted => ChunkStatus::RIGHT_ONLY,
+        }
+    }
+}
+
+bitflags::bitflags! {
+    /// The chunk groups the text view displays.
+    ///
+    /// The show-mask mirrors [`crate::state::DisplayFilters`] on the node
+    /// level: one bit per row group derived from [`RowStatus`]. A chunk
+    /// whose bit is cleared drops out of the display list only; the diff
+    /// model and any transfer or merge scope keep the hidden rows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChunkStatus: u8 {
+        /// Runs of identical lines.
+        const EQUAL = 1 << 0;
+        /// Blocks with a changed line on both sides.
+        const DIFFERENT = 1 << 1;
+        /// Blocks with lines only on the left.
+        const LEFT_ONLY = 1 << 2;
+        /// Blocks with lines only on the right.
+        const RIGHT_ONLY = 1 << 3;
+        /// Every group.
+        const ALL = Self::EQUAL.bits() | Self::DIFFERENT.bits()
+            | Self::LEFT_ONLY.bits() | Self::RIGHT_ONLY.bits();
+    }
+}
+
+/// A chunk group whose visibility the View menu toggles in the text view.
+///
+/// Mirrors [`crate::state::StatusFilter`]: the state is derived from the
+/// show-mask rather than stored, and the left/right-only groups are the
+/// text-level counterparts of the folder view's orphan sub-bits. The
+/// newer-than groups have no chunk-level meaning, so they stay
+/// folder-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkFilter {
+    /// Chunks of identical lines.
+    Equal,
+    /// Chunks with a changed line on both sides.
+    Different,
+    /// Chunks with lines only on the left.
+    LeftOnly,
+    /// Chunks with lines only on the right.
+    RightOnly,
+}
+
+impl ChunkFilter {
+    /// The show-mask bit this toggle controls.
+    pub fn mask(self) -> ChunkStatus {
+        match self {
+            Self::Equal => ChunkStatus::EQUAL,
+            Self::Different => ChunkStatus::DIFFERENT,
+            Self::LeftOnly => ChunkStatus::LEFT_ONLY,
+            Self::RightOnly => ChunkStatus::RIGHT_ONLY,
+        }
+    }
+
+    /// Whether the given show-mask currently displays this chunk group.
+    pub fn is_shown(self, show_chunks: ChunkStatus) -> bool {
+        show_chunks.contains(self.mask())
+    }
+
+    /// The show-mask after toggling this group.
+    pub fn toggle(self, show_chunks: ChunkStatus) -> ChunkStatus {
+        if self.is_shown(show_chunks) {
+            show_chunks.difference(self.mask())
+        } else {
+            show_chunks.union(self.mask())
+        }
+    }
 }
 
 /// One row of the side-by-side alignment.
@@ -511,11 +595,16 @@ pub(crate) enum DisplayRow {
     Context { count: usize },
 }
 
-/// Build the display list from the rows, the collapsed sections, and the
-/// context depth.
+/// Build the display list from the rows, the collapsed sections, the
+/// context depth, and the chunk show-mask.
 ///
 /// Returns the display rows, the row-index → display-index map, and the
 /// section-index → display-index map (`usize::MAX` for absent entries).
+///
+/// Rows whose chunk group is filtered out drop from the display (and their
+/// section disappears once no row of it survives); the collapse headers
+/// count the surviving rows. The filter is display-only: the rows stay in
+/// the model, so transfers, merges, and the report see the full diff.
 ///
 /// With a context depth of `Some(n)`, every maximal run of context rows
 /// (rows outside any section) longer than `2n` is folded to its first
@@ -527,6 +616,7 @@ pub(crate) fn display_rows(
     sections: &[DiffSection],
     collapsed: &HashSet<usize>,
     context_depth: Option<usize>,
+    show_chunks: ChunkStatus,
 ) -> (Vec<DisplayRow>, Vec<usize>, Vec<usize>) {
     let mut section_of_row = vec![usize::MAX; rows.len()];
     for (si, section) in sections.iter().enumerate() {
@@ -534,6 +624,7 @@ pub(crate) fn display_rows(
             *slot = si;
         }
     }
+    let shown = |r: usize| show_chunks.contains(rows[r].status.chunk_status());
     let mut display = Vec::with_capacity(rows.len());
     let mut line_display = vec![usize::MAX; rows.len()];
     let mut section_display = vec![usize::MAX; sections.len()];
@@ -545,23 +636,42 @@ pub(crate) fn display_rows(
     let mut i = 0;
     while i < rows.len() {
         let si = section_of_row[i];
-        if si != usize::MAX && collapsed.contains(&si) {
+        if si != usize::MAX {
             let section = &sections[si];
-            section_display[si] = display.len();
-            display.push(DisplayRow::Filtered {
-                section: si,
-                count: section.end_row - section.start_row,
-            });
-            i = section.end_row;
-        } else if si != usize::MAX {
-            push_line(&mut display, &mut line_display, i);
-            i += 1;
+            let visible = (section.start_row..section.end_row)
+                .filter(|&r| shown(r))
+                .count();
+            if visible == 0 {
+                // Every chunk of the section is filtered out; the
+                // section drops out entirely, so navigation skips it.
+                i = section.end_row;
+            } else if collapsed.contains(&si) {
+                section_display[si] = display.len();
+                display.push(DisplayRow::Filtered {
+                    section: si,
+                    count: visible,
+                });
+                i = section.end_row;
+            } else {
+                for r in section.start_row..section.end_row {
+                    if shown(r) {
+                        push_line(&mut display, &mut line_display, r);
+                    }
+                }
+                i = section.end_row;
+            }
         } else {
             // Maximal context run [i, end): fold it when a context
             // depth is set and the run is longer than the kept edges.
             let mut end = i;
             while end < rows.len() && section_of_row[end] == usize::MAX {
                 end += 1;
+            }
+            if !shown(i) {
+                // Identical chunks filtered out: the whole run drops,
+                // without a fold header standing in for it.
+                i = end;
+                continue;
             }
             let len = end - i;
             let fold = context_depth.is_some_and(|n| len > 2 * n);
@@ -965,6 +1075,9 @@ pub struct TextDiffSession {
     /// Context lines kept around each difference (`None` shows the
     /// full context, `Some(0)` shows only the differences).
     context_depth: Option<usize>,
+    /// Which chunk groups the display shows (display-only; the model
+    /// always keeps every row).
+    show_chunks: ChunkStatus,
     /// Selected display index.
     selected: Option<usize>,
     /// Whether a load is in flight.
@@ -1062,6 +1175,7 @@ impl TextDiffSession {
             is_section_start: Arc::new(Vec::new()),
             collapsed: HashSet::new(),
             context_depth: None,
+            show_chunks: ChunkStatus::all(),
             selected: None,
             loading: false,
             load_revision: 0,
@@ -1467,14 +1581,16 @@ impl TextDiffSession {
         self.rebuild_display();
     }
 
-    /// Rebuild the display list from rows, collapsed sections, and the
-    /// context depth, keeping the selection within bounds.
+    /// Rebuild the display list from rows, collapsed sections, the
+    /// context depth, and the chunk show-mask, keeping the selection
+    /// within bounds.
     fn rebuild_display(&mut self) {
         let (display, _line_display, section_display) = display_rows(
             &self.rows,
             &self.sections,
             &self.collapsed,
             self.context_depth,
+            self.show_chunks,
         );
         self.display = Arc::new(display);
         self.section_display = Arc::new(section_display);
@@ -1604,6 +1720,39 @@ impl TextDiffSession {
     /// Toggle word wrap.
     pub fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
         self.word_wrap = !self.word_wrap;
+        cx.notify();
+    }
+
+    /// The chunk groups the display currently shows.
+    pub fn chunk_filters(&self) -> ChunkStatus {
+        self.show_chunks
+    }
+
+    /// Toggle one chunk group's visibility and rebuild the display list.
+    ///
+    /// Only the display changes: the rows stay in the model, so the
+    /// sync/transfer scope and the report are unaffected.
+    pub fn toggle_chunk_filter(
+        &mut self,
+        filter: ChunkFilter,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = filter.toggle(self.show_chunks);
+        if shown == self.show_chunks {
+            return;
+        }
+        self.show_chunks = shown;
+        self.rebuild_display();
+        cx.notify();
+    }
+
+    /// Show every chunk group again.
+    pub fn show_all_chunk_filters(&mut self, cx: &mut Context<Self>) {
+        if self.show_chunks == ChunkStatus::all() {
+            return;
+        }
+        self.show_chunks = ChunkStatus::all();
+        self.rebuild_display();
         cx.notify();
     }
 
@@ -3056,6 +3205,29 @@ impl TextDiffView {
         self.state.update(cx, |s, cx| s.toggle_thumbnail(cx));
     }
 
+    /// Handle a chunk display-filter toggle dispatched from the View
+    /// menu. The filter state lives in [`TextDiffSession`]; the toggle
+    /// flips one chunk group and only affects the display list.
+    fn handle_toggle_chunk_filter(
+        &mut self,
+        filter: ChunkFilter,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .update(cx, |s, cx| s.toggle_chunk_filter(filter, cx));
+    }
+
+    /// Handle Show all: reset every chunk filter to visible.
+    fn handle_show_all_chunks(
+        &mut self,
+        _: &ShowAllFilters,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, |s, cx| s.show_all_chunk_filters(cx));
+    }
+
     fn handle_reload(
         &mut self,
         _: &ReloadCompare,
@@ -4494,6 +4666,19 @@ impl Render for TextDiffView {
             .on_action(cx.listener(Self::handle_prev_section))
             .on_action(cx.listener(Self::handle_toggle_wrap))
             .on_action(cx.listener(Self::handle_toggle_thumbnails))
+            .on_action(cx.listener(|this, _: &ToggleShowSame, w, cx| {
+                this.handle_toggle_chunk_filter(ChunkFilter::Equal, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShowDifferent, w, cx| {
+                this.handle_toggle_chunk_filter(ChunkFilter::Different, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShowLeftOnly, w, cx| {
+                this.handle_toggle_chunk_filter(ChunkFilter::LeftOnly, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShowRightOnly, w, cx| {
+                this.handle_toggle_chunk_filter(ChunkFilter::RightOnly, w, cx);
+            }))
+            .on_action(cx.listener(Self::handle_show_all_chunks))
             .on_action(cx.listener(Self::handle_reload))
             .on_action(cx.listener(Self::handle_stop_compare))
             .on_action(cx.listener(Self::handle_swap_sides))
@@ -5767,14 +5952,24 @@ mod tests {
             row(Some(4), Some(4), RowStatus::Same, false),
         ];
         let sections = diff_sections(&rows);
-        let (display, line_display, section_display) =
-            display_rows(&rows, &sections, &HashSet::new(), None);
+        let (display, line_display, section_display) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            None,
+            ChunkStatus::all(),
+        );
         assert_eq!(display.len(), 4);
         // Expanded sections have no display index of their own.
         assert_eq!(section_display[0], usize::MAX);
         let collapsed = HashSet::from([0usize]);
-        let (display, line_display_c, section_display) =
-            display_rows(&rows, &sections, &collapsed, None);
+        let (display, line_display_c, section_display) = display_rows(
+            &rows,
+            &sections,
+            &collapsed,
+            None,
+            ChunkStatus::all(),
+        );
         assert_eq!(display.len(), 3);
         assert_eq!(
             display[1],
@@ -5797,8 +5992,13 @@ mod tests {
         let sections = diff_sections(&rows);
 
         // Full context: every row is displayed.
-        let (display, ..) =
-            display_rows(&rows, &sections, &HashSet::new(), None);
+        let (display, ..) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            None,
+            ChunkStatus::all(),
+        );
         assert_eq!(display.len(), 9);
         assert!(
             !display
@@ -5808,8 +6008,13 @@ mod tests {
 
         // One context line per edge: each 4-row run folds to two rows
         // plus a header for the hidden middle.
-        let (display, line_display, _) =
-            display_rows(&rows, &sections, &HashSet::new(), Some(1));
+        let (display, line_display, _) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            Some(1),
+            ChunkStatus::all(),
+        );
         assert_eq!(
             display,
             vec![
@@ -5825,8 +6030,13 @@ mod tests {
         assert_eq!(line_display[2], usize::MAX);
 
         // Differences only: whole context runs become headers.
-        let (display, ..) =
-            display_rows(&rows, &sections, &HashSet::new(), Some(0));
+        let (display, ..) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            Some(0),
+            ChunkStatus::all(),
+        );
         assert_eq!(
             display,
             vec![
@@ -5837,9 +6047,163 @@ mod tests {
         );
 
         // A depth that already covers the run keeps everything.
-        let (display, ..) =
-            display_rows(&rows, &sections, &HashSet::new(), Some(2));
+        let (display, ..) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            Some(2),
+            ChunkStatus::all(),
+        );
         assert_eq!(display.len(), 9);
+    }
+
+    /// One row of every chunk group, separated by context rows so each
+    /// difference lands in its own section.
+    fn mixed_rows() -> Vec<DiffRow> {
+        vec![
+            row(Some(1), Some(1), RowStatus::Same, false),
+            row(Some(2), Some(2), RowStatus::Changed, false),
+            row(Some(3), Some(3), RowStatus::Same, false),
+            row(Some(4), None, RowStatus::Deleted, false),
+            row(Some(5), Some(5), RowStatus::Same, false),
+            row(None, Some(6), RowStatus::Inserted, false),
+            row(Some(7), Some(7), RowStatus::Same, false),
+        ]
+    }
+
+    #[test]
+    fn display_rows_drops_chunks_filtered_out() {
+        let rows = mixed_rows();
+        let sections = diff_sections(&rows);
+        // One section per difference: changed, deleted, inserted.
+        assert_eq!(sections.len(), 3);
+
+        // Identical chunks hidden: every context row drops, without a
+        // fold header standing in for it.
+        let (display, ..) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            None,
+            ChunkStatus::all().difference(ChunkStatus::EQUAL),
+        );
+        assert_eq!(
+            display,
+            vec![
+                DisplayRow::Line(1),
+                DisplayRow::Line(3),
+                DisplayRow::Line(5),
+            ]
+        );
+
+        // One-sided chunks hidden: both orphan sections drop entirely,
+        // so the collapsed headers that would stand for them vanish and
+        // section navigation only offers the changed section.
+        let collapsed = HashSet::from([0usize, 1usize, 2usize]);
+        let (display, _, section_display) = display_rows(
+            &rows,
+            &sections,
+            &collapsed,
+            None,
+            ChunkStatus::EQUAL | ChunkStatus::DIFFERENT,
+        );
+        assert_eq!(
+            display,
+            vec![
+                DisplayRow::Line(0),
+                DisplayRow::Filtered {
+                    section: 0,
+                    count: 1
+                },
+                DisplayRow::Line(2),
+                DisplayRow::Line(4),
+                DisplayRow::Line(6),
+            ]
+        );
+        assert_eq!(section_display[1], usize::MAX);
+        assert_eq!(section_display[2], usize::MAX);
+        assert_eq!(next_section_index(&section_display, Some(0)), Some(1));
+    }
+
+    #[test]
+    fn display_rows_filtering_composes_with_collapse_and_context_depth() {
+        // A collapsed section that mixes a changed and a deleted row,
+        // framed by context rows.
+        let rows = vec![
+            row(Some(1), Some(1), RowStatus::Same, false),
+            row(Some(2), Some(2), RowStatus::Changed, false),
+            row(Some(3), None, RowStatus::Deleted, false),
+            row(Some(4), Some(4), RowStatus::Same, false),
+        ];
+        let sections = diff_sections(&rows);
+        assert_eq!(sections.len(), 1);
+        let collapsed = HashSet::from([0usize]);
+
+        // A collapsed header counts the surviving rows only.
+        let (display, ..) = display_rows(
+            &rows,
+            &sections,
+            &collapsed,
+            None,
+            ChunkStatus::all().difference(ChunkStatus::LEFT_ONLY),
+        );
+        assert_eq!(
+            display,
+            vec![
+                DisplayRow::Line(0),
+                DisplayRow::Filtered {
+                    section: 0,
+                    count: 1
+                },
+                DisplayRow::Line(3),
+            ]
+        );
+
+        // A collapsed section whose rows are all filtered out drops
+        // together with its header.
+        let (display, _, section_display) = display_rows(
+            &rows,
+            &sections,
+            &collapsed,
+            None,
+            ChunkStatus::EQUAL,
+        );
+        assert_eq!(display, vec![DisplayRow::Line(0), DisplayRow::Line(3)]);
+        assert_eq!(section_display[0], usize::MAX);
+
+        // Hidden identical chunks leave nothing for the context fold to
+        // summarize, so no `Context` header appears.
+        let (display, ..) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            Some(0),
+            ChunkStatus::all().difference(ChunkStatus::EQUAL),
+        );
+        assert_eq!(display, vec![DisplayRow::Line(1), DisplayRow::Line(2)]);
+    }
+
+    #[test]
+    fn difference_navigation_skips_filtered_chunks() {
+        let rows = vec![
+            row(Some(1), Some(1), RowStatus::Same, false),
+            row(Some(2), Some(2), RowStatus::Changed, false),
+            row(Some(3), None, RowStatus::Deleted, false),
+        ];
+        let sections = diff_sections(&rows);
+        let (display, ..) = display_rows(
+            &rows,
+            &sections,
+            &HashSet::new(),
+            None,
+            ChunkStatus::all().difference(ChunkStatus::LEFT_ONLY),
+        );
+        // Walking the differences visits the changed row and wraps to it
+        // again; the hidden deleted row is never offered.
+        let first = next_difference_index(&display, &rows, 0).unwrap();
+        assert_eq!(display[first], DisplayRow::Line(1));
+        let next = next_difference_index(&display, &rows, first + 1).unwrap();
+        assert_eq!(next, first);
     }
 
     #[test]
@@ -6028,6 +6392,52 @@ mod tests {
 
                 // Restoring the full context rebuilds the row list.
                 s.set_context_depth(None, cx);
+                assert_eq!(s.display.len(), 6);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn chunk_filters_hide_rows_without_touching_the_model(
+        cx: &mut TestAppContext,
+    ) {
+        let session = cx.new(|cx| {
+            TextDiffSession::for_test(
+                "a\nb\nc\nd\ne\nf\n",
+                "a\nb\nc\nX\ne\nf\n",
+                cx,
+            )
+        });
+
+        cx.update(|cx| {
+            session.update(cx, |s, cx| {
+                assert_eq!(s.chunk_filters(), ChunkStatus::all());
+                assert_eq!(s.display.len(), 6);
+
+                // Sitting on a trailing context row: hiding the identical
+                // chunks drops every row but the difference, so the
+                // cursor clamps into the shrunken view.
+                s.select_display(5, cx);
+                s.toggle_chunk_filter(ChunkFilter::Equal, cx);
+                assert_eq!(s.display.to_vec(), vec![DisplayRow::Line(3)]);
+                assert_eq!(s.selected, Some(0));
+
+                // The model is untouched: hiding is a display-only
+                // operation, so the full diff stays available to the
+                // report, the merge, and any transfer.
+                assert_eq!(s.rows.len(), 6);
+                assert_eq!(s.info_stats().changes, 1);
+
+                // Hiding the changed group instead drops the difference
+                // and leaves the context.
+                s.toggle_chunk_filter(ChunkFilter::Equal, cx);
+                s.toggle_chunk_filter(ChunkFilter::Different, cx);
+                assert_eq!(s.display.len(), 5);
+                assert!(!s.display.contains(&DisplayRow::Line(3)));
+
+                // Show all restores the full list.
+                s.show_all_chunk_filters(cx);
+                assert_eq!(s.chunk_filters(), ChunkStatus::all());
                 assert_eq!(s.display.len(), 6);
             });
         });
