@@ -42,14 +42,16 @@ use cocomo_lib::{
 use ratatui_kit::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::{
+    cli::resolve_startup_side,
     error::{Result, TuiError},
     keys::{self, Cmd, dialog_choice, handle_session_key, navigate},
     menu::{self, MenuEntry, MenuState},
     session_store::session_to_config,
     state::{
-        APP_STATE, AppState, DirView, NamePattern, SessionAction,
-        SessionContent, SessionMode, SessionView, SettingItem, StatusFilter,
-        TextRules, TextSource, TransferChoice, TransferMenuState,
+        APP_STATE, AppState, DirView, NamePattern, NewSessionDraft,
+        NewSessionFocus, SessionAction, SessionContent, SessionMode,
+        SessionView, SettingItem, StatusFilter, TextRules, TextSource,
+        TransferChoice, TransferMenuState,
     },
 };
 
@@ -216,6 +218,34 @@ async fn run_text_comparison(
     right: Endpoint,
 ) -> Result<SessionView> {
     open_text_session(left, right, TextRules::default()).await
+}
+
+/// Resolve and validate the two endpoints typed into the new-comparison
+/// prompt.
+///
+/// Each side goes through the same parsing and resolution as
+/// [`Cli::startup`](crate::cli::Cli::startup) — local paths canonicalize,
+/// remote URLs resolve through the shared resolver chain — backed by a
+/// [`NullPrompter`]: once the UI is up, credentials must come from a
+/// profile or the keychain, never from a terminal prompt. Both endpoints
+/// must exist, and the pair must be two directories (opened as a folder
+/// comparison, returned as `true`) or two files (opened as a text diff,
+/// returned as `false`); a mixed pair fails.
+async fn resolve_new_session_pair(
+    left: &str,
+    right: &str,
+) -> Result<(Endpoint, Endpoint, bool)> {
+    let left = resolve_startup_side(left, None, &NullPrompter).await?;
+    let right = resolve_startup_side(right, None, &NullPrompter).await?;
+    let left_meta = left.fs().metadata_path(left.path()).await?;
+    let right_meta = right.fs().metadata_path(right.path()).await?;
+    if left_meta.is_dir && right_meta.is_dir {
+        return Ok((left, right, true));
+    }
+    if left_meta.is_file() && right_meta.is_file() {
+        return Ok((left, right, false));
+    }
+    Err(TuiError::InvalidPair)
 }
 
 /// Plan a sync operation (dry-run) for the given endpoints.
@@ -1417,6 +1447,151 @@ pub(crate) fn dispatch_browser_key(key: KeyEvent) -> bool {
     }
 }
 
+/// Handle a key press on the welcome screen.
+///
+/// The welcome screen owns only `n` (open the new-comparison prompt); any
+/// other key stays unclaimed, so the shell's global bindings (`q`, the
+/// menu accelerators) keep working. Like [`dispatch_browser_key`] this is
+/// app-level, because the welcome screen has no session to carry a mode.
+pub(crate) fn dispatch_welcome_key(key: KeyEvent) -> bool {
+    let Some(cmd) = keys::lookup(keys::KeyScope::Welcome, key) else {
+        return false;
+    };
+    match cmd {
+        Cmd::StartNewSession => {
+            open_new_session();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Open the new-comparison prompt.
+///
+/// App-level, like the session browser: the prompt works on the welcome
+/// screen, where no session could carry it. Any open session modal is
+/// dropped first, so the prompt never coexists with another modal.
+pub(crate) fn open_new_session() {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(session) = app.active_mut()
+        && !matches!(session.ui.mode, SessionMode::Normal)
+    {
+        session.ui.mode = SessionMode::Normal;
+    }
+    app.new_session = Some(NewSessionDraft::default());
+}
+
+/// Route a key to the open new-comparison prompt.
+///
+/// The prompt's exclusive input layer dispatches every key here while it
+/// is open (mirroring [`dispatch_save_key`]): `Esc` closes, `Tab` switches
+/// the focused buffer, `Enter` submits, and every other key edits the
+/// focused buffer. Returns `true` when the prompt consumed the key; `false`
+/// lets the key fall through to lower layers.
+pub(crate) fn dispatch_new_session_key(key: KeyEvent) -> bool {
+    let submit = {
+        let state = APP_STATE.state();
+        let mut app = state.write();
+        let Some(draft) = app.new_session.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                app.new_session = None;
+                None
+            }
+            KeyCode::Tab => {
+                draft.focus = draft.focus.other();
+                None
+            }
+            KeyCode::Enter => Some(()),
+            _ => {
+                // Editing keys go to the focused buffer; anything the
+                // editor does not claim stays unclaimed.
+                return keys::edit_new_session(draft, key);
+            }
+        }
+    };
+    // `submit_new_session` takes the state lock itself, so run it after the
+    // guard above is dropped.
+    match submit {
+        Some(()) => {
+            submit_new_session();
+            true
+        }
+        None => true,
+    }
+}
+
+/// Submit the new-comparison prompt: resolve and validate both endpoints,
+/// then open the session through the same [`SessionAction::OpenDir`] /
+/// [`SessionAction::OpenFile`] actions the session views dispatch.
+///
+/// The prompt stays open while the endpoints resolve, so a failure (an
+/// unparsable URL, a missing path, a mixed pair) is reported through the
+/// global error surface and leaves the typed buffers ready for a
+/// correction. `Enter` while a resolution is still in flight is ignored, so
+/// a double press cannot open two sessions.
+pub(crate) fn submit_new_session() {
+    // Snapshot the typed buffers and mark the draft as resolving under a
+    // single write lock.
+    let (left, right) = {
+        let state = APP_STATE.state();
+        let mut app = state.write();
+        let Some(draft) = app.new_session.as_mut() else {
+            return;
+        };
+        if draft.resolving {
+            return;
+        }
+        let left = draft.left.trim().to_string();
+        let right = draft.right.trim().to_string();
+        if left.is_empty() || right.is_empty() {
+            // Both sides are required, exactly as the CLI positionals are.
+            drop(app);
+            report_error("A comparison needs a path or URL on both sides.");
+            return;
+        }
+        draft.resolving = true;
+        (left, right)
+    };
+    // Resolution and validation run outside any lock; only once the pair
+    // validated does the prompt close and the comparison open.
+    tokio::spawn(async move {
+        let action = match resolve_new_session_pair(&left, &right).await {
+            Ok((left, right, true)) => SessionAction::OpenDir { left, right },
+            Ok((left, right, false)) => {
+                SessionAction::OpenFile { left, right }
+            }
+            Err(e) => {
+                // The prompt stays open for a correction: clear the
+                // resolving flag and surface the failure. An `Esc` during
+                // the resolution may have closed it already.
+                let state = APP_STATE.state();
+                let mut app = state.write();
+                if let Some(draft) = app.new_session.as_mut() {
+                    draft.resolving = false;
+                }
+                drop(app);
+                report_error(format!("Cannot open comparison: {e}"));
+                return;
+            }
+        };
+        // Close the prompt unless an `Esc` during the resolution cancelled
+        // the request; the write guard is dropped before
+        // `process_session_action` takes the lock again.
+        let cancelled = {
+            let state = APP_STATE.state();
+            let mut app = state.write();
+            app.new_session.take().is_none()
+        };
+        if !cancelled {
+            process_session_action(action);
+        }
+    });
+}
+
 /// Handle a key press for the open settings modal.
 pub(crate) fn dispatch_settings_key(key: KeyEvent) -> bool {
     dispatch_key(|s| matches!(s.ui.mode, SessionMode::Settings), key)
@@ -2131,6 +2306,14 @@ pub(crate) fn confirm_menu_item() -> MenuOutcome {
                     // active session, so it runs on the welcome screen
                     // too.
                     SessionAction::OpenSessionBrowser
+                } else if cmd == Cmd::StartNewSession {
+                    // App-level command: the prompt works without an
+                    // active session, so it runs on the welcome screen
+                    // too. Drop the guard first; the opener takes the
+                    // state lock itself.
+                    drop(app);
+                    open_new_session();
+                    return MenuOutcome::Handled;
                 } else if cmd == Cmd::CloseAllSessions {
                     // App-level command: close every tab and land on the
                     // welcome screen. Deliberately not a quit and not
@@ -2176,6 +2359,21 @@ pub(crate) fn paste_into_mode(text: &str) -> bool {
     };
     let state = APP_STATE.state();
     let mut app = state.write();
+    // The new-comparison prompt is app-level (it works on the welcome
+    // screen, where no session exists); paste into its focused buffer.
+    if let Some(draft) = app.new_session.as_mut() {
+        let (buf, cursor) = match draft.focus {
+            NewSessionFocus::Left => (&mut draft.left, &mut draft.left_cursor),
+            NewSessionFocus::Right => {
+                (&mut draft.right, &mut draft.right_cursor)
+            }
+        };
+        // The whole buffer is replaced, so the caret lands at the end of
+        // the new text (same rule as the session save name).
+        *cursor = value.chars().count();
+        *buf = value;
+        return true;
+    }
     let Some(session) = app.active_mut() else {
         return false;
     };
@@ -3331,8 +3529,9 @@ mod tests {
     async fn confirm_menu_item_opens_the_browser_without_a_session() {
         APP_STATE.set(AppState::new());
         open_menu(menu_index("Session"));
-        // "Open…" is the first Session item, so the fresh highlight
-        // already sits on it.
+        // "New comparison…" is the first Session item; "Open…" follows,
+        // so move the fresh highlight down by one.
+        move_menu_item(1);
         assert_eq!(confirm_menu_item(), MenuOutcome::Handled);
         let state = APP_STATE.state();
         let app = state.read();
@@ -3340,6 +3539,27 @@ mod tests {
         // The browser opened at app level, still empty while the listing
         // task is in flight.
         assert_eq!(app.session_browser, Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn confirm_menu_item_opens_the_new_session_prompt_without_a_session()
+    {
+        APP_STATE.set(AppState::new());
+        open_menu(menu_index("Session"));
+        // "New comparison…" is the first Session item, so the fresh
+        // highlight already sits on it.
+        assert_eq!(confirm_menu_item(), MenuOutcome::Handled);
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert_eq!(app.menu, None);
+        // The prompt opened at app level with empty buffers.
+        let draft = app
+            .new_session
+            .as_ref()
+            .expect("the prompt must open from the welcome screen");
+        assert!(draft.left.is_empty());
+        assert!(draft.right.is_empty());
+        assert!(!draft.resolving);
     }
 
     #[test]
@@ -3458,6 +3678,345 @@ mod tests {
         ));
         // With the prompt closed, keys fall through to lower layers.
         assert!(!dispatch_save_key(save_key(KeyCode::Char('x'))));
+    }
+
+    /// A press with no modifiers, for the welcome screen and the
+    /// new-comparison prompt.
+    fn new_session_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Wait until the new-session task settled: either a session was
+    /// added or an error was reported.
+    async fn wait_for_new_session_outcome() {
+        for _ in 0..500 {
+            let state = APP_STATE.state();
+            let app = state.read();
+            if !app.sessions.is_empty() || app.error_message.is_some() {
+                return;
+            }
+            drop(app);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the new-session task did not finish in time");
+    }
+
+    #[test]
+    fn dispatch_welcome_key_opens_the_prompt_on_n_only() {
+        APP_STATE.set(AppState::new());
+        // Any other key stays unclaimed, so the shell's global bindings
+        // keep working.
+        assert!(!dispatch_welcome_key(new_session_key(KeyCode::Char('q'))));
+        assert!(APP_STATE.state().read().new_session.is_none());
+        // `n` opens the app-level prompt.
+        assert!(dispatch_welcome_key(new_session_key(KeyCode::Char('n'))));
+        assert!(APP_STATE.state().read().new_session.is_some());
+    }
+
+    #[test]
+    fn open_new_session_drops_an_open_session_modal() {
+        // The prompt never coexists with a session modal (mirroring the
+        // session browser's open path).
+        let mut app = dir_app_state();
+        app.active_mut().unwrap().ui.mode = SessionMode::Settings;
+        APP_STATE.set(app);
+        open_new_session();
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert!(matches!(app.active().unwrap().ui.mode, SessionMode::Normal));
+        assert!(app.new_session.is_some());
+    }
+
+    #[test]
+    fn dispatch_new_session_key_edits_switches_focus_and_cancels() {
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft::default());
+        APP_STATE.set(app);
+        // Editing keys land in the focused (left) buffer.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Char(
+            'a'
+        ))));
+        // Tab switches to the right buffer; the left buffer is kept.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Tab)));
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Char(
+            'b'
+        ))));
+        {
+            let state = APP_STATE.state();
+            let app = state.read();
+            let draft = app.new_session.as_ref().unwrap();
+            assert_eq!(draft.left, "a");
+            assert_eq!(draft.right, "b");
+            assert_eq!(draft.focus, NewSessionFocus::Right);
+        }
+        // Esc closes the prompt.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Esc)));
+        assert!(APP_STATE.state().read().new_session.is_none());
+        // With the prompt closed, keys are unclaimed.
+        assert!(!dispatch_new_session_key(new_session_key(KeyCode::Char(
+            'x'
+        ))));
+    }
+
+    #[test]
+    fn submit_new_session_rejects_empty_sides() {
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft::default());
+        APP_STATE.set(app);
+        submit_new_session();
+        let state = APP_STATE.state();
+        let app = state.read();
+        // The error surfaces and the prompt stays open for a correction.
+        assert_eq!(
+            app.error_message.as_deref(),
+            Some("A comparison needs a path or URL on both sides.")
+        );
+        assert!(app.new_session.is_some());
+        assert!(!app.new_session.as_ref().unwrap().resolving);
+    }
+
+    #[tokio::test]
+    async fn submit_new_session_opens_a_dir_session_for_two_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: left.to_str().unwrap().to_string(),
+            right: right.to_str().unwrap().to_string(),
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        submit_new_session();
+        wait_for_new_session_outcome().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        // On success the prompt closes and a dir session is added, with
+        // canonicalized local paths just like the startup path.
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert!(app.new_session.is_none());
+        assert_eq!(app.sessions.len(), 1);
+        let session = &app.sessions[0];
+        assert!(session.content.is_dir());
+        assert_eq!(
+            session.core.left.path(),
+            left.canonicalize().unwrap().as_path()
+        );
+        assert_eq!(
+            session.core.right.path(),
+            right.canonicalize().unwrap().as_path()
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_new_session_opens_a_text_session_for_two_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        fs_err::write(&left, "alpha\n").unwrap();
+        fs_err::write(&right, "beta\n").unwrap();
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: left.to_str().unwrap().to_string(),
+            right: right.to_str().unwrap().to_string(),
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        submit_new_session();
+        wait_for_new_session_outcome().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert!(app.new_session.is_none());
+        assert_eq!(app.sessions.len(), 1);
+        // A file pair opens the text-diff view, as Enter on a file row
+        // does.
+        assert!(app.sessions[0].content.is_text());
+    }
+
+    #[tokio::test]
+    async fn submit_new_session_reports_a_mixed_pair_and_keeps_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("sub");
+        let file = dir.path().join("file.txt");
+        fs_err::create_dir_all(&subdir).unwrap();
+        fs_err::write(&file, "x").unwrap();
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: subdir.to_str().unwrap().to_string(),
+            right: file.to_str().unwrap().to_string(),
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        submit_new_session();
+        wait_for_new_session_outcome().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        let err = app
+            .error_message
+            .as_ref()
+            .expect("a mixed pair must report");
+        assert!(err.contains("Cannot open comparison"), "{err}");
+        assert!(err.contains("Both paths must be directories"), "{err}");
+        assert!(app.sessions.is_empty());
+        // The prompt stays open for a correction, ready for a retry.
+        let draft = app.new_session.as_ref().expect("the prompt must stay");
+        assert!(!draft.resolving);
+    }
+
+    #[tokio::test]
+    async fn submit_new_session_reports_a_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&right).unwrap();
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: "/definitely-not-here".to_string(),
+            right: right.to_str().unwrap().to_string(),
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        submit_new_session();
+        wait_for_new_session_outcome().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        let err = app
+            .error_message
+            .as_ref()
+            .expect("a missing path must report");
+        assert!(
+            err.contains("definitely-not-here"),
+            "the error must name the offending path: {err}"
+        );
+        assert!(app.sessions.is_empty());
+        assert!(app.new_session.is_some());
+    }
+
+    #[tokio::test]
+    async fn submit_new_session_ignores_a_press_while_resolving() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: left.to_str().unwrap().to_string(),
+            right: right.to_str().unwrap().to_string(),
+            // A resolution is already in flight.
+            resolving: true,
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        submit_new_session();
+        // The second press must not spawn anything: give a buggy spawn
+        // time to finish and assert no session nor error appeared.
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let state = APP_STATE.state();
+            let app = state.read();
+            assert!(app.sessions.is_empty());
+            assert!(app.error_message.is_none());
+            assert!(app.new_session.as_ref().unwrap().resolving);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_new_session_pair_validates_the_pair_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+        // Two directories: a dir session, with canonicalized paths.
+        let (l, r, is_dir) = resolve_new_session_pair(
+            left.to_str().unwrap(),
+            right.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(is_dir);
+        assert_eq!(l.path(), left.canonicalize().unwrap().as_path());
+        assert_eq!(r.path(), right.canonicalize().unwrap().as_path());
+
+        // Two files: a text session.
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs_err::write(&a, "a").unwrap();
+        fs_err::write(&b, "b").unwrap();
+        let (_, _, is_dir) =
+            resolve_new_session_pair(a.to_str().unwrap(), b.to_str().unwrap())
+                .await
+                .unwrap();
+        assert!(!is_dir);
+
+        // A mixed pair is rejected.
+        let err = resolve_new_session_pair(
+            left.to_str().unwrap(),
+            a.to_str().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TuiError::InvalidPair));
+    }
+
+    #[tokio::test]
+    async fn resolve_new_session_pair_rejects_bad_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&right).unwrap();
+
+        // A missing path is named in the error.
+        let err = resolve_new_session_pair(
+            "/definitely-not-here",
+            right.to_str().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("definitely-not-here"),
+            "the error must name the offending path: {err}"
+        );
+
+        // An unsupported scheme is named in the error.
+        let err = resolve_new_session_pair(
+            "gopher://host.example/pub",
+            right.to_str().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported URL scheme"),
+            "the error must name the offending scheme: {err}"
+        );
+    }
+
+    #[test]
+    fn paste_fills_the_new_session_prompt_focused_buffer() {
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft::default());
+        APP_STATE.set(app);
+        // The prompt is app-level, so a paste reaches it on the welcome
+        // screen where no session exists.
+        assert!(paste_into_mode("/pasted/path"));
+        {
+            let state = APP_STATE.state();
+            let app = state.read();
+            let draft = app.new_session.as_ref().unwrap();
+            assert_eq!(draft.left, "/pasted/path");
+            assert_eq!(draft.left_cursor, "/pasted/path".chars().count());
+        }
+        // Tab moves the focus, and the next paste lands in the right
+        // buffer instead.
+        dispatch_new_session_key(new_session_key(KeyCode::Tab));
+        assert!(paste_into_mode("ftp://host/pub"));
+        let state = APP_STATE.state();
+        let app = state.read();
+        let draft = app.new_session.as_ref().unwrap();
+        assert_eq!(draft.left, "/pasted/path");
+        assert_eq!(draft.right, "ftp://host/pub");
     }
 
     #[test]

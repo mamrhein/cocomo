@@ -1694,6 +1694,50 @@ impl SessionView {
     }
 }
 
+/// Which endpoint buffer of the new-comparison prompt owns the keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewSessionFocus {
+    /// The left endpoint buffer.
+    #[default]
+    Left,
+    /// The right endpoint buffer.
+    Right,
+}
+
+impl NewSessionFocus {
+    /// The other buffer; `Tab` switches between the two.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// The open new-comparison prompt's draft: the two endpoint buffers.
+///
+/// Modeled on [`SessionMode::SaveSession`]: each buffer carries its own
+/// cursor position (character index), and [`Self::focus`] decides which
+/// buffer the editing keys address. Like [`AppState::session_browser`]
+/// the prompt lives at app level, so it works on the welcome screen,
+/// where no session could carry it.
+#[derive(Clone, Debug, Default)]
+pub struct NewSessionDraft {
+    /// Left endpoint buffer (a path or URL).
+    pub left: String,
+    /// Cursor position (character index) within `left`.
+    pub left_cursor: usize,
+    /// Right endpoint buffer (a path or URL).
+    pub right: String,
+    /// Cursor position (character index) within `right`.
+    pub right_cursor: usize,
+    /// Which buffer owns the editing keys.
+    pub focus: NewSessionFocus,
+    /// Whether a submission is still resolving. `Enter` is ignored while
+    /// this is set, so a double press cannot open two sessions.
+    pub resolving: bool,
+}
+
 /// Top-level application state.
 ///
 /// Manages multiple [`SessionView`] instances as tabs and tracks which tab
@@ -1719,6 +1763,13 @@ pub struct AppState {
     /// The browser lives at app level (not in a session mode) so it works
     /// on the welcome screen, where no session could carry it.
     pub session_browser: Option<Vec<String>>,
+    /// The open new-comparison prompt.
+    ///
+    /// `None` means the prompt is closed; `Some` holds the two endpoint
+    /// buffers being typed. Like [`AppState::session_browser`] it lives at
+    /// app level (not in a session mode) so it works on the welcome
+    /// screen, where no session could carry it.
+    pub new_session: Option<NewSessionDraft>,
     /// Whether the bottom help bar is shown.
     ///
     /// Hidden by default so the main view area gets the row; toggled with
@@ -1792,6 +1843,7 @@ impl AppState {
             active_tab: 0,
             menu: None,
             session_browser: None,
+            new_session: None,
             show_help: false,
             show_shortcuts: false,
             error_message: None,
@@ -2136,6 +2188,26 @@ mod tests {
             }
             .is_editing()
         );
+    }
+
+    #[test]
+    fn new_session_focus_toggles_between_the_buffers() {
+        // `Tab` switches between the two endpoint buffers; the toggle is
+        // its own inverse.
+        assert_eq!(NewSessionFocus::Left.other(), NewSessionFocus::Right);
+        assert_eq!(NewSessionFocus::Right.other(), NewSessionFocus::Left);
+        assert_eq!(NewSessionFocus::default(), NewSessionFocus::Left);
+    }
+
+    #[test]
+    fn the_new_session_prompt_starts_closed_with_empty_buffers() {
+        let app = AppState::new();
+        assert!(app.new_session.is_none());
+        let draft = NewSessionDraft::default();
+        assert!(draft.left.is_empty());
+        assert!(draft.right.is_empty());
+        assert_eq!(draft.focus, NewSessionFocus::Left);
+        assert!(!draft.resolving);
     }
 
     #[test]

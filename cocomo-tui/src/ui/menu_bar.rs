@@ -658,30 +658,31 @@ mod tests {
             1,
         );
         let cell = |x: u16, y: u16| buf[(rect.x + x, rect.y + y)].style();
-        // The first row is available on the welcome screen, so it is lit
-        // and carries no pointer.
-        assert_eq!(buf[(rect.x + 3, rect.y + 1)].symbol(), "O");
+        // The first row ("New comparison…") is available on the welcome
+        // screen, so it is lit and carries no pointer.
+        assert_eq!(buf[(rect.x + 3, rect.y + 1)].symbol(), "N");
         assert_ne!(cell(3, 1).fg, Some(cocomo_palette().fg_dim));
         assert_ne!(cell(1, 1).bg, Some(cocomo_palette().selection));
-        // The current row carries the pointer and the highlight style.
+        // The current row ("Open…", the second entry) carries the pointer
+        // and the highlight style.
         assert_eq!(buf[(rect.x + 1, rect.y + 2)].symbol(), "\u{25b8}");
         assert_eq!(cell(3, 2).bg, Some(cocomo_palette().selection));
-        assert_eq!(buf[(rect.x + 3, rect.y + 2)].symbol(), "S");
-        // The "Swap sides" row (sixth entry) needs a session, so it is
+        assert_eq!(buf[(rect.x + 3, rect.y + 2)].symbol(), "O");
+        // The "Swap sides" row (seventh entry) needs a session, so it is
         // dimmed on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 6)].symbol(), "S");
-        assert_eq!(cell(3, 6).fg, Some(cocomo_palette().fg_dim));
-        // The "Reload" row (seventh entry) also needs a session.
-        assert_eq!(buf[(rect.x + 3, rect.y + 7)].symbol(), "R");
+        assert_eq!(buf[(rect.x + 3, rect.y + 7)].symbol(), "S");
         assert_eq!(cell(3, 7).fg, Some(cocomo_palette().fg_dim));
-        // The "Go up" row (eighth entry) is directory-only and dimmed
-        // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 8)].symbol(), "G");
+        // The "Reload" row (eighth entry) also needs a session.
+        assert_eq!(buf[(rect.x + 3, rect.y + 8)].symbol(), "R");
         assert_eq!(cell(3, 8).fg, Some(cocomo_palette().fg_dim));
-        // The "Report…" row (tenth entry) is directory-only and dimmed
+        // The "Go up" row (ninth entry) is directory-only and dimmed
         // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 10)].symbol(), "R");
-        assert_eq!(cell(3, 10).fg, Some(cocomo_palette().fg_dim));
+        assert_eq!(buf[(rect.x + 3, rect.y + 9)].symbol(), "G");
+        assert_eq!(cell(3, 9).fg, Some(cocomo_palette().fg_dim));
+        // The "Report…" row (eleventh entry) is directory-only and dimmed
+        // on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 11)].symbol(), "R");
+        assert_eq!(cell(3, 11).fg, Some(cocomo_palette().fg_dim));
         // The box is drawn closed on the right, i.e. it is wide enough for
         // its longest label.
         assert_eq!(
@@ -696,8 +697,8 @@ mod tests {
             .iter()
             .find(|m| m.title == "Session")
             .expect("Session menu");
-        // The first item is keyboard-bound (`O`), so its hint must carry
-        // the color-free underline cue like every other key code.
+        // The first keyboard-bound item ("Open…", bound to `O`) must
+        // carry the color-free underline cue like every other key code.
         let entry = def
             .entries
             .iter()

@@ -46,10 +46,10 @@ use ratatui_kit::{
 use crate::{
     diff_model::diff_group_starts,
     state::{
-        FilterDraft, FilterFocus, FilterRow, NamePattern, ReportDraft,
-        ReportFocus, ReportSelection, SessionAction, SessionContent,
-        SessionMode, SessionView, StatusFilter, TransferChoice, TransferOp,
-        transferable_sides,
+        FilterDraft, FilterFocus, FilterRow, NamePattern, NewSessionDraft,
+        NewSessionFocus, ReportDraft, ReportFocus, ReportSelection,
+        SessionAction, SessionContent, SessionMode, SessionView, StatusFilter,
+        TransferChoice, TransferOp, transferable_sides,
     },
 };
 
@@ -65,6 +65,10 @@ const ALT: KeyModifiers = KeyModifiers::ALT;
 pub enum KeyScope {
     /// The App shell: tab management, menu navigation, quit.
     Global,
+    /// The welcome screen (no active session). `n` opens the
+    /// new-comparison prompt; every other key falls through to the
+    /// shell's global bindings.
+    Welcome,
     /// A directory-comparison session in normal mode.
     DirNormal,
     /// A text-comparison session in normal mode.
@@ -90,6 +94,10 @@ pub enum KeyScope {
     /// The session browser modal is open. `j`/`k`/`Enter` are owned by its
     /// `OptionList` child and deliberately not listed.
     SessionBrowser,
+    /// The new-comparison prompt is open. `Tab` switches the focused
+    /// buffer; the editing keys belong to the focused `Input` and are
+    /// deliberately not listed.
+    NewSession,
     /// The settings modal is open. `Enter` toggles the highlighted entry
     /// through its `OptionList` child and is deliberately not listed.
     Settings,
@@ -122,6 +130,9 @@ pub enum Cmd {
     /// Close every open tab, landing on the welcome screen (menu-only;
     /// never bound to a key, and explicitly not a quit).
     CloseAllSessions,
+    /// Open the new-comparison prompt (`n` on the welcome screen; Session
+    /// menu). App-level: the prompt works without an active session.
+    StartNewSession,
     /// Save every open session as the persisted workspace (`W`).
     SaveWorkspace,
     /// Replace the open tabs with the persisted workspace (`Ctrl+R`).
@@ -263,7 +274,8 @@ pub enum Cmd {
     PanelClose,
     /// Move a modal panel's focus to the next section (`Tab`).
     PanelFocusNext,
-    /// Apply the filter panel draft (`Enter`).
+    /// Apply the open panel's draft (`Enter`; filter panel and
+    /// new-comparison prompt).
     PanelApply,
     /// Toggle the selected checkbox of the filter panel's "Show items:"
     /// list (`Space`).
@@ -773,6 +785,29 @@ const KEYMAP: &[KeyBinding] = &[
         cmd: Cmd::SessionNew,
         help: None,
     },
+    // -- New-comparison prompt (its own input layer; the focused `Input`
+    //    owns the editing keys, so only the prompt-level keys are listed). --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::NewSession,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Tab,
+        modifiers: NONE,
+        scope: KeyScope::NewSession,
+        cmd: Cmd::PanelFocusNext,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Enter,
+        modifiers: NONE,
+        scope: KeyScope::NewSession,
+        cmd: Cmd::PanelApply,
+        help: None,
+    },
     // -- Settings modal. --
     KeyBinding {
         key: KeyCode::Esc,
@@ -965,6 +1000,17 @@ const KEYMAP: &[KeyBinding] = &[
         modifiers: NONE,
         scope: KeyScope::Editing,
         cmd: Cmd::CancelEdit,
+        help: None,
+    },
+    // -- Welcome screen (no active session). --
+    KeyBinding {
+        key: KeyCode::Char('n'),
+        modifiers: NONE,
+        scope: KeyScope::Welcome,
+        cmd: Cmd::StartNewSession,
+        // Unlabelled: the welcome screen's own hint line documents `n`,
+        // and a help label would surface it on menu rows and the shortcut
+        // overlay, where the session views do not bind it.
         help: None,
     },
     // -- App shell. --
@@ -1512,11 +1558,14 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         }
         // Global and menu commands are dispatched by the App shell, never
         // here. `SessionNew` is owned by the app-level session browser
-        // (`controller::dispatch_browser_key`), `CloseAllSessions`, the
-        // workspace commands and the copy-default toggles by the
-        // controller's menu confirmation (`confirm_menu_item`).
+        // (`controller::dispatch_browser_key`), `StartNewSession` by the
+        // app-level new-comparison prompt and welcome screen, and
+        // `CloseAllSessions`, the workspace commands and the copy-default
+        // toggles by the controller's menu confirmation
+        // (`confirm_menu_item`).
         Cmd::CloseTab
         | Cmd::CloseAllSessions
+        | Cmd::StartNewSession
         | Cmd::SaveWorkspace
         | Cmd::RestoreWorkspace
         | Cmd::SessionNew
@@ -2072,7 +2121,7 @@ fn edit_text(value: &mut String, cursor: &mut usize, key: KeyEvent) -> bool {
     true
 }
 
-/// Forward an editing key to the active session's save-name buffer.
+/// Forward an editing key to the save-name buffer.
 ///
 /// The save prompt's exclusive input layer dispatches every non-command
 /// key here, so the prompt is editable from its first frame (the focus
@@ -2086,6 +2135,22 @@ pub(crate) fn edit_save_name(
         return false;
     };
     edit_text(name, cursor, key)
+}
+
+/// Forward an editing key to the new-comparison prompt's focused buffer.
+///
+/// The prompt's exclusive input layer dispatches every non-command key
+/// here, mirroring [`edit_save_name`]. Returns `true` when the key edited
+/// the focused buffer.
+pub(crate) fn edit_new_session(
+    draft: &mut NewSessionDraft,
+    key: KeyEvent,
+) -> bool {
+    let (value, cursor) = match draft.focus {
+        NewSessionFocus::Left => (&mut draft.left, &mut draft.left_cursor),
+        NewSessionFocus::Right => (&mut draft.right, &mut draft.right_cursor),
+    };
+    edit_text(value, cursor, key)
 }
 
 #[cfg(test)]
@@ -2555,6 +2620,73 @@ mod tests {
                 "key {code:?}",
             );
         }
+    }
+
+    #[test]
+    fn welcome_scope_owns_the_new_comparison_key() {
+        // `n` opens the new-comparison prompt on the welcome screen...
+        assert_eq!(
+            lookup(KeyScope::Welcome, key(KeyCode::Char('n'))),
+            Some(Cmd::StartNewSession)
+        );
+        // ...and nothing else: every other key falls through to the
+        // shell's global bindings.
+        assert!(lookup(KeyScope::Welcome, key(KeyCode::Char('q'))).is_none());
+        assert!(lookup(KeyScope::Welcome, key(KeyCode::Char('j'))).is_none());
+        // The session views bind `n` to diff navigation instead, but the
+        // scopes never meet at runtime: the welcome handler only exists
+        // while no session is open.
+        assert_eq!(
+            lookup(KeyScope::DirNormal, key(KeyCode::Char('n'))),
+            Some(Cmd::NextDiff)
+        );
+        assert_eq!(
+            lookup(KeyScope::TextNormal, key(KeyCode::Char('n'))),
+            Some(Cmd::NextDiff)
+        );
+    }
+
+    #[test]
+    fn new_session_scope_owns_submit_focus_and_cancel() {
+        assert_eq!(
+            lookup(KeyScope::NewSession, key(KeyCode::Esc)),
+            Some(Cmd::PanelClose)
+        );
+        assert_eq!(
+            lookup(KeyScope::NewSession, key(KeyCode::Tab)),
+            Some(Cmd::PanelFocusNext)
+        );
+        assert_eq!(
+            lookup(KeyScope::NewSession, key(KeyCode::Enter)),
+            Some(Cmd::PanelApply)
+        );
+        // Editing keys belong to the focused `Input`, not this scope.
+        assert!(
+            lookup(KeyScope::NewSession, key(KeyCode::Char('x'))).is_none()
+        );
+    }
+
+    #[test]
+    fn edit_new_session_targets_the_focused_buffer() {
+        let mut draft = NewSessionDraft::default();
+        // The left buffer has focus by default...
+        assert!(edit_new_session(&mut draft, key(KeyCode::Char('a'))));
+        assert_eq!(draft.left, "a");
+        assert_eq!(draft.left_cursor, 1);
+        assert!(draft.right.is_empty());
+        // ...until Tab moves the focus to the right buffer.
+        draft.focus = NewSessionFocus::Right;
+        assert!(edit_new_session(&mut draft, key(KeyCode::Char('b'))));
+        assert_eq!(draft.right, "b");
+        assert_eq!(draft.right_cursor, 1);
+        assert_eq!(draft.left, "a");
+        // Backspace edits the focused buffer too.
+        assert!(edit_new_session(&mut draft, key(KeyCode::Backspace)));
+        assert_eq!(draft.right, "");
+        // Keys the editor does not claim leave the buffer untouched and
+        // report unclaimed.
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Down)));
+        assert_eq!(draft.right, "");
     }
 
     #[test]

@@ -208,7 +208,10 @@ fn checkbox_line(
 }
 
 /// A section label with a `>` pointer while the section has focus.
-fn focus_line(
+///
+/// Shared with the new-comparison prompt (`ui::new_session`), which marks
+/// its focused endpoint buffer the same way.
+pub(super) fn focus_line(
     label: &'static str,
     focused: bool,
     theme: &CocomoTheme,

@@ -10,6 +10,7 @@
 //! Welcome screen rendered when no sessions are open.
 
 use ratatui_kit::{
+    crossterm::event::{Event, KeyEventKind},
     prelude::*,
     ratatui::{
         layout::{Constraint, Direction, Flex},
@@ -18,26 +19,54 @@ use ratatui_kit::{
     },
 };
 
-use super::theme::CocomoTheme;
+use super::{frame::hint_line, theme::CocomoTheme};
+use crate::controller::dispatch_welcome_key;
 
 /// Welcome screen rendered when no sessions are open.
 ///
-/// Displays the application name, a short description, and usage hints using
-/// ratatui-kit layout components (`Center`, `Border`, `Text`) instead of
-/// legacy Frame-based rendering.
+/// Displays the application name, a short description, and the entry
+/// points for starting work: `n` opens the new-comparison prompt, the
+/// Session menu opens saved sessions. Uses ratatui-kit layout components
+/// (`Center`, `Border`, `Text`) instead of legacy Frame-based rendering.
 #[component]
-pub(super) fn WelcomeScreen(hooks: Hooks) -> impl Into<AnyElement<'static>> {
+pub(super) fn WelcomeScreen(
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_component_theme::<CocomoTheme>();
+
+    // The `n` entry point for the new-comparison prompt. The App shell's
+    // global handler runs first (parent before child in the same layer)
+    // and claims the global keys (`q`, the menu accelerators); every
+    // other key reaches this handler, which claims only the welcome
+    // scope's keys and lets the rest fall through.
+    hooks.use_event_handler(
+        EventScope::Current,
+        EventPriority::Normal,
+        move |event| {
+            let Event::Key(key) = event else {
+                return EventResult::Ignored;
+            };
+            if key.kind != KeyEventKind::Press {
+                return EventResult::Ignored;
+            }
+            if dispatch_welcome_key(key) {
+                EventResult::Consumed
+            } else {
+                EventResult::Ignored
+            }
+        },
+    );
+
     let title_line = Line::from("cocomo \u{2014} COmpare, COpy & MOve")
         .set_style(theme.brand)
         .centered();
     let hint_line_1 = Line::from(
-        "Provide a left and a right directory to start a comparison.",
+        "Provide a left and a right directory or URL to start a comparison.",
     )
     .set_style(theme.dim)
     .centered();
-    let hint_line_2 = Line::from("Press q to quit.")
-        .set_style(theme.dim)
+    let keys_line = hint_line(&[("n", "new comparison"), ("q", "quit")])
+        .style(theme.dim)
         .centered();
     let welcome_title =
         Line::from(" Welcome ").set_style(theme.title).centered();
@@ -53,7 +82,7 @@ pub(super) fn WelcomeScreen(hooks: Hooks) -> impl Into<AnyElement<'static>> {
             ) {
                 Text(text: title_line)
                 Text(text: hint_line_1)
-                Text(text: hint_line_2)
+                Text(text: keys_line)
             }
         }
     )

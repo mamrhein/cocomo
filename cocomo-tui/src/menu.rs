@@ -241,6 +241,11 @@ pub const MENUS: &[MenuDef] = &[
         accel: 's',
         views: MenuViews::ALL,
         entries: &[
+            item(
+                "New comparison\u{2026}",
+                Cmd::StartNewSession,
+                MenuViews::ALL,
+            ),
             item("Open\u{2026}", Cmd::OpenSessionBrowser, MenuViews::ALL),
             item("Save\u{2026}", Cmd::StartSaveSession, MenuViews::SESSION),
             MenuEntry::Separator,
@@ -867,10 +872,11 @@ mod tests {
             .iter()
             .find(|m| m.title == "Session")
             .expect("no Session menu");
-        // The open browser works from every view; the rest of the
-        // lifecycle tools need a session, and the report needs a folder
-        // session.
+        // The new-comparison prompt and the open browser work from every
+        // view; the rest of the lifecycle tools need a session, and the
+        // report needs a folder session.
         for cmd in [
+            Cmd::StartNewSession,
             Cmd::OpenSessionBrowser,
             Cmd::StartSaveSession,
             Cmd::OpenSettings,
@@ -958,6 +964,16 @@ mod tests {
                 Some(MenuView::Text),
                 &TransferMenuState::default()
             ));
+            assert!(
+                entry.available(None, &TransferMenuState::default()),
+                "{cmd:?} must also run from the welcome screen"
+            );
+        }
+        // The new-comparison prompt and the open browser are app-level:
+        // both also run from the welcome screen, where creating the first
+        // session is exactly what the user is there for.
+        for cmd in [Cmd::StartNewSession, Cmd::OpenSessionBrowser] {
+            let entry = leaf(sessions.entries, cmd);
             assert!(
                 entry.available(None, &TransferMenuState::default()),
                 "{cmd:?} must also run from the welcome screen"

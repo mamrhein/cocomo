@@ -24,8 +24,8 @@ use cocomo_lib::{
 use cocomo_tui::{
     keys::{Cmd, KeyScope, handle_session_key, lookup, run_menu_command},
     state::{
-        AppState, NamePattern, SessionAction, SessionMode, SessionView,
-        TextRules, TextSource,
+        AppState, NamePattern, NewSessionDraft, NewSessionFocus,
+        SessionAction, SessionMode, SessionView, TextRules, TextSource,
     },
 };
 use ratatui_kit::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -377,6 +377,49 @@ fn editing_scope_preempts_session_commands() {
     // Esc (Editing scope) cancels the mode.
     assert_eq!(press(&mut session, KeyCode::Esc), Some(SessionAction::None));
     assert_eq!(session.ui.mode, SessionMode::Normal);
+}
+
+#[test]
+fn welcome_and_prompt_keys_report_their_commands() {
+    // The welcome screen's `n` opens the new-comparison prompt...
+    assert_eq!(
+        lookup(KeyScope::Welcome, key(KeyCode::Char('n'))),
+        Some(Cmd::StartNewSession)
+    );
+    // ...and the prompt's own scope owns submit, focus, and cancel, so
+    // the controller can route the prompt's exclusive layer through the
+    // same keymap as every other panel.
+    assert_eq!(
+        lookup(KeyScope::NewSession, key(KeyCode::Enter)),
+        Some(Cmd::PanelApply)
+    );
+    assert_eq!(
+        lookup(KeyScope::NewSession, key(KeyCode::Tab)),
+        Some(Cmd::PanelFocusNext)
+    );
+    assert_eq!(
+        lookup(KeyScope::NewSession, key(KeyCode::Esc)),
+        Some(Cmd::PanelClose)
+    );
+}
+
+#[test]
+fn the_new_session_prompt_state_flows_through_app_state() {
+    // The prompt lives at app level (the welcome screen has no session),
+    // starts closed, and opens with empty buffers focused on the left.
+    let mut app = AppState::new();
+    assert!(app.new_session.is_none());
+    app.new_session = Some(NewSessionDraft::default());
+    let draft = app.new_session.as_mut().unwrap();
+    assert!(draft.left.is_empty());
+    assert!(draft.right.is_empty());
+    assert_eq!(draft.focus, NewSessionFocus::Left);
+    assert!(!draft.resolving);
+    // Tab flips the focus to the right buffer and back.
+    draft.focus = draft.focus.other();
+    assert_eq!(draft.focus, NewSessionFocus::Right);
+    draft.focus = draft.focus.other();
+    assert_eq!(draft.focus, NewSessionFocus::Left);
 }
 
 #[test]

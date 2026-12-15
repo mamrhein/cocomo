@@ -19,16 +19,23 @@
 //! (profile store, environment, keychain, then a terminal prompt). The
 //! prompt is safe at startup because it runs before the alternate screen is
 //! entered; once the UI is up, credential entry must come from a profile or
-//! the keychain instead.
+//! the keychain instead. The in-app new-comparison prompt reuses the same
+//! resolution (see [`resolve_startup_side`]) with a `NullPrompter`, so it
+//! never blocks on a terminal prompt.
 
 use std::sync::Arc;
 
 use clap::Parser;
 use cocomo_lib::{
-    Endpoint, NodeFileSystem, Url, resolve_provider, secrets::TtyPrompter,
+    Endpoint, NodeFileSystem, Prompter, Url, resolve_provider,
+    secrets::TtyPrompter,
 };
 
-use crate::{controller::compare, error::TuiError, state::SessionView};
+use crate::{
+    controller::compare,
+    error::{Result, TuiError},
+    state::SessionView,
+};
 
 /// cocomo — COmpare, COpy & MOve directories and files.
 #[derive(Parser, Debug)]
@@ -65,24 +72,36 @@ pub(crate) enum Startup {
     ComparisonFailed(TuiError),
 }
 
-/// Resolve one startup argument into an [`Endpoint`].
+/// Resolve one side argument into an [`Endpoint`].
 ///
 /// Local paths are canonicalized so the session shows absolute paths and
 /// symlinks are followed; remote URLs resolve their provider through the
 /// shared resolver chain, authenticated with `profile_id` if given and
-/// prompting on the terminal for whatever the profile store, the
+/// prompting through `prompter` for whatever the profile store, the
 /// environment, and the keychain do not supply.
-async fn resolve_startup_side(
+///
+/// The startup path prompts on the terminal (`TtyPrompter`); the in-app
+/// new-comparison prompt passes a `NullPrompter`, because once the UI is
+/// up the credentials must come from a profile or the keychain. The
+/// prompter is taken generically (rather than as `&dyn Prompter`) so its
+/// reference stays `Send` across the canonicalize await, which the spawned
+/// in-app resolution task requires.
+pub(crate) async fn resolve_startup_side<P: Prompter + Sync>(
     arg: &str,
     profile_id: Option<&str>,
-) -> anyhow::Result<Endpoint> {
-    let url = Url::parse(arg)?;
+    prompter: &P,
+) -> Result<Endpoint> {
+    let url = Url::parse(arg).map_err(|e| TuiError::Resolve(e.into()))?;
     if url.scheme == Url::LOCAL_SCHEME {
-        let path = fs_err::tokio::canonicalize(&url.path).await?;
+        let path = fs_err::tokio::canonicalize(&url.path)
+            .await
+            .map_err(|e| TuiError::io(&url.path, e))?;
         return Ok(Endpoint::local(path));
     }
-    let fs =
-        Arc::new(resolve_provider(&url, profile_id, &TtyPrompter::new())?);
+    let fs = Arc::new(
+        resolve_provider(&url, profile_id, prompter)
+            .map_err(TuiError::Resolve)?,
+    );
     Ok(Endpoint::new(fs, url))
 }
 
@@ -97,10 +116,18 @@ impl Cli {
     /// endpoints is reported as [`Startup::ComparisonFailed`] so the UI can
     /// show it.
     pub(crate) async fn startup(&self) -> anyhow::Result<Startup> {
-        let left =
-            resolve_startup_side(&self.left, self.profile.as_deref()).await?;
-        let right =
-            resolve_startup_side(&self.right, self.profile.as_deref()).await?;
+        let left = resolve_startup_side(
+            &self.left,
+            self.profile.as_deref(),
+            &TtyPrompter::new(),
+        )
+        .await?;
+        let right = resolve_startup_side(
+            &self.right,
+            self.profile.as_deref(),
+            &TtyPrompter::new(),
+        )
+        .await?;
 
         // Validate that both endpoints exist and are of the same type.
         let left_meta = left.fs().metadata_path(left.path()).await?;

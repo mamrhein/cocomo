@@ -67,6 +67,11 @@ pub(crate) enum TuiError {
     #[error("unsupported session type: {0}")]
     UnsupportedSessionType(cocomo_lib::SessionType),
 
+    /// The two addressed endpoints exist but are not of the same kind, so
+    /// no comparison can run between them.
+    #[error("Both paths must be directories, or both must be files.")]
+    InvalidPair,
+
     /// A failure annotated with the endpoint pair it occurred between, so
     /// the rendered message names both sides; relative paths alone are
     /// ambiguous when the sides live on different providers.
@@ -152,6 +157,14 @@ mod tests {
         let err: TuiError = fs_err.into();
         assert!(matches!(err, TuiError::Lib(_)));
         assert_eq!(err.to_string(), "not found: /gone");
+    }
+
+    #[test]
+    fn invalid_pair_keeps_the_explanation() {
+        assert_eq!(
+            TuiError::InvalidPair.to_string(),
+            "Both paths must be directories, or both must be files."
+        );
     }
 
     #[test]

@@ -32,6 +32,7 @@ use super::{
         DIVIDER_WIDTH, MenuBar, MenuDropdown, MenuFlyout, dropdown_hit_item,
         dropdown_rect, flyout_rect, menu_title,
     },
+    new_session::NewSessionModal,
     report_modal::ReportModal,
     save_overwrite::SaveOverwriteModal,
     session_browser::SessionBrowser,
@@ -561,6 +562,12 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     ActiveView::Welcome => { WelcomeScreen() }
                 }
             }
+            // New-comparison prompt, driven by the app-level draft. It sits
+            // below the error `AlertModal` on purpose: a failed submission
+            // reports through that modal, which must stack over the prompt
+            // so its `Enter`/`Esc` close the error first and the prompt —
+            // buffers and all — stays underneath.
+            NewSessionModal()
             AlertModal(
                 open: error_message.is_some(),
                 width: Constraint::Length(error_width),
@@ -835,8 +842,8 @@ mod render_tests {
     use crate::{
         menu::{MenuEntry, MenuView},
         state::{
-            APP_STATE, AppState, NamePattern, SessionMode, SessionView,
-            TextRules, TextSource, TransferOp,
+            APP_STATE, AppState, NamePattern, NewSessionDraft, SessionMode,
+            SessionView, TextRules, TextSource, TransferOp,
         },
         ui::{frame::SPINNER_FRAMES, theme::cocomo_palette},
     };
@@ -909,6 +916,25 @@ mod render_tests {
             text.contains("Welcome") && text.contains('└'),
             "welcome panel not rendered at full height:\n{text}"
         );
+    }
+
+    #[test]
+    fn new_session_prompt_renders_above_the_welcome_screen() {
+        // The prompt is app-level, so it renders over the welcome screen
+        // where no session could carry it.
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: "/left".into(),
+            right: "/right".into(),
+            ..Default::default()
+        });
+        let text = render(app);
+        assert!(
+            text.contains("New comparison") && text.contains("/left"),
+            "prompt missing from the welcome screen:\n{text}"
+        );
+        // The welcome panel keeps rendering behind the prompt.
+        assert!(text.contains("Welcome"), "\n{text}");
     }
 
     #[test]
@@ -997,11 +1023,13 @@ mod render_tests {
         let screen = render(app);
         let rows: Vec<&str> = screen.lines().collect();
         // Row 0 keeps the bar, row 1 is the top border of the box anchored
-        // under the "Session" title, row 2 its first item.
+        // under the "Session" title, row 2 its first item (the
+        // new-comparison prompt; "Open…" follows on row 3).
         assert!(rows[0].contains("Session"), "{rows:?}");
         assert!(rows[1].contains('┌'), "{}", rows[1]);
-        assert!(rows[2].contains("Open\u{2026}"), "{}", rows[2]);
+        assert!(rows[2].contains("New comparison\u{2026}"), "{}", rows[2]);
         assert!(rows[2].contains('\u{25b8}'), "{}", rows[2]);
+        assert!(rows[3].contains("Open\u{2026}"), "{}", rows[3]);
         // With no open menu the overlay is gone and the view below it shows
         // through again.
         let closed = render(dir_session_state());
@@ -1597,13 +1625,19 @@ mod menu_mouse_tests {
         let dropdown = Some((menu, rect, None));
         APP_STATE.set(AppState::new());
         APP_STATE.state().write().menu = Some(menu);
-        // The quit row is the eighteenth entry (the Go up item shifted
-        // it down), i.e. the nineteenth content row of the box (below
-        // its top border).
+        // The quit row is the last entry of the Session menu; address it
+        // by its position in the table (each entry, separators included,
+        // occupies one content row below the box's top border) so menu
+        // changes cannot silently shift the click.
+        let quit_row = MENUS[0]
+            .entries
+            .iter()
+            .position(|e| e.cmd() == Some(Cmd::Quit))
+            .unwrap();
         menu_mouse(
             Position {
                 x: rect.x + 2,
-                y: rect.y + 18,
+                y: rect.y + 1 + quit_row as u16,
             },
             &titles,
             &bar,
