@@ -49,7 +49,7 @@ use crate::{
         FilterDraft, FilterFocus, FilterRow, NamePattern, NewSessionDraft,
         NewSessionFocus, ReportDraft, ReportFocus, ReportSelection,
         SessionAction, SessionContent, SessionMode, SessionView, StatusFilter,
-        TransferChoice, TransferOp, transferable_sides,
+        TextSide, TransferChoice, TransferOp, transferable_sides,
     },
 };
 
@@ -234,13 +234,18 @@ pub enum Cmd {
     PrevDiff,
     // -- Text content ops (issue #114): act on the selected line range of
     //    one side rather than on whole files. Execution arrives with
-    //    phase 3; until then the commands are recognized no-ops.
-    /// Copy the selected lines to the other side (`c` in the text view).
-    TextCopy,
-    /// Move the selected lines to the other side (`v` in the text view).
-    TextMove,
-    /// Delete the selected lines (`d` in the text view).
-    TextDelete,
+    //    phase 3; until then the commands are recognized no-ops. The
+    //    payload is the source side the lines are read from, mirroring
+    //    the source-side semantics of `TransferChoice`.
+    /// Copy the selected lines of the payload side to the other side
+    /// (`c` in the text view).
+    TextCopy(TextSide),
+    /// Move the selected lines of the payload side to the other side
+    /// (`v` in the text view).
+    TextMove(TextSide),
+    /// Delete the selected lines of the payload side (`d` in the text
+    /// view).
+    TextDelete(TextSide),
     /// Expand the selected directory in place (`\u{2192}`).
     ExpandDir,
     /// Collapse the selected directory in place (`\u{2190}`).
@@ -639,21 +644,23 @@ const KEYMAP: &[KeyBinding] = &[
         key: KeyCode::Char('c'),
         modifiers: NONE,
         scope: KeyScope::TextNormal,
-        cmd: Cmd::TextCopy,
+        // The content keys address the default content side; the Edit
+        // menu items carry the side explicitly.
+        cmd: Cmd::TextCopy(TextSide::Right),
         help: Some(("c", "copy lines")),
     },
     KeyBinding {
         key: KeyCode::Char('d'),
         modifiers: NONE,
         scope: KeyScope::TextNormal,
-        cmd: Cmd::TextDelete,
+        cmd: Cmd::TextDelete(TextSide::Right),
         help: Some(("d", "delete lines")),
     },
     KeyBinding {
         key: KeyCode::Char('v'),
         modifiers: NONE,
         scope: KeyScope::TextNormal,
-        cmd: Cmd::TextMove,
+        cmd: Cmd::TextMove(TextSide::Right),
         help: Some(("v", "move lines")),
     },
     KeyBinding {
@@ -1064,38 +1071,45 @@ const KEYMAP: &[KeyBinding] = &[
         help: Some(("Esc f", "file menu")),
     },
     KeyBinding {
-        key: KeyCode::Char('y'),
+        key: KeyCode::Char('e'),
         modifiers: ALT,
         scope: KeyScope::Global,
         cmd: Cmd::MenuOpen(2),
+        help: Some(("Esc e", "edit menu")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('y'),
+        modifiers: ALT,
+        scope: KeyScope::Global,
+        cmd: Cmd::MenuOpen(3),
         help: Some(("Esc y", "sync menu")),
     },
     KeyBinding {
         key: KeyCode::Char('/'),
         modifiers: ALT,
         scope: KeyScope::Global,
-        cmd: Cmd::MenuOpen(3),
+        cmd: Cmd::MenuOpen(4),
         help: Some(("Esc /", "search menu")),
     },
     KeyBinding {
         key: KeyCode::Char('v'),
         modifiers: ALT,
         scope: KeyScope::Global,
-        cmd: Cmd::MenuOpen(4),
+        cmd: Cmd::MenuOpen(5),
         help: Some(("Esc v", "view menu")),
     },
     KeyBinding {
         key: KeyCode::Char('o'),
         modifiers: ALT,
         scope: KeyScope::Global,
-        cmd: Cmd::MenuOpen(5),
+        cmd: Cmd::MenuOpen(6),
         help: Some(("Esc o", "options menu")),
     },
     KeyBinding {
         key: KeyCode::Char('h'),
         modifiers: ALT,
         scope: KeyScope::Global,
-        cmd: Cmd::MenuOpen(6),
+        cmd: Cmd::MenuOpen(7),
         help: Some(("Esc h", "help menu")),
     },
     KeyBinding {
@@ -1504,7 +1518,9 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         // The content ops only have the selection model so far (phase 1
         // of issue #114); phase 3 wires them to the lib write-back, so
         // they claim their keys as silent no-ops until then.
-        Cmd::TextCopy | Cmd::TextMove | Cmd::TextDelete => SessionAction::None,
+        Cmd::TextCopy(_) | Cmd::TextMove(_) | Cmd::TextDelete(_) => {
+            SessionAction::None
+        }
         Cmd::ExpandDir => {
             toggle_selected_dir(session, true);
             SessionAction::None

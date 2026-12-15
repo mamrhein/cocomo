@@ -30,8 +30,8 @@ use cocomo_lib::{CopyOptions, filter::DisplayFilters};
 use crate::{
     keys::Cmd,
     state::{
-        SessionContent, StatusFilter, TransferChoice, TransferMenuState,
-        TransferOp,
+        SessionContent, StatusFilter, TextSide, TransferChoice,
+        TransferMenuState, TransferOp,
     },
 };
 
@@ -222,11 +222,14 @@ const fn item(label: &'static str, cmd: Cmd, views: MenuViews) -> MenuEntry {
     MenuEntry::Item(MenuItemDef { label, cmd, views })
 }
 
-/// Every menu, in bar order: Session, File, Sync, Search, View,
+/// Every menu, in bar order: Session, File, Edit, Sync, Search, View,
 /// Options, Help.
 ///
 /// The File menu groups the per-entry reconcile transfers
-/// (Copy, Move, Delete) in submenus; the Sync menu carries the
+/// (Copy, Move, Delete) in submenus; the Edit menu carries their
+/// content-level counterparts (Copy, Move, Delete on the selected line
+/// range of one side of a text diff), which only exist in the text
+/// view; the Sync menu carries the
 /// whole-comparison sync commands (Update, Mirror), which each plan a
 /// dry-run and show a confirmation dialog before anything changes on
 /// disk, while the transfers act on the current selection directly,
@@ -351,6 +354,64 @@ pub const MENUS: &[MenuDef] = &[
                             TransferChoice::Both,
                         ),
                         MenuViews::DIR,
+                    ),
+                ],
+            },
+        ],
+    },
+    MenuDef {
+        title: "Edit",
+        accel: 'e',
+        views: MenuViews::TEXT,
+        entries: &[
+            // Content-level counterparts of the File-menu transfers:
+            // they act on the selected line range of the source side
+            // (issue #114), so they only exist in the text view. Copy
+            // and Move address their source side ("Left to right"
+            // copies the selection of the left file into the right
+            // one); Delete names the side whose lines it drops.
+            MenuEntry::SubMenu {
+                label: "Copy",
+                children: &[
+                    item(
+                        "Left to right",
+                        Cmd::TextCopy(TextSide::Left),
+                        MenuViews::TEXT,
+                    ),
+                    item(
+                        "Right to left",
+                        Cmd::TextCopy(TextSide::Right),
+                        MenuViews::TEXT,
+                    ),
+                ],
+            },
+            MenuEntry::SubMenu {
+                label: "Move",
+                children: &[
+                    item(
+                        "Left to right",
+                        Cmd::TextMove(TextSide::Left),
+                        MenuViews::TEXT,
+                    ),
+                    item(
+                        "Right to left",
+                        Cmd::TextMove(TextSide::Right),
+                        MenuViews::TEXT,
+                    ),
+                ],
+            },
+            MenuEntry::SubMenu {
+                label: "Delete",
+                children: &[
+                    item(
+                        "Left",
+                        Cmd::TextDelete(TextSide::Left),
+                        MenuViews::TEXT,
+                    ),
+                    item(
+                        "Right",
+                        Cmd::TextDelete(TextSide::Right),
+                        MenuViews::TEXT,
                     ),
                 ],
             },
@@ -1055,6 +1116,81 @@ mod tests {
     }
 
     #[test]
+    fn edit_menu_lists_the_content_submenus() {
+        let edit = MENUS
+            .iter()
+            .find(|m| m.title == "Edit")
+            .expect("no Edit menu");
+        let ops: [(&str, &[Cmd]); 3] = [
+            (
+                "Copy",
+                &[
+                    Cmd::TextCopy(TextSide::Left),
+                    Cmd::TextCopy(TextSide::Right),
+                ],
+            ),
+            (
+                "Move",
+                &[
+                    Cmd::TextMove(TextSide::Left),
+                    Cmd::TextMove(TextSide::Right),
+                ],
+            ),
+            (
+                "Delete",
+                &[
+                    Cmd::TextDelete(TextSide::Left),
+                    Cmd::TextDelete(TextSide::Right),
+                ],
+            ),
+        ];
+        for (parent, cmds) in ops {
+            let children = submenu(edit.entries, parent);
+            // Copy and Move address their source side ("Left to right"
+            // applies the left selection to the right file); Delete
+            // names the side whose lines it drops.
+            assert_eq!(children.len(), cmds.len(), "submenu {parent}");
+            for cmd in cmds {
+                assert!(
+                    lists(children, *cmd),
+                    "submenu {parent} misses the content op {cmd:?}",
+                );
+            }
+            assert_eq!(
+                leaf(children, cmds[0]).label,
+                if parent == "Delete" {
+                    "Left"
+                } else {
+                    "Left to right"
+                },
+            );
+            // Content ops address lines of a text diff: they light up
+            // only in the text view.
+            for cmd in cmds {
+                let entry = leaf(children, *cmd);
+                assert!(
+                    entry.available(
+                        Some(MenuView::Text),
+                        &TransferMenuState::default()
+                    ),
+                    "{cmd:?} must run in the text view"
+                );
+                assert!(
+                    !entry.available(
+                        Some(MenuView::Dir),
+                        &TransferMenuState::default()
+                    ),
+                    "{cmd:?} must stay dimmed in the folder view"
+                );
+                assert!(
+                    !entry.available(None, &TransferMenuState::default()),
+                    "{cmd:?} must stay dimmed on the welcome screen"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sync_menu_lists_the_direction_labeled_submenus() {
         let sync = MENUS
             .iter()
@@ -1391,12 +1527,15 @@ mod tests {
         assert_eq!(bar_indices_in(TEST_MENUS, Some(MenuView::Text)), vec![0]);
         // The welcome screen shows the full bar.
         assert_eq!(bar_indices_in(TEST_MENUS, None), vec![0, 1]);
-        // The real table: View and Options are dir-only menus, so the
-        // text tab shows a reduced bar.
+        // The real table: Sync, View, and Options are dir-only menus
+        // and Edit is a text-only menu, so both tabs show a reduced bar.
         let full: Vec<usize> = (0..MENUS.len()).collect();
         assert_eq!(bar_indices(None), full);
-        assert_eq!(bar_indices(Some(MenuView::Dir)), full);
-        assert_eq!(bar_indices(Some(MenuView::Text)), vec![0, 1, 3, 6]);
+        assert_eq!(
+            bar_indices(Some(MenuView::Dir)),
+            vec![0, 1, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(bar_indices(Some(MenuView::Text)), vec![0, 1, 2, 4, 7]);
     }
 
     #[test]

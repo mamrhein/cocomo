@@ -541,21 +541,25 @@ mod tests {
         assert_eq!(buf[(13, 0)].symbol(), "F");
         assert!(underlined(13));
         assert!(!underlined(14));
-        // "Sync" underlines only its `y` accelerator (at x=23), not its
-        // leading `S` (title spans x=22..=25).
-        assert_eq!(buf[(22, 0)].symbol(), "S");
-        assert!(!underlined(22));
-        assert!(underlined(23));
+        // "Edit" (the text-view menu added for issue #114) follows the
+        // File tab and underlines its leading `E` (at x=22).
+        assert_eq!(buf[(22, 0)].symbol(), "E");
+        assert!(underlined(22));
+        // "Sync" underlines only its `y` accelerator (at x=32), not its
+        // leading `S` (title spans x=31..=34).
+        assert_eq!(buf[(31, 0)].symbol(), "S");
+        assert!(!underlined(31));
+        assert!(underlined(32));
     }
 
     #[test]
     fn selected_title_carries_the_highlight_style() {
-        // Index 2 of `MENUS` is "Sync", whose title starts at x=22.
+        // Index 3 of `MENUS` is "Sync", whose title starts at x=31.
         let buf = render_frames(
             element!(PaletteProvider(palette: cocomo_palette()) {
                 MenuBar(
                     menu_titles: titles(),
-                    selected: Some(2),
+                    selected: Some(3),
                     on_select: Handler::from(|_: usize| {}),
                 )
             }),
@@ -564,9 +568,9 @@ mod tests {
             1,
         );
         // The open title is highlighted, its neighbours are not.
-        assert_eq!(buf[(22, 0)].style().fg, Some(Color::Yellow));
+        assert_eq!(buf[(31, 0)].style().fg, Some(Color::Yellow));
         assert_ne!(buf[(1, 0)].style().fg, Some(Color::Yellow));
-        assert_ne!(buf[(33, 0)].style().fg, Some(Color::Yellow));
+        assert_ne!(buf[(22, 0)].style().fg, Some(Color::Yellow));
     }
 
     #[test]
