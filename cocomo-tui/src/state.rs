@@ -1070,6 +1070,41 @@ pub struct TextSource {
     pub rules: TextRules,
 }
 
+/// The side of a text diff a content-level operation acts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextSide {
+    /// The left (old) file.
+    Left,
+    /// The right (new) file.
+    #[default]
+    Right,
+}
+
+/// A content-level selection in the text view (issue #114).
+///
+/// Addresses the rows a content-level Copy/Move/Delete operation acts
+/// on: an inclusive range of [`TextDiffView::merged_rows`] indices plus
+/// the side whose lines the range covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    /// Inclusive range of `merged_rows` indices the selection covers.
+    pub rows: (usize, usize),
+    /// Side the operation reads its lines from.
+    pub side: TextSide,
+}
+
+impl TextSelection {
+    /// Number of merged rows covered by the selection.
+    pub fn row_count(&self) -> usize {
+        self.rows.1 - self.rows.0 + 1
+    }
+
+    /// Whether the selection covers more than one row.
+    pub fn is_multi_row(&self) -> bool {
+        self.rows.0 != self.rows.1
+    }
+}
+
 /// Text diff state: the diff result plus the derived display model.
 pub struct TextDiffView {
     /// Text diff result, or `None` while loading.
@@ -1090,6 +1125,8 @@ pub struct TextDiffView {
     /// does not implement `PartialEq`, so this counter is the change
     /// signal the text view uses as its row-memoization key.
     pub revision: u64,
+    /// Side a content-level operation (Copy/Move/Delete) acts on.
+    pub content_side: TextSide,
 }
 
 impl TextDiffView {
@@ -1197,6 +1234,7 @@ impl SessionView {
                 grammar,
                 source,
                 revision: 0,
+                content_side: TextSide::default(),
             }),
             ui: UiState::default(),
         }
@@ -1300,6 +1338,30 @@ impl SessionView {
         let selected = self.ui.table_state.selected()?;
         let anchor = self.ui.selection_anchor?;
         Some((anchor.min(selected), anchor.max(selected)))
+    }
+
+    /// The content-level selection of a text session (issue #114).
+    ///
+    /// The row range follows the [`SessionView::selection_range`] drag
+    /// semantics: while a drag anchor is set, the selection spans
+    /// anchor..=cursor; without one it covers only the cursor row.
+    /// `None` for a directory session or while no row is selected.
+    pub fn text_selection(&self) -> Option<TextSelection> {
+        let text = self.text()?;
+        let cursor = self.ui.table_state.selected()?;
+        let rows = self.selection_range().unwrap_or((cursor, cursor));
+        Some(TextSelection {
+            rows,
+            side: text.content_side,
+        })
+    }
+
+    /// Select the side a content-level operation acts on. A no-op on a
+    /// directory session.
+    pub fn set_text_content_side(&mut self, side: TextSide) {
+        if let Some(text) = self.text_mut() {
+            text.content_side = side;
+        }
     }
 
     /// Return the tab title for this session.
@@ -3334,6 +3396,70 @@ mod tests {
         );
         assert!(mismatched.transfer_target().is_none());
         assert!(mismatched.transfer_targets().is_empty());
+    }
+
+    fn text_session() -> SessionView {
+        let left = "alpha\nbeta\ngamma\ndelta\n";
+        let right = "alpha\nBETA\ngamma\n\n";
+        SessionView::new_text_compare(
+            Endpoint::local("/left/a.txt"),
+            Endpoint::local("/right/a.txt"),
+            compare_texts(left, right, &TextCompareSettings::new()),
+            Grammar::plain_text(),
+            TextSource {
+                left: left.into(),
+                right: right.into(),
+                rules: TextRules::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn text_selection_covers_the_cursor_row_without_an_anchor() {
+        let mut session = text_session();
+        // No row selected yet: there is nothing to act on.
+        assert!(session.text_selection().is_none());
+
+        session.set_cursor(Some(2));
+        let selection = session.text_selection().unwrap();
+        assert_eq!(selection.rows, (2, 2));
+        assert_eq!(selection.row_count(), 1);
+        assert!(!selection.is_multi_row());
+    }
+
+    #[test]
+    fn text_selection_spans_anchor_and_cursor() {
+        let mut session = text_session();
+        session.ui.table_state.select(Some(3));
+        session.ui.selection_anchor = Some(1);
+        let selection = session.text_selection().unwrap();
+        assert_eq!(selection.rows, (1, 3));
+        assert_eq!(selection.row_count(), 3);
+        assert!(selection.is_multi_row());
+
+        // Keyboard navigation drops the anchor, collapsing the selection
+        // back to the single cursor row.
+        session.set_cursor(Some(4));
+        assert_eq!(session.text_selection().unwrap().rows, (4, 4));
+    }
+
+    #[test]
+    fn text_selection_side_defaults_right_and_is_selectable() {
+        let mut session = text_session();
+        session.set_cursor(Some(0));
+        assert_eq!(session.text_selection().unwrap().side, TextSide::Right);
+
+        session.set_text_content_side(TextSide::Left);
+        assert_eq!(session.text_selection().unwrap().side, TextSide::Left);
+    }
+
+    #[test]
+    fn dir_session_has_no_text_selection() {
+        let mut session = dir_session();
+        session.set_cursor(Some(0));
+        assert!(session.text_selection().is_none());
+        // Setting the content side is a silent no-op on a dir session.
+        session.set_text_content_side(TextSide::Left);
     }
 
     #[test]

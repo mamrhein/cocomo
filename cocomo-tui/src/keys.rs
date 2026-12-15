@@ -232,6 +232,15 @@ pub enum Cmd {
     NextDiff,
     /// Jump to the previous difference group.
     PrevDiff,
+    // -- Text content ops (issue #114): act on the selected line range of
+    //    one side rather than on whole files. Execution arrives with
+    //    phase 3; until then the commands are recognized no-ops.
+    /// Copy the selected lines to the other side (`c` in the text view).
+    TextCopy,
+    /// Move the selected lines to the other side (`v` in the text view).
+    TextMove,
+    /// Delete the selected lines (`d` in the text view).
+    TextDelete,
     /// Expand the selected directory in place (`\u{2192}`).
     ExpandDir,
     /// Collapse the selected directory in place (`\u{2190}`).
@@ -625,6 +634,27 @@ const KEYMAP: &[KeyBinding] = &[
         scope: KeyScope::TextNormal,
         cmd: Cmd::PrevDiff,
         help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('c'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::TextCopy,
+        help: Some(("c", "copy lines")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('d'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::TextDelete,
+        help: Some(("d", "delete lines")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('v'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::TextMove,
+        help: Some(("v", "move lines")),
     },
     KeyBinding {
         key: KeyCode::Char('X'),
@@ -1471,6 +1501,10 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             jump_diff(session, -1);
             SessionAction::None
         }
+        // The content ops only have the selection model so far (phase 1
+        // of issue #114); phase 3 wires them to the lib write-back, so
+        // they claim their keys as silent no-ops until then.
+        Cmd::TextCopy | Cmd::TextMove | Cmd::TextDelete => SessionAction::None,
         Cmd::ExpandDir => {
             toggle_selected_dir(session, true);
             SessionAction::None
@@ -3071,13 +3105,17 @@ mod tests {
     }
 
     #[test]
-    fn transfer_dialog_keys_are_not_bound_in_a_text_session() {
-        // A text session has no transfer targets, so its keymap omits the
-        // `c`/`d`/`v` accelerators entirely: the keys fall through to the
-        // unbound fallback instead of opening a dialog with nothing to do.
+    fn c_d_v_run_text_content_ops_not_the_transfer_dialog() {
+        // In a text session `c`/`d`/`v` address the selected line range
+        // (issue #114), not the file-level transfer dialog: they claim
+        // their keys but leave the mode alone.
         let mut session = text_session();
         for key in ['c', 'd', 'v'] {
-            assert_eq!(press(&mut session, KeyCode::Char(key)), None, "{key}");
+            assert_eq!(
+                press(&mut session, KeyCode::Char(key)),
+                Some(SessionAction::None),
+                "{key}"
+            );
             assert_eq!(session.ui.mode, SessionMode::Normal, "{key}");
         }
     }
