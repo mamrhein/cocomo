@@ -627,27 +627,6 @@ const KEYMAP: &[KeyBinding] = &[
         help: None,
     },
     KeyBinding {
-        key: KeyCode::Char('c'),
-        modifiers: NONE,
-        scope: KeyScope::TextNormal,
-        cmd: Cmd::CopyDialog,
-        help: Some(("c", "copy")),
-    },
-    KeyBinding {
-        key: KeyCode::Char('d'),
-        modifiers: NONE,
-        scope: KeyScope::TextNormal,
-        cmd: Cmd::DeleteDialog,
-        help: Some(("d", "delete")),
-    },
-    KeyBinding {
-        key: KeyCode::Char('v'),
-        modifiers: NONE,
-        scope: KeyScope::TextNormal,
-        cmd: Cmd::MoveDialog,
-        help: Some(("v", "move")),
-    },
-    KeyBinding {
         key: KeyCode::Char('X'),
         modifiers: NONE,
         scope: KeyScope::TextNormal,
@@ -3092,18 +3071,15 @@ mod tests {
     }
 
     #[test]
-    fn dialog_keys_work_in_a_text_session_too() {
+    fn transfer_dialog_keys_are_not_bound_in_a_text_session() {
+        // A text session has no transfer targets, so its keymap omits the
+        // `c`/`d`/`v` accelerators entirely: the keys fall through to the
+        // unbound fallback instead of opening a dialog with nothing to do.
         let mut session = text_session();
-        assert_eq!(
-            press(&mut session, KeyCode::Char('d')),
-            Some(SessionAction::None)
-        );
-        assert_eq!(
-            session.ui.mode,
-            SessionMode::Transfer {
-                op: TransferOp::Delete
-            }
-        );
+        for key in ['c', 'd', 'v'] {
+            assert_eq!(press(&mut session, KeyCode::Char(key)), None, "{key}");
+            assert_eq!(session.ui.mode, SessionMode::Normal, "{key}");
+        }
     }
 
     #[test]

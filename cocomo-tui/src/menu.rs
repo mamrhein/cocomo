@@ -231,10 +231,9 @@ const fn item(label: &'static str, cmd: Cmd, views: MenuViews) -> MenuEntry {
 /// dry-run and show a confirmation dialog before anything changes on
 /// disk, while the transfers act on the current selection directly,
 /// with the same enablement rules as the accelerators of the
-/// copy/delete/move dialogs. Reconcile items are view-independent (a
-/// text session transfers its compared file pair the same way), the
-/// sync commands and the View and Options menus belong to the folder
-/// comparison view only.
+/// copy/delete/move dialogs. Both operate on entries of the folder
+/// comparison, so the File-menu transfers, the sync commands and the
+/// View and Options menus are folder-view only.
 pub const MENUS: &[MenuDef] = &[
     MenuDef {
         title: "Session",
@@ -281,8 +280,9 @@ pub const MENUS: &[MenuDef] = &[
         entries: &[
             item("Open entry", Cmd::OpenEntry, MenuViews::DIR),
             MenuEntry::Separator,
-            // Per-entry transfers; not dir-only, since a text session can
-            // transfer its two files just like `c`/`d`/`v` do.
+            // Per-entry transfers on the folder-view selection; a text
+            // session has no entry selection, so these dim in the text
+            // view and on the welcome screen.
             MenuEntry::SubMenu {
                 label: "Copy",
                 children: &[
@@ -292,7 +292,7 @@ pub const MENUS: &[MenuDef] = &[
                             TransferOp::Copy,
                             TransferChoice::Left,
                         ),
-                        MenuViews::ALL,
+                        MenuViews::DIR,
                     ),
                     item(
                         "Right to left",
@@ -300,7 +300,7 @@ pub const MENUS: &[MenuDef] = &[
                             TransferOp::Copy,
                             TransferChoice::Right,
                         ),
-                        MenuViews::ALL,
+                        MenuViews::DIR,
                     ),
                 ],
             },
@@ -313,7 +313,7 @@ pub const MENUS: &[MenuDef] = &[
                             TransferOp::Move,
                             TransferChoice::Left,
                         ),
-                        MenuViews::ALL,
+                        MenuViews::DIR,
                     ),
                     item(
                         "Right to left",
@@ -321,7 +321,7 @@ pub const MENUS: &[MenuDef] = &[
                             TransferOp::Move,
                             TransferChoice::Right,
                         ),
-                        MenuViews::ALL,
+                        MenuViews::DIR,
                     ),
                 ],
             },
@@ -334,7 +334,7 @@ pub const MENUS: &[MenuDef] = &[
                             TransferOp::Delete,
                             TransferChoice::Left,
                         ),
-                        MenuViews::ALL,
+                        MenuViews::DIR,
                     ),
                     item(
                         "Right",
@@ -342,7 +342,7 @@ pub const MENUS: &[MenuDef] = &[
                             TransferOp::Delete,
                             TransferChoice::Right,
                         ),
-                        MenuViews::ALL,
+                        MenuViews::DIR,
                     ),
                     item(
                         "Both",
@@ -350,7 +350,7 @@ pub const MENUS: &[MenuDef] = &[
                             TransferOp::Delete,
                             TransferChoice::Both,
                         ),
-                        MenuViews::ALL,
+                        MenuViews::DIR,
                     ),
                 ],
             },
@@ -1501,6 +1501,36 @@ mod tests {
             children: submenu(file.entries, "Delete"),
         };
         assert!(delete.available(view, &equal));
+    }
+
+    #[test]
+    fn file_menu_transfers_are_dir_view_only() {
+        // Per the design, the File-menu transfers act on the selection of
+        // the folder view; a text session does not transfer its compared
+        // files through them, so the items dim even for a selection that
+        // could run them.
+        let file = MENUS
+            .iter()
+            .find(|m| m.title == "File")
+            .expect("no File menu");
+        let runnable = TransferMenuState::from_targets(&[pair_target()]);
+        for parent in ["Copy", "Move", "Delete"] {
+            for child in submenu(file.entries, parent) {
+                assert!(
+                    child.available(Some(MenuView::Dir), &runnable),
+                    "submenu {parent} dims a runnable transfer in the folder \
+                     view"
+                );
+                assert!(
+                    !child.available(Some(MenuView::Text), &runnable),
+                    "submenu {parent} must dim in the text view"
+                );
+                assert!(
+                    !child.available(None, &runnable),
+                    "submenu {parent} must dim on the welcome screen"
+                );
+            }
+        }
     }
 
     /// A pair present on both sides with differing content, so every

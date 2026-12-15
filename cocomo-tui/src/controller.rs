@@ -3183,13 +3183,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_transfer_refreshes_the_diff_view() {
+    async fn text_session_has_no_transfers() {
         let dir = tempfile::tempdir().unwrap();
         let left_dir = dir.path().join("left");
         let right_dir = dir.path().join("right");
         fs_err::create_dir_all(&left_dir).unwrap();
         fs_err::create_dir_all(&right_dir).unwrap();
-        // Text transfers address one shared entry name on both sides.
+        // The two sides share an entry name, the shape a whole-file
+        // transfer used to resolve.
         let left = left_dir.join("a.txt");
         let right = right_dir.join("a.txt");
         fs_err::write(&left, "alpha\nbeta\n").unwrap();
@@ -3200,36 +3201,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let id = session.core.id;
         let key_before = rows_memo_key(&session);
-        // Mirror the reported flow: the File > Copy > Right to Left menu
-        // entry transfers the selection without opening the dialog.
+        // Per the design the File-menu transfers belong to the folder view
+        // only: a text session resolves no targets, so the command is a
+        // silent no-op and the dialog never opens.
         let action = keys::run_menu_command(
             &mut session,
             Cmd::TransferExecute(TransferOp::Copy, TransferChoice::Right),
         );
-        let SessionAction::Transfer { items } = action else {
-            panic!("the menu copy must build a transfer");
-        };
-        let mut app = AppState::new();
-        app.add_session(session);
-        APP_STATE.set(app);
-
-        process_session_action(SessionAction::Transfer { items });
-        wait_for_pending_tasks().await;
-
-        let state = APP_STATE.state();
-        let app = state.read();
-        let session = app.session(id).expect("the transfer must keep the tab");
-        let text = session.text().unwrap();
-        // The right-to-left copy updated the left file on disk and the
-        // view's model re-read it.
-        assert_eq!(fs_err::read_to_string(&left).unwrap(), "alpha\nBETA\n");
-        assert_eq!(text.source.left, "alpha\nBETA\n");
-        // The fresh diff converged to the same merged row count as the
-        // old one, so only a change signal beyond the row count makes
-        // the view drop its memoized rows: the key must have changed.
-        assert_ne!(rows_memo_key(session), key_before);
+        assert_eq!(action, SessionAction::None);
+        assert!(session.transfer_targets().is_empty());
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+        assert_eq!(fs_err::read_to_string(&left).unwrap(), "alpha\nbeta\n");
+        assert_eq!(rows_memo_key(&session), key_before);
     }
 
     /// Wait for spawned tasks to drain their busy registrations.

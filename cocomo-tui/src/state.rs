@@ -1533,12 +1533,11 @@ impl SessionView {
 
     /// Resolve the transfer target for the current selection.
     ///
-    /// A directory session targets the selected entry. A text session
-    /// targets the compared files: the executor addresses both sides by one
-    /// name, so a transfer is only possible when the two sides share a file
-    /// name — otherwise the target carries no side options and a note
-    /// explaining why. `None` when nothing is selected or the selected entry
-    /// exists on neither side.
+    /// Only a directory session has transfer targets: a text session
+    /// compares two files as a whole, which the folder-view transfers are
+    /// not meant to overwrite, so it resolves to `None`. For a directory
+    /// session the target is the selected entry, or `None` when nothing is
+    /// selected or the selected entry exists on neither side.
     pub fn transfer_target(&self) -> Option<TransferTarget> {
         let same_side = self.same_side();
         match &self.content {
@@ -1546,37 +1545,7 @@ impl SessionView {
                 let row = self.selected_row()?;
                 Self::dir_target(&row, same_side)
             }
-            SessionContent::Text(_) => {
-                let left_name = self
-                    .core
-                    .left
-                    .path()
-                    .file_name()?
-                    .to_string_lossy()
-                    .to_string();
-                let right_name = self
-                    .core
-                    .right
-                    .path()
-                    .file_name()?
-                    .to_string_lossy()
-                    .to_string();
-                let shared = left_name == right_name;
-                Some(TransferTarget {
-                    rel_path: left_name.clone(),
-                    name: left_name,
-                    is_dir: false,
-                    has_left: shared,
-                    has_right: shared,
-                    same_side,
-                    name_conflict: false,
-                    // Text sessions compare their two files on every
-                    // transfer; content equality is not decided here.
-                    is_equal: false,
-                    note: (!shared)
-                        .then_some("the two sides have different file names"),
-                })
-            }
+            SessionContent::Text(_) => None,
         }
     }
 
@@ -1584,8 +1553,8 @@ impl SessionView {
     ///
     /// A drag-selected range transfers every row in it that exists on at
     /// least one side; without a drag anchor this is just the selected row
-    /// (matching [`SessionView::transfer_target`]). Text sessions always
-    /// target the compared files.
+    /// (matching [`SessionView::transfer_target`]). Text sessions have no
+    /// targets at all.
     pub fn transfer_targets(&self) -> Vec<TransferTarget> {
         let same_side = self.same_side();
         match &self.content {
@@ -1607,9 +1576,7 @@ impl SessionView {
                     .filter_map(|row| Self::dir_target(row, same_side))
                     .collect()
             }
-            SessionContent::Text(_) => {
-                self.transfer_target().into_iter().collect()
-            }
+            SessionContent::Text(_) => Vec::new(),
         }
     }
 
@@ -3344,7 +3311,10 @@ mod tests {
     }
 
     #[test]
-    fn text_transfer_target_gates_on_matching_file_names() {
+    fn text_session_resolves_no_transfer_targets() {
+        // The folder-view transfers act on a selected entry; a text session
+        // compares two whole files, so it never offers a target - not even
+        // when the two sides share a file name.
         let text = SessionView::new_text_compare(
             Endpoint::local("/left/a.txt"),
             Endpoint::local("/right/a.txt"),
@@ -3352,13 +3322,9 @@ mod tests {
             Grammar::plain_text(),
             TextSource::default(),
         );
-        let target = text.transfer_target().unwrap();
-        assert_eq!(target.name, "a.txt");
-        assert!(target.has_left && target.has_right);
-        assert_eq!(target.note, None);
+        assert!(text.transfer_target().is_none());
+        assert!(text.transfer_targets().is_empty());
 
-        // The executor addresses both sides by one name, so differing file
-        // names disable all side options and explain why.
         let mismatched = SessionView::new_text_compare(
             Endpoint::local("/left/a.txt"),
             Endpoint::local("/right/b.txt"),
@@ -3366,9 +3332,8 @@ mod tests {
             Grammar::plain_text(),
             TextSource::default(),
         );
-        let target = mismatched.transfer_target().unwrap();
-        assert!(!target.has_left && !target.has_right);
-        assert!(target.note.is_some());
+        assert!(mismatched.transfer_target().is_none());
+        assert!(mismatched.transfer_targets().is_empty());
     }
 
     #[test]
