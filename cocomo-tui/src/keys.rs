@@ -30,7 +30,7 @@
 
 use std::path::PathBuf;
 
-use cocomo_lib::{DirEntryStatus, SyncOperation};
+use cocomo_lib::{DirEntryStatus, SyncOperation, TextOp, apply_text_op};
 use ratatui_kit::{
     components::{
         ShortcutInfo, ShortcutInfoSection,
@@ -110,6 +110,9 @@ pub enum KeyScope {
     /// keys, `PageUp`/`PageDown`, `Home`/`End`) are owned by its
     /// `ScrollView` child and deliberately not listed.
     SyncConfirm,
+    /// The content-edit confirmation modal is open. `y`/`Enter` write the
+    /// staged edit back to the files, `n` and `Esc` discard it.
+    TextConfirm,
     /// The save-overwrite prompt is open. `y` replaces the saved session,
     /// `n` and `Esc` take the name back to the input instead; `j`/`k`/
     /// `Enter` are owned by its `OptionList` child and deliberately not
@@ -246,6 +249,9 @@ pub enum Cmd {
     /// Delete the selected lines of the payload side (`d` in the text
     /// view).
     TextDelete(TextSide),
+    /// Approve the pending content-level edit in the confirmation modal
+    /// (`y`/`Enter`).
+    TextOpExecute,
     /// Expand the selected directory in place (`\u{2192}`).
     ExpandDir,
     /// Collapse the selected directory in place (`\u{2190}`).
@@ -892,6 +898,50 @@ const KEYMAP: &[KeyBinding] = &[
         cmd: Cmd::PanelClose,
         help: None,
     },
+    // -- Content-edit confirmation modal (issue #114; its own input
+    //    layer owns every key while it is open). --
+    KeyBinding {
+        key: KeyCode::Char('y'),
+        modifiers: NONE,
+        scope: KeyScope::TextConfirm,
+        cmd: Cmd::TextOpExecute,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('Y'),
+        modifiers: NONE,
+        scope: KeyScope::TextConfirm,
+        cmd: Cmd::TextOpExecute,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Enter,
+        modifiers: NONE,
+        scope: KeyScope::TextConfirm,
+        cmd: Cmd::TextOpExecute,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('n'),
+        modifiers: NONE,
+        scope: KeyScope::TextConfirm,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('N'),
+        modifiers: NONE,
+        scope: KeyScope::TextConfirm,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::TextConfirm,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
     KeyBinding {
         key: KeyCode::Char('y'),
         modifiers: NONE,
@@ -1296,6 +1346,9 @@ pub fn handle_session_key(
         SessionMode::SyncConfirm => {
             return handle_sync_confirm_key(session, key);
         }
+        SessionMode::TextConfirm => {
+            return handle_text_confirm_key(session, key);
+        }
         SessionMode::SaveOverwrite { .. } => {
             return handle_save_overwrite_key(session, key);
         }
@@ -1515,11 +1568,20 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             jump_diff(session, -1);
             SessionAction::None
         }
-        // The content ops only have the selection model so far (phase 1
-        // of issue #114); phase 3 wires them to the lib write-back, so
-        // they claim their keys as silent no-ops until then.
-        Cmd::TextCopy(_) | Cmd::TextMove(_) | Cmd::TextDelete(_) => {
-            SessionAction::None
+        // The content ops (issue #114) stage a full-content rewrite of
+        // the involved sides from the current selection and open the
+        // confirmation modal; the write-back only runs once the user
+        // approves it. A selection that carries no source lines is a
+        // silent no-op, like an empty transfer.
+        Cmd::TextCopy(side) => stage_text_op(session, side, TextOp::Copy),
+        Cmd::TextMove(side) => stage_text_op(session, side, TextOp::Move),
+        Cmd::TextDelete(side) => stage_text_op(session, side, TextOp::Delete),
+        Cmd::TextOpExecute => {
+            // Approving the modal closes it and hands the staged edit to
+            // the controller; the edit itself stays on the text view for
+            // the write-back.
+            session.ui.mode = SessionMode::Normal;
+            SessionAction::ExecuteTextOp
         }
         Cmd::ExpandDir => {
             toggle_selected_dir(session, true);
@@ -1929,6 +1991,65 @@ fn handle_sync_confirm_key(
     Some(execute(cmd, session))
 }
 
+/// Handle a key for the open content-edit confirmation modal.
+///
+/// The modal owns `y`/`Enter` (write the staged edit back) and `n`/`Esc`
+/// (discard it); every other key stays unclaimed by the session.
+fn handle_text_confirm_key(
+    session: &mut SessionView,
+    key: KeyEvent,
+) -> Option<SessionAction> {
+    if !matches!(session.ui.mode, SessionMode::TextConfirm) {
+        return None;
+    }
+    let cmd = lookup(KeyScope::TextConfirm, key)?;
+    if matches!(cmd, Cmd::PanelClose) {
+        // Rejecting discards the staged edit; the next content command
+        // stages a fresh one from the current selection.
+        if let Some(text) = session.text_mut() {
+            text.pending_text_op = None;
+        }
+    }
+    Some(execute(cmd, session))
+}
+
+/// Stage a content-level edit (issue #114) for the current text
+/// selection.
+///
+/// The rewrite is computed from the session's retained source contents
+/// and staged as the pending edit of the text view; the confirmation
+/// modal shows it and the controller performs the write-back on
+/// approval. A selection that carries no source line is a silent no-op,
+/// like an empty transfer.
+fn stage_text_op(
+    session: &mut SessionView,
+    side: TextSide,
+    op: TextOp,
+) -> SessionAction {
+    let Some(selection) = session.text_selection() else {
+        return SessionAction::None;
+    };
+    let Some(text) = session.text_mut() else {
+        return SessionAction::None;
+    };
+    // The command's side is the one the operation reads from; make it
+    // the highlighted content side so the view matches what will run.
+    text.content_side = side;
+    let Some(edit) = apply_text_op(
+        &text.source.left,
+        &text.source.right,
+        &text.merged_rows,
+        selection.rows,
+        side,
+        op,
+    ) else {
+        return SessionAction::None;
+    };
+    text.pending_text_op = Some(edit);
+    session.ui.mode = SessionMode::TextConfirm;
+    SessionAction::None
+}
+
 /// Handle a key for the open save-overwrite prompt.
 ///
 /// The prompt owns `y` (replace the saved session) and `n`/`Esc` (take
@@ -2050,6 +2171,8 @@ fn swap_sides(session: &mut SessionView) {
         SessionContent::Text(text) => {
             std::mem::swap(&mut text.source.left, &mut text.source.right);
             text.recompare_with_rules();
+            // The staged content edit refers to the old orientation.
+            text.pending_text_op = None;
         }
     }
     if is_dir {
@@ -3918,5 +4041,81 @@ mod tests {
             SessionAction::None
         );
         assert_eq!(session.core.left.path(), PathBuf::from("/right"));
+    }
+
+    #[test]
+    fn content_key_stages_an_edit_and_y_executes_it() {
+        let mut session = text_session();
+        // Row 2 carries `c` on the left and `C` on the right.
+        session.set_cursor(Some(2));
+        // `c` copies the right side's line onto the left: the command
+        // stages the rewrite and opens the confirmation modal instead of
+        // acting directly.
+        assert_eq!(
+            press(&mut session, KeyCode::Char('c')),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::TextConfirm);
+        {
+            let text = session.text().unwrap();
+            let edit = text.pending_text_op.as_ref().expect("staged edit");
+            assert_eq!(edit.line_count, 1);
+            assert_eq!(
+                edit.left.as_deref(),
+                Some("a\nb\nC\nd\ne\nf\ng\nh\ni\nj\n")
+            );
+            assert_eq!(edit.right, None);
+            // The command's side becomes the highlighted content side.
+            assert_eq!(text.content_side, TextSide::Right);
+        }
+        // `y` closes the modal and hands the staged edit to the
+        // controller.
+        assert_eq!(
+            press(&mut session, KeyCode::Char('y')),
+            Some(SessionAction::ExecuteTextOp)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+        // The edit stays staged for the write-back task to pick up.
+        assert!(session.text().unwrap().pending_text_op.is_some());
+    }
+
+    #[test]
+    fn content_confirm_can_be_rejected_and_empty_selections_are_no_ops() {
+        let mut session = text_session();
+        // No row selected: the content key stages nothing and opens no
+        // modal.
+        assert_eq!(
+            press(&mut session, KeyCode::Char('d')),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+        assert!(session.text().unwrap().pending_text_op.is_none());
+
+        session.set_cursor(Some(2));
+        assert_eq!(
+            press(&mut session, KeyCode::Char('v')),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::TextConfirm);
+        // `n` discards the staged edit and returns to normal input.
+        assert_eq!(
+            press(&mut session, KeyCode::Char('n')),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+        assert!(session.text().unwrap().pending_text_op.is_none());
+    }
+
+    #[test]
+    fn swap_sides_drops_a_staged_content_edit() {
+        let mut session = text_session();
+        session.set_cursor(Some(2));
+        press(&mut session, KeyCode::Char('c'));
+        assert_eq!(session.ui.mode, SessionMode::TextConfirm);
+        // The staged edit refers to the old orientation; a swap (here
+        // through the menu path, which works behind the modal) must drop
+        // it.
+        run_menu_command(&mut session, Cmd::SwapSides);
+        assert!(session.text().unwrap().pending_text_op.is_none());
     }
 }

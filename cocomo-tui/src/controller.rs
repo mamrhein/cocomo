@@ -32,12 +32,13 @@ use cocomo_lib::{
     CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntryStatus,
     Endpoint, FsError, FsPair, Grammar, NodeFileSystem, NullPrompter,
     Prompter, Provider, SessionConfig, SessionType as LibSessionType,
-    SyncOperation, SyncResult, SyncRules, compare_texts, default_session_dir,
-    execute_transfers, list_saved_sessions,
+    SyncOperation, SyncResult, SyncRules, TextContentEdit, compare_texts,
+    default_session_dir, execute_transfers, list_saved_sessions,
     report::generate_report,
     resolve_final_target, resolve_follow_links, sanitize_session_file_name,
     session_file_exists_in,
     workspace::{WindowWorkspace, Workspace},
+    write_content,
 };
 use ratatui_kit::crossterm::event::{KeyCode, KeyEvent};
 
@@ -480,6 +481,16 @@ fn active_session_id() -> Option<usize> {
     state.read().active().map(|s| s.core.id)
 }
 
+/// The id of the active session when it is a text-comparison session.
+fn active_text_session_id() -> Option<usize> {
+    let state = APP_STATE.state();
+    state
+        .read()
+        .active()
+        .filter(|s| s.content.is_text())
+        .map(|s| s.core.id)
+}
+
 /// The session inputs an async task needs, captured under a single read
 /// lock so that no guard is ever held across an `await`.
 struct SessionSnapshot {
@@ -631,6 +642,14 @@ impl TransferSnapshot {
             }),
         }
     }
+}
+
+/// The inputs of a pending content-level edit (issue #114), captured
+/// under one read lock while the confirmation modal is approved.
+struct TextOpSnapshot {
+    left: Endpoint,
+    right: Endpoint,
+    edit: TextContentEdit,
 }
 
 /// What a transfer task must write back: a fresh comparison for a dir
@@ -1080,6 +1099,73 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 },
                 "Sync execution failed",
                 "Syncing",
+            );
+        }
+        SessionAction::ExecuteTextOp => {
+            let Some(id) = active_text_session_id() else {
+                return;
+            };
+            spawn_task(
+                move |app| {
+                    let session = app.session(id)?;
+                    let edit = session.text()?.pending_text_op.clone()?;
+                    Some(TextOpSnapshot {
+                        left: session.core.left.clone(),
+                        right: session.core.right.clone(),
+                        edit,
+                    })
+                },
+                move |snapshot| async move {
+                    // Write each rewritten side through its provider's
+                    // write path; an orphan side (a missing file) is
+                    // created on demand. The edit was computed from the
+                    // view's retained contents, so the in-memory source
+                    // and the file stay identical; no re-read is needed.
+                    if let Some(content) = &snapshot.edit.left {
+                        write_content(
+                            snapshot.left.fs(),
+                            snapshot.left.path(),
+                            content,
+                        )
+                        .await?;
+                    }
+                    if let Some(content) = &snapshot.edit.right {
+                        write_content(
+                            snapshot.right.fs(),
+                            snapshot.right.path(),
+                            content,
+                        )
+                        .await?;
+                    }
+                    Ok(snapshot.edit)
+                },
+                move |app, edit| {
+                    let Some(s) = app.session_mut(id) else {
+                        return;
+                    };
+                    let Some(text) = s.text_mut() else {
+                        return;
+                    };
+                    text.pending_text_op = None;
+                    if let Some(content) = edit.left {
+                        text.source.left = content;
+                    }
+                    if let Some(content) = edit.right {
+                        text.source.right = content;
+                    }
+                    // Re-run the diff so the table shows the edited
+                    // contents (issue #114, plan step 2).
+                    text.recompare_with_rules();
+                    // The edited side may have lost lines, so drop the
+                    // drag anchor and keep the selection in range.
+                    s.ui.selection_anchor = None;
+                    let rows = s.row_count();
+                    if s.ui.table_state.selected().is_some_and(|i| i >= rows) {
+                        s.ui.table_state.select(rows.checked_sub(1));
+                    }
+                },
+                "Content edit failed",
+                "Applying content edit",
             );
         }
         SessionAction::SaveSession { name, overwrite } => {
@@ -1610,6 +1696,12 @@ pub(crate) fn dispatch_report_key(key: KeyEvent) -> bool {
 /// Handle a key press for the open sync approval modal.
 pub(crate) fn dispatch_sync_confirm_key(key: KeyEvent) -> bool {
     dispatch_key(|s| matches!(s.ui.mode, SessionMode::SyncConfirm), key)
+}
+
+/// Handle a key press for the open content-edit confirmation modal
+/// (issue #114).
+pub(crate) fn dispatch_text_confirm_key(key: KeyEvent) -> bool {
+    dispatch_key(|s| matches!(s.ui.mode, SessionMode::TextConfirm), key)
 }
 
 /// Handle a key press for the open save-overwrite prompt.

@@ -158,8 +158,9 @@ pub use sync::{
 };
 pub use text::{
     AlignmentMode, LineInfo, MergedDiffRow, MergedRowStatus,
-    TextCompareSettings, TextDiff, TextDifference, Token, WhitespaceMode,
-    compare_texts, lines_equal,
+    TextCompareSettings, TextContentEdit, TextDiff, TextDifference, TextOp,
+    TextSide, Token, WhitespaceMode, apply_text_op, compare_texts,
+    lines_equal, write_content,
 };
 // Re-exported so callers can build cancellation tokens without depending
 // on `tokio-util` directly.

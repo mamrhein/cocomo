@@ -21,14 +21,21 @@
 
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     fmt,
     hash::{Hash, Hasher},
+    path::Path,
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
 
-use crate::grammar::{Grammar, Importance};
+use crate::{
+    error::{FsError, FsOperation},
+    fs::WritableFileSystem,
+    grammar::{Grammar, Importance},
+};
 
 /// Granularity at which text comparison operates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -908,6 +915,308 @@ pub fn lines_equal(
     settings.normalize_line(left) == settings.normalize_line(right)
 }
 
+// ---------------------------------------------------------------------------
+// Content-level edits (issue #114)
+// ---------------------------------------------------------------------------
+
+/// The side of a text diff a content-level operation acts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextSide {
+    /// The left (old) file.
+    Left,
+    /// The right (new) file.
+    #[default]
+    Right,
+}
+
+impl TextSide {
+    /// The other side of the comparison.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// The side's display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// The line `row` carries on this side, `None` when the row is blank
+    /// here.
+    pub fn line(self, row: &MergedDiffRow) -> Option<&LineInfo> {
+        match self {
+            Self::Left => row.left.as_ref(),
+            Self::Right => row.right.as_ref(),
+        }
+    }
+}
+
+/// A content-level operation on the lines of a selected merged-row range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextOp {
+    /// Copy the selected lines of the source side onto the other side.
+    Copy,
+    /// Copy the selected lines onto the other side *and* drop them from
+    /// the source side.
+    Move,
+    /// Drop the selected lines from their side.
+    Delete,
+}
+
+impl TextOp {
+    /// The operation's display label (the imperative verb).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Move => "Move",
+            Self::Delete => "Delete",
+        }
+    }
+}
+
+/// The full-content rewrite a content-level operation produces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextContentEdit {
+    /// The operation that produced this edit.
+    pub op: TextOp,
+    /// The side whose selected lines the operation read.
+    pub side: TextSide,
+    /// Number of source lines the splice moved or dropped.
+    pub line_count: usize,
+    /// New content of the left file, `None` when the left stays as is.
+    pub left: Option<String>,
+    /// New content of the right file, `None` when the right stays as is.
+    pub right: Option<String>,
+}
+
+impl TextContentEdit {
+    /// One-line description of the edit for the confirmation dialog.
+    pub fn summary(&self) -> String {
+        let lines = if self.line_count == 1 {
+            "1 line".to_string()
+        } else {
+            format!("{} lines", self.line_count)
+        };
+        match self.op {
+            TextOp::Delete => {
+                format!("Delete {lines} from the {} file.", self.side.label())
+            }
+            TextOp::Copy | TextOp::Move => format!(
+                "{} {lines} {} \u{2192} {}.",
+                self.op.label(),
+                self.side.label(),
+                self.side.other().label()
+            ),
+        }
+    }
+}
+
+/// Apply content-level operation `op` to the inclusive merged-row range
+/// `rows` (indices as produced by [`TextDiff::merged_rows`]) of the diff
+/// between `left` and `right`.
+///
+/// The operation splices the selected lines of `side` into the other
+/// side's content (Copy/Move) or drops them from their own side
+/// (Delete): `Copy` rewrites the target side only, `Move` rewrites both
+/// sides, and `Delete` rewrites the source side. Selected rows whose
+/// source cell is blank contribute no lines; the target range a Copy/Move
+/// replaces is the target-side lines the selection covers — a selection
+/// that covers none is a pure insertion before the first target line
+/// below it (or at the end of the file).
+///
+/// Returns `None` when the selection carries no source line or `rows`
+/// does not address any merged row. Lines skipped by the compare
+/// settings inside a covered raw range travel with the splice: the row
+/// model addresses raw file regions, not the filtered comparison.
+pub fn apply_text_op(
+    left: &str,
+    right: &str,
+    merged: &[MergedDiffRow],
+    rows: (usize, usize),
+    side: TextSide,
+    op: TextOp,
+) -> Option<TextContentEdit> {
+    if merged.is_empty() {
+        return None;
+    }
+    let (row_from, row_to) = (rows.0, rows.1.min(merged.len() - 1));
+    if row_from > row_to {
+        return None;
+    }
+    // The raw line numbers the selection covers on each side; within a
+    // contiguous row range each side's lines are contiguous.
+    let mut src: Vec<&LineInfo> = Vec::new();
+    let mut tgt: Vec<usize> = Vec::new();
+    for row in &merged[row_from..=row_to] {
+        if let Some(line) = side.line(row) {
+            src.push(line);
+        }
+        if let Some(line) = side.other().line(row) {
+            tgt.push(line.number);
+        }
+    }
+    if src.is_empty() {
+        return None;
+    }
+    let src_nums: Vec<usize> = src.iter().map(|line| line.number).collect();
+    let src_contents: Vec<&str> =
+        src.iter().map(|line| line.content.as_str()).collect();
+    let target = side.other();
+    let rewrite_target = |content: &str| -> String {
+        match (tgt.first(), tgt.last()) {
+            (Some(&from), Some(&to)) => {
+                splice_lines(content, from, to, &src_contents)
+            }
+            _ => {
+                // Pure insertion: before the first target line the rows
+                // below the selection carry, or at the end of the file.
+                let before = merged[row_to + 1..]
+                    .iter()
+                    .find_map(|row| target.line(row))
+                    .map_or(usize::MAX, |line| line.number);
+                splice_lines(
+                    content,
+                    before,
+                    before.saturating_sub(1),
+                    &src_contents,
+                )
+            }
+        }
+    };
+    let (new_left, new_right) = match (op, side) {
+        (TextOp::Delete, TextSide::Left) => {
+            (Some(remove_lines(left, &src_nums)), None)
+        }
+        (TextOp::Delete, TextSide::Right) => {
+            (None, Some(remove_lines(right, &src_nums)))
+        }
+        (TextOp::Copy, TextSide::Left) => (None, Some(rewrite_target(right))),
+        (TextOp::Copy, TextSide::Right) => (Some(rewrite_target(left)), None),
+        (TextOp::Move, TextSide::Left) => (
+            Some(remove_lines(left, &src_nums)),
+            Some(rewrite_target(right)),
+        ),
+        (TextOp::Move, TextSide::Right) => (
+            Some(rewrite_target(left)),
+            Some(remove_lines(right, &src_nums)),
+        ),
+    };
+    Some(TextContentEdit {
+        op,
+        side,
+        line_count: src_nums.len(),
+        left: new_left,
+        right: new_right,
+    })
+}
+
+/// Write the full `content` to `path` through `fs`'s write path, creating
+/// the file on demand: a missing file (an orphan side of a comparison)
+/// is created in its parent directory before the write.
+pub async fn write_content<N>(
+    fs: &N,
+    path: &Path,
+    content: &str,
+) -> Result<(), FsError>
+where
+    N: WritableFileSystem<Nid = u64> + ?Sized,
+{
+    let id = match fs.resolve_path(path).await {
+        Ok(id) => crate::FileId::new(*id.get()),
+        Err(FsError::NotFound { .. }) => {
+            let name =
+                path.file_name().ok_or_else(|| FsError::InvalidArgument {
+                    operation: FsOperation::CreateFile,
+                    path: path.to_path_buf(),
+                    message: "path has no file name".into(),
+                })?;
+            let parent =
+                path.parent().ok_or_else(|| FsError::InvalidArgument {
+                    operation: FsOperation::CreateFile,
+                    path: path.to_path_buf(),
+                    message: "path has no parent directory".into(),
+                })?;
+            let parent_id = fs.resolve_path(parent).await?;
+            fs.create_file(
+                crate::DirId::new(*parent_id.get()),
+                OsStr::new(name),
+            )
+            .await?
+        }
+        Err(e) => return Err(e),
+    };
+    fs.write_node(id, Bytes::from(content.to_string())).await
+}
+
+/// The raw lines of `content` (without terminators) plus a flag telling
+/// whether the file ends with a newline.
+fn raw_lines(content: &str) -> (Vec<&str>, bool) {
+    if content.is_empty() {
+        return (Vec::new(), false);
+    }
+    let trailing = content.ends_with('\n');
+    let body = if trailing {
+        &content[..content.len() - 1]
+    } else {
+        content
+    };
+    (body.split('\n').collect(), trailing)
+}
+
+/// Re-join raw lines, restoring the trailing newline of the file they
+/// came from.
+fn join_lines(lines: &[String], trailing: bool) -> String {
+    let mut out = lines.join("\n");
+    if trailing && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Splice `inserted` (raw line contents without terminators) into
+/// `content`, replacing the 1-based inclusive raw line range
+/// `from..=to`. An empty range (`to < from`) inserts before line `from`;
+/// a `from` past the last line appends at the end of the file. The
+/// file's trailing-newline state is preserved.
+fn splice_lines(
+    content: &str,
+    from: usize,
+    to: usize,
+    inserted: &[&str],
+) -> String {
+    let (lines, trailing) = raw_lines(content);
+    let start = from.saturating_sub(1).min(lines.len());
+    let end = if to < from {
+        start
+    } else {
+        to.min(lines.len())
+    };
+    let mut out: Vec<String> =
+        Vec::with_capacity(lines.len() + inserted.len());
+    out.extend(lines[..start].iter().map(|line| line.to_string()));
+    out.extend(inserted.iter().map(|line| line.to_string()));
+    out.extend(lines[end..].iter().map(|line| line.to_string()));
+    join_lines(&out, trailing)
+}
+
+/// Drop the 1-based raw lines listed in `numbers` (ascending, as taken
+/// from the merged rows) from `content`.
+fn remove_lines(content: &str, numbers: &[usize]) -> String {
+    let (lines, trailing) = raw_lines(content);
+    let kept: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| numbers.binary_search(&(index + 1)).is_err())
+        .map(|(_, line)| line.to_string())
+        .collect();
+    join_lines(&kept, trailing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,5 +1625,251 @@ mod tests {
             }
             other => panic!("unexpected difference: {other:?}"),
         }
+    }
+
+    // -- content-level edits (issue #114) ---------------------------------
+
+    fn merged(left: &str, right: &str) -> Vec<MergedDiffRow> {
+        compare_texts(left, right, &default_settings()).merged_rows()
+    }
+
+    #[test]
+    fn copy_replaces_covered_target_lines() {
+        let left = "alpha\nbeta\n";
+        let right = "alpha\ngamma\n";
+        let rows = merged(left, right);
+        // Row 1 carries `beta` on the left and `gamma` on the right.
+        let edit = apply_text_op(
+            left,
+            right,
+            &rows,
+            (1, 1),
+            TextSide::Right,
+            TextOp::Copy,
+        )
+        .expect("edit");
+        assert_eq!(edit.line_count, 1);
+        assert_eq!(edit.left.as_deref(), Some("alpha\ngamma\n"));
+        assert_eq!(edit.right, None);
+    }
+
+    #[test]
+    fn copy_inserts_when_target_side_is_blank() {
+        let left = "alpha\nbeta\n";
+        let right = "alpha\ngamma\nbeta\n";
+        let rows = merged(left, right);
+        // The row carrying `gamma` is blank on the left: the copy is a
+        // pure insertion before the next left line.
+        let row = rows
+            .iter()
+            .position(|row| {
+                row.right.as_ref().is_some_and(|l| l.content == "gamma")
+            })
+            .expect("gamma row");
+        let edit = apply_text_op(
+            left,
+            right,
+            &rows,
+            (row, row),
+            TextSide::Right,
+            TextOp::Copy,
+        )
+        .expect("edit");
+        assert_eq!(edit.left.as_deref(), Some("alpha\ngamma\nbeta\n"));
+        assert_eq!(edit.right, None);
+    }
+
+    #[test]
+    fn copy_appends_at_end_of_file() {
+        let left = "a\nb\n";
+        let right = "a\n";
+        let rows = merged(left, right);
+        // The row carrying `b` is blank on the right and no row below it
+        // carries a right line: the copy appends at the end.
+        let row = rows
+            .iter()
+            .position(|row| {
+                row.left.as_ref().is_some_and(|l| l.content == "b")
+            })
+            .expect("b row");
+        let edit = apply_text_op(
+            left,
+            right,
+            &rows,
+            (row, row),
+            TextSide::Left,
+            TextOp::Copy,
+        )
+        .expect("edit");
+        assert_eq!(edit.right.as_deref(), Some("a\nb\n"));
+    }
+
+    #[test]
+    fn move_rewrites_both_sides() {
+        let left = "alpha\nbeta\n";
+        let right = "alpha\n";
+        let rows = merged(left, right);
+        let edit = apply_text_op(
+            left,
+            right,
+            &rows,
+            (1, 1),
+            TextSide::Left,
+            TextOp::Move,
+        )
+        .expect("edit");
+        assert_eq!(edit.left.as_deref(), Some("alpha\n"));
+        assert_eq!(edit.right.as_deref(), Some("alpha\nbeta\n"));
+    }
+
+    #[test]
+    fn delete_drops_source_lines() {
+        let left = "alpha\nbeta\ngamma\n";
+        let right = "alpha\nbeta\ngamma\n";
+        let rows = merged(left, right);
+        let edit = apply_text_op(
+            left,
+            right,
+            &rows,
+            (0, 1),
+            TextSide::Right,
+            TextOp::Delete,
+        )
+        .expect("edit");
+        assert_eq!(edit.line_count, 2);
+        assert_eq!(edit.left, None);
+        assert_eq!(edit.right.as_deref(), Some("gamma\n"));
+    }
+
+    #[test]
+    fn edits_preserve_missing_trailing_newline() {
+        let left = "alpha\nbeta";
+        let right = "alpha\ngamma";
+        let rows = merged(left, right);
+        let edit = apply_text_op(
+            left,
+            right,
+            &rows,
+            (1, 1),
+            TextSide::Right,
+            TextOp::Copy,
+        )
+        .expect("edit");
+        assert_eq!(edit.left.as_deref(), Some("alpha\ngamma"));
+    }
+
+    #[test]
+    fn copy_multi_row_selection() {
+        let left = "a\nb\nc\nd\n";
+        let right = "a\nX\nd\n";
+        let rows = merged(left, right);
+        // Select the two rows carrying `b` and `c` on the left and copy
+        // them onto the row carrying `X` on the right.
+        let from = rows
+            .iter()
+            .position(|row| {
+                row.left.as_ref().is_some_and(|l| l.content == "b")
+            })
+            .expect("b row");
+        let to = rows
+            .iter()
+            .position(|row| {
+                row.left.as_ref().is_some_and(|l| l.content == "c")
+            })
+            .expect("c row");
+        let edit = apply_text_op(
+            left,
+            right,
+            &rows,
+            (from, to),
+            TextSide::Left,
+            TextOp::Copy,
+        )
+        .expect("edit");
+        assert_eq!(edit.line_count, 2);
+        assert_eq!(edit.right.as_deref(), Some("a\nb\nc\nd\n"));
+    }
+
+    #[test]
+    fn apply_text_op_rejects_degenerate_selections() {
+        let left = "alpha\n";
+        let right = "beta\n";
+        let rows = merged(left, right);
+        // A selection entirely past the row model.
+        assert!(
+            apply_text_op(
+                left,
+                right,
+                &rows,
+                (9, 10),
+                TextSide::Right,
+                TextOp::Copy
+            )
+            .is_none()
+        );
+        // A selection whose source side is blank carries no lines.
+        assert!(
+            apply_text_op(
+                "alpha\n",
+                "alpha\nbeta\n",
+                &merged("alpha\n", "alpha\nbeta\n"),
+                (1, 1),
+                TextSide::Left,
+                TextOp::Delete,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_content_overwrites_existing_file() {
+        use crate::{fs::NodeFileSystem, mockfs::MockFs};
+        let fs = MockFs::new("mock").with_file("/root/a.txt", "old");
+        write_content(&fs, Path::new("/root/a.txt"), "new\n")
+            .await
+            .expect("write");
+        let id = fs.resolve_path(Path::new("/root/a.txt")).await.unwrap();
+        let bytes = fs
+            .read_node(crate::FileId::new(*id.get()), None)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"new\n");
+    }
+
+    #[tokio::test]
+    async fn write_content_creates_missing_file() {
+        use crate::{fs::NodeFileSystem, mockfs::MockFs};
+        let fs = MockFs::new("mock").with_dir("/root");
+        write_content(&fs, Path::new("/root/new.txt"), "created\n")
+            .await
+            .expect("write");
+        let id = fs.resolve_path(Path::new("/root/new.txt")).await.unwrap();
+        let bytes = fs
+            .read_node(crate::FileId::new(*id.get()), None)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"created\n");
+    }
+
+    #[tokio::test]
+    async fn write_content_propagates_fs_errors() {
+        use crate::{
+            error::{FsError, FsOperation},
+            mockfs::MockFs,
+        };
+        let fs = MockFs::new("mock")
+            .with_file("/root/ro.txt", "old")
+            .with_error(
+                "/root/ro.txt",
+                FsError::PermissionDenied {
+                    operation: FsOperation::Write,
+                    path: "/root/ro.txt".into(),
+                    message: String::new(),
+                },
+            );
+        let err = write_content(&fs, Path::new("/root/ro.txt"), "new")
+            .await
+            .expect_err("error");
+        assert!(matches!(err, FsError::PermissionDenied { .. }));
     }
 }

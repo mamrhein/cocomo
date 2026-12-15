@@ -40,6 +40,7 @@ use super::{
     settings_modal::SettingsModal,
     sync_confirm::SyncConfirmModal,
     tab_bar::TabBar,
+    text_confirm::TextConfirmModal,
     text_diff::TextCompareView,
     theme::CocomoTheme,
     transfer_dialog::TransferDialog,
@@ -603,6 +604,9 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // Sync execution approval, driven by the active session's
             // sync-confirm mode.
             SyncConfirmModal()
+            // Content-edit approval, driven by the active session's
+            // text-confirm mode (issue #114).
+            TextConfirmModal()
             // Save-overwrite prompt, driven by the active session's
             // save-overwrite mode (a save whose name clashed).
             SaveOverwriteModal()

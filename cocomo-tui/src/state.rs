@@ -23,11 +23,12 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+pub use cocomo_lib::TextSide;
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, Grammar,
     MergedDiffRow, SessionSettings, SummaryBucket, SyncOperation, SyncResult,
-    TextCompareSettings, TextDiff, TransferAction, TransferItem,
-    WhitespaceMode, compare_texts,
+    TextCompareSettings, TextContentEdit, TextDiff, TransferAction,
+    TransferItem, WhitespaceMode, compare_texts,
     filter::DisplayFilters,
     report::{ReportConfig, ReportFormat},
     resolve_copy_options, resolve_follow_links,
@@ -73,6 +74,12 @@ pub enum SessionMode {
     /// [`SessionMode::Transfer`], the modal's exclusive input layer owns
     /// every key while it is open, so this is not a text-entry mode either.
     SyncConfirm,
+    /// The content-edit confirmation modal is open for a pending
+    /// content-level Copy/Move/Delete (issue #114). Like
+    /// [`SessionMode::SyncConfirm`], the modal's exclusive input layer
+    /// owns every key while it is open, so this is not a text-entry mode
+    /// either.
+    TextConfirm,
     /// A save name clashed with an already saved session; the overwrite
     /// prompt awaits the decision, carrying the clashed `name`. Like
     /// [`SessionMode::SyncConfirm`], the modal's exclusive input layer owns
@@ -785,6 +792,10 @@ pub enum SessionAction {
     /// Execute the planned sync; dispatched when the confirmation modal is
     /// approved.
     ExecuteSync,
+    /// Write the pending content-level edit of the active text session
+    /// back to its files; dispatched when the content-edit confirmation
+    /// modal is approved (issue #114).
+    ExecuteTextOp,
     /// Save the current session config to a file.
     ///
     /// With `overwrite` set to `false` the controller checks for a name
@@ -1070,16 +1081,6 @@ pub struct TextSource {
     pub rules: TextRules,
 }
 
-/// The side of a text diff a content-level operation acts on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TextSide {
-    /// The left (old) file.
-    Left,
-    /// The right (new) file.
-    #[default]
-    Right,
-}
-
 /// A content-level selection in the text view (issue #114).
 ///
 /// Addresses the rows a content-level Copy/Move/Delete operation acts
@@ -1127,6 +1128,9 @@ pub struct TextDiffView {
     pub revision: u64,
     /// Side a content-level operation (Copy/Move/Delete) acts on.
     pub content_side: TextSide,
+    /// The staged content edit awaiting approval in the confirmation
+    /// modal, `None` while no edit is pending.
+    pub pending_text_op: Option<TextContentEdit>,
 }
 
 impl TextDiffView {
@@ -1235,6 +1239,7 @@ impl SessionView {
                 source,
                 revision: 0,
                 content_side: TextSide::default(),
+                pending_text_op: None,
             }),
             ui: UiState::default(),
         }
