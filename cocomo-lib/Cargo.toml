@@ -17,7 +17,7 @@ keychain = []
 prompt = ["dep:rpassword"]
 
 [dependencies]
-async_ftp = "6.0.0"
+async_ftp = { version = "6.0.0", features = ["secure"] }
 async-trait = "0.1"
 base64 = "0.23"
 bitflags = "2"
@@ -44,9 +44,11 @@ sha2 = "0.11"
 similar = "3.2"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = "0.23"
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
+webpki-roots = "0.22"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

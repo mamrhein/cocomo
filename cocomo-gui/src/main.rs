@@ -443,7 +443,7 @@ mod tests {
         }
     }
 
-    /// Give the FTP test credentials, so a stalled FTP endpoint reaches
+    /// Give the FTPS test credentials, so a stalled FTP endpoint reaches
     /// the network stage instead of failing on authentication first. The
     /// variables are never restored: nextest runs every test in its own
     /// process (see [`redirect_config_dir`]).
@@ -451,8 +451,8 @@ mod tests {
         // SAFETY: nextest runs every test in its own process, and no
         // other thread reads the environment at this point.
         unsafe {
-            std::env::set_var("COCOMO_FTP_USER", "tester");
-            std::env::set_var("COCOMO_FTP_PASSWORD", "secret");
+            std::env::set_var("COCOMO_FTPS_USER", "tester");
+            std::env::set_var("COCOMO_FTPS_PASSWORD", "secret");
         }
     }
 
@@ -553,7 +553,7 @@ mod tests {
         cx.update(|cx| {
             resolve_startup_in_window(
                 PendingStartupSession {
-                    left: format!("ftp://127.0.0.1:{port}/pub"),
+                    left: format!("ftps://127.0.0.1:{port}/pub"),
                     right: None,
                     profile: None,
                     content: false,

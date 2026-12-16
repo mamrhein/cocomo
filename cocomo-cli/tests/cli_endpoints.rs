@@ -83,10 +83,10 @@ mod cross_provider_pairs {
         // bounded even if the environment does supply a
         // `COCOMO_FTP_PASSWORD`.
         cmd()
-            .env_remove("COCOMO_FTP_USER")
-            .env_remove("COCOMO_FTP_PASSWORD")
+            .env_remove("COCOMO_FTPS_USER")
+            .env_remove("COCOMO_FTPS_PASSWORD")
             .timeout(Duration::from_secs(30))
-            .args(["dir", "compare", "./src", "ftp://ftp.invalid/pub/src"])
+            .args(["dir", "compare", "./src", "ftps://ftp.invalid/pub/src"])
             .assert()
             .code(2)
             .stderr(predicate::str::contains("authentication required"))
@@ -96,13 +96,13 @@ mod cross_provider_pairs {
     #[test]
     fn remote_vs_local_sync_reaches_remote_auth() {
         cmd()
-            .env_remove("COCOMO_FTP_USER")
-            .env_remove("COCOMO_FTP_PASSWORD")
+            .env_remove("COCOMO_FTPS_USER")
+            .env_remove("COCOMO_FTPS_PASSWORD")
             .timeout(Duration::from_secs(30))
             .args([
                 "dir",
                 "sync",
-                "ftp://ftp.invalid/pub/mirror",
+                "ftps://ftp.invalid/pub/mirror",
                 "./mirror",
                 "--mirror-right",
             ])
@@ -118,14 +118,14 @@ mod cross_provider_pairs {
         // each side resolves on its own and the first fails credential
         // resolution.
         cmd()
-            .env_remove("COCOMO_FTP_USER")
-            .env_remove("COCOMO_FTP_PASSWORD")
+            .env_remove("COCOMO_FTPS_USER")
+            .env_remove("COCOMO_FTPS_PASSWORD")
             .timeout(Duration::from_secs(30))
             .args([
                 "dir",
                 "compare",
-                "ftp://host-a.invalid/pub",
-                "ftp://host-b.invalid/pub",
+                "ftps://host-a.invalid/pub",
+                "ftps://host-b.invalid/pub",
             ])
             .assert()
             .code(2)
@@ -139,14 +139,14 @@ mod cross_provider_pairs {
         // services both sides; the run fails on the credential resolution
         // instead (no TTY, no secret), never on a provider-count refusal.
         cmd()
-            .env_remove("COCOMO_FTP_USER")
-            .env_remove("COCOMO_FTP_PASSWORD")
+            .env_remove("COCOMO_FTPS_USER")
+            .env_remove("COCOMO_FTPS_PASSWORD")
             .timeout(Duration::from_secs(30))
             .args([
                 "dir",
                 "compare",
-                "ftp://ftp.invalid/pub/a",
-                "ftp://ftp.invalid/pub/b",
+                "ftps://ftp.invalid/pub/a",
+                "ftps://ftp.invalid/pub/b",
             ])
             .assert()
             .code(2)
@@ -161,29 +161,29 @@ mod cross_provider_pairs {
         // its own credential problem instead.
         let dir = create_same_text_files();
         cmd()
-            .env_remove("COCOMO_FTP_USER")
-            .env_remove("COCOMO_FTP_PASSWORD")
+            .env_remove("COCOMO_FTPS_USER")
+            .env_remove("COCOMO_FTPS_PASSWORD")
             .timeout(Duration::from_secs(30))
             .current_dir(dir.path())
             .args([
                 "text",
                 "compare",
-                "ftp://ftp.invalid/pub/a.txt",
+                "ftps://ftp.invalid/pub/a.txt",
                 "./a.txt",
             ])
             .assert()
             .code(2)
             .stderr(predicate::str::contains("cross-provider").not());
         cmd()
-            .env_remove("COCOMO_FTP_USER")
-            .env_remove("COCOMO_FTP_PASSWORD")
+            .env_remove("COCOMO_FTPS_USER")
+            .env_remove("COCOMO_FTPS_PASSWORD")
             .timeout(Duration::from_secs(30))
             .current_dir(dir.path())
             .args([
                 "text",
                 "compare",
                 "./a.txt",
-                "ftp://ftp.invalid/pub/a.txt",
+                "ftps://ftp.invalid/pub/a.txt",
             ])
             .assert()
             .code(2)
@@ -403,6 +403,12 @@ mod file_endpoints {
 /// COCOMO_FTP_USER=ftp COCOMO_FTP_PASSWORD=guest \
 ///     cargo nextest run --run-ignored all --test cli_endpoints
 /// ```
+///
+/// A plaintext URL needs the matching profile's `allow_insecure = true`
+/// opt-in, so FTPS is the default path: set
+/// `COCOMO_TEST_FTP_URL=ftps://127.0.0.1/pub` with
+/// `COCOMO_FTPS_USER`/`COCOMO_FTPS_PASSWORD` to cover the TLS connection
+/// end to end.
 mod remote_endpoints {
     use super::*;
 

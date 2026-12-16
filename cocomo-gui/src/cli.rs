@@ -490,8 +490,8 @@ mod tests {
         // so the unbounded metadata await is never exercised.
         temp_env::async_with_vars(
             [
-                ("COCOMO_FTP_USER", Some("tester")),
-                ("COCOMO_FTP_PASSWORD", Some("secret")),
+                ("COCOMO_FTPS_USER", Some("tester")),
+                ("COCOMO_FTPS_PASSWORD", Some("secret")),
             ],
             async {
                 // A listener that never accepts: the kernel completes the
@@ -502,7 +502,7 @@ mod tests {
                 let port = listener.local_addr().unwrap().port();
                 let cli = Cli::try_parse_from([
                     "cocomo-gui",
-                    &format!("ftp://127.0.0.1:{port}/pub"),
+                    &format!("ftps://127.0.0.1:{port}/pub"),
                 ])
                 .unwrap();
                 let PendingStartup::Session(pending) = cli.pending_startup()

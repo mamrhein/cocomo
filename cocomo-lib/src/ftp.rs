@@ -47,6 +47,9 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_rustls::rustls::{
+    ClientConfig, OwnedTrustAnchor, RootCertStore, ServerName,
+};
 
 use crate::{
     error::{FsError, FsOperation, Result},
@@ -87,7 +90,7 @@ pub struct FtpConfig {
     pub username: String,
     /// Password for authentication. Should be loaded from a secure store.
     pub password: String,
-    /// Use FTPS (FTP over TLS). Requires the `secure` feature of `async_ftp`.
+    /// Use FTPS (FTP over TLS).
     pub tls: bool,
     /// Optional initial working directory.
     pub root_path: Option<PathBuf>,
@@ -130,6 +133,27 @@ fn io_error_to_fs(
     path: PathBuf,
 ) -> FsError {
     crate::error::wrap(err, operation, path)
+}
+
+/// Build the rustls client configuration used for FTPS connections.
+///
+/// Certificates are validated against the bundled webpki root store, so a
+/// server presenting an unknown or mismatched certificate is refused.
+fn ftps_client_config() -> ClientConfig {
+    let mut root_store = RootCertStore::empty();
+    root_store.add_server_trust_anchors(
+        webpki_roots::TLS_SERVER_ROOTS.0.iter().map(|ta| {
+            OwnedTrustAnchor::from_subject_spki_name_constraints(
+                ta.subject,
+                ta.spki,
+                ta.name_constraints,
+            )
+        }),
+    );
+    ClientConfig::builder()
+        .with_safe_defaults()
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +325,10 @@ pub struct FtpFs {
     /// FTP configuration.
     config: FtpConfig,
     /// FTP connection, protected by a mutex. `None` means not connected.
-    pub(crate) connection: tokio::sync::Mutex<Option<FtpStream>>,
+    /// The stream is boxed because the `secure` feature inflates it with
+    /// the rustls configuration, and an unboxed stream would bloat every
+    /// `Provider` enum instance.
+    pub(crate) connection: tokio::sync::Mutex<Option<Box<FtpStream>>>,
     /// Node cache: node ID \u{2192} node.
     nodes: parking_lot::RwLock<HashMap<u64, Arc<Node>>>,
     /// Reverse lookup: absolute path \u{2192} node ID.
@@ -345,30 +372,44 @@ impl FtpFs {
     /// if configured. Returns a locked guard over the connection.
     async fn connect(
         &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<FtpStream>>> {
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Box<FtpStream>>>> {
         let mut conn = self.connection.lock().await;
         if conn.is_none() {
-            // Reject TLS when the `secure` feature is not available.
-            if self.config.tls {
-                return Err(FsError::Io {
-                    operation: FsOperation::Open,
-                    path: PathBuf::from(&*self.config.host),
-                    message: "FTPS requires the `secure` feature of async_ftp"
-                        .into(),
-                });
-            }
-
+            let host_path = PathBuf::from(&*self.config.host);
             let addr = format!("{}:{}", self.config.host, self.config.port);
             let stream = FtpStream::connect(&addr).await.map_err(|e| {
-                ftp_error_to_fs(
-                    e,
-                    FsOperation::Open,
-                    PathBuf::from(&*self.config.host),
-                )
+                ftp_error_to_fs(e, FsOperation::Open, host_path.clone())
             })?;
 
+            // Upgrade to FTPS (explicit `AUTH TLS`) when configured. The
+            // command channel is secured before any credential crosses it,
+            // and the server certificate is validated against the bundled
+            // root store for the configured host.
+            let mut stream = if self.config.tls {
+                let domain = ServerName::try_from(self.config.host.as_str())
+                    .map_err(|e| FsError::Io {
+                    operation: FsOperation::Open,
+                    path: host_path.clone(),
+                    message: format!(
+                        "invalid FTPS host `{}`: {e}",
+                        self.config.host
+                    ),
+                })?;
+                stream
+                    .into_secure(ftps_client_config(), domain)
+                    .await
+                    .map_err(|e| {
+                        ftp_error_to_fs(
+                            e,
+                            FsOperation::Open,
+                            host_path.clone(),
+                        )
+                    })?
+            } else {
+                stream
+            };
+
             // Login.
-            let mut stream = stream;
             stream
                 .login(&self.config.username, &self.config.password)
                 .await
@@ -390,7 +431,7 @@ impl FtpFs {
                 }
             }
 
-            *conn = Some(stream);
+            *conn = Some(Box::new(stream));
         }
         Ok(conn)
     }
@@ -497,9 +538,9 @@ impl FtpFs {
 
     /// Helper to get a mutable reference to the FtpStream from a MutexGuard.
     fn stream<'a>(
-        guard: &'a mut tokio::sync::MutexGuard<'_, Option<FtpStream>>,
+        guard: &'a mut tokio::sync::MutexGuard<'_, Option<Box<FtpStream>>>,
     ) -> Result<&'a mut FtpStream> {
-        guard.as_mut().ok_or(FsError::Io {
+        guard.as_deref_mut().ok_or(FsError::Io {
             operation: FsOperation::Open,
             path: PathBuf::from("(ftp stream)"),
             message: "FTP connection not established".into(),
@@ -1558,10 +1599,16 @@ mod tests {
     }
 
     #[test]
-    fn ftpfs_tls_returns_error_without_secure_feature() {
+    fn ftpfs_tls_is_not_rejected_at_connect() {
+        // `tls = true` must reach the network instead of being rejected
+        // upfront with a "secure feature" error. The port is closed, so the
+        // failure is the plain connection error, not a capability refusal.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
         let config = FtpConfig {
-            host: "ftp.example.com".into(),
-            port: 21,
+            host: "127.0.0.1".into(),
+            port,
             username: "user".into(),
             password: "pass".into(),
             tls: true,
@@ -1569,12 +1616,13 @@ mod tests {
         };
         let fs = FtpFs::new("test-ftp", config);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        // Any operation that triggers connect should fail with the TLS error.
         let result = rt.block_on(fs.metadata(Path::new("/test")));
         assert!(result.is_err());
-        let err = result.unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("secure"));
+        let msg = format!("{}", result.unwrap_err());
+        assert!(
+            !msg.contains("secure feature"),
+            "FTPS must be supported, got: {msg}"
+        );
     }
 
     #[test]

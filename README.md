@@ -14,7 +14,11 @@ URL.
 - `file:///abs/path` or `file://./rel/path` — the same location written as a
   `file://` URL.
 - `ftp://host[:port]/path` and `ftps://host[:port]/path` — a directory or
-  file on a remote FTP server (`ftps` connects with TLS by default).
+  file on a remote FTP server (`ftps` connects with TLS and validates the
+  server certificate). Because plaintext FTP sends credentials unencrypted,
+  an `ftp://` endpoint is refused unless a matching profile sets
+  `allow_insecure = true`; a profile can never downgrade an `ftps://`
+  endpoint to plaintext.
 - `s3://bucket/prefix`, `webdav://host/path` and `webdavs://host/path` —
   reserved URL shapes; the backends are not implemented yet, so these
   currently fail with an error.

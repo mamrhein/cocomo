@@ -158,6 +158,26 @@ pub enum ProviderError {
     #[error("profile `{profile}` does not match endpoint `{endpoint}`")]
     ProfileMismatch { profile: String, endpoint: String },
 
+    /// A profile tried to downgrade an endpoint that requires TLS
+    /// (`ftps://` or `webdavs://`) to a plaintext connection. The downgrade
+    /// is refused instead of silently sending credentials in cleartext.
+    #[error(
+        "profile `{profile}` sets `tls = false`, which would downgrade the \
+         secure endpoint `{endpoint}` to plaintext"
+    )]
+    TlsDowngrade { profile: String, endpoint: String },
+
+    /// A plaintext endpoint (`ftp://`) was addressed without an explicit
+    /// opt-in. Plaintext FTP sends credentials unencrypted, so resolution
+    /// fails unless the matching profile opts in via `allow_insecure =
+    /// true`.
+    #[error(
+        "`{endpoint}` is a plaintext endpoint that sends credentials \
+         unencrypted; add `allow_insecure = true` to a matching profile to \
+         allow it"
+    )]
+    PlaintextRefused { endpoint: String },
+
     /// A profile-store operation failed.
     #[error(transparent)]
     Profile(#[from] ProfileError),
@@ -240,8 +260,11 @@ impl Provider {
     ///    authenticate at connect time via an ssh-agent or the default
     ///    identity files in `~/.ssh`.
     ///
-    /// A matching profile's `tls` key overrides the TLS default implied by
-    /// the scheme (`ftps`/`webdavs`), and a profile without any secret
+    /// A profile's `tls` key may only raise security, never lower it: a
+    /// TLS scheme (`ftps`/`webdavs`) cannot be downgraded
+    /// ([`ProviderError::TlsDowngrade`]) and a plaintext FTP endpoint is
+    /// refused unless the matching profile sets `allow_insecure = true`
+    /// ([`ProviderError::PlaintextRefused`]). A profile without any secret
     /// never triggers an implicit anonymous login.
     ///
     /// The `zip` scheme addresses a local archive file, so no credentials
@@ -320,17 +343,39 @@ impl Provider {
                 .find(|p| profile_matches_endpoint(p, url)),
             (None, _) => None,
         };
-        // Step 2: collect credentials and the TLS flag.
+        // Step 2: collect credentials and resolve the TLS flag. A TLS
+        // scheme (`ftps`) can never be downgraded by a profile; a plaintext
+        // scheme (`ftp`) requires an explicit opt-in (`allow_insecure =
+        // true`) because the password would otherwise cross the wire
+        // unencrypted.
         let mut user = None;
         let mut secret = None;
         let mut tls = url.uses_tls_by_default();
         if let Some(profile) = &profile {
             if let Some(tls_key) = profile.setting("tls") {
-                // OQ2: the profile's `tls` key overrides the scheme default.
+                if url.uses_tls_by_default()
+                    && !tls_key.eq_ignore_ascii_case("true")
+                {
+                    return Err(ProviderError::TlsDowngrade {
+                        profile: profile.id.clone(),
+                        endpoint,
+                    });
+                }
                 tls = tls_key.eq_ignore_ascii_case("true");
             }
             user = profile.setting("username").map(str::to_owned);
             secret = profile.secrets.get("password").map(str::to_owned);
+        }
+        // Without TLS the credentials would cross the wire unencrypted, so
+        // plaintext endpoints are refused unless the matching profile
+        // explicitly opts in.
+        if !tls
+            && !profile.as_ref().is_some_and(|p| {
+                p.setting("allow_insecure")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            })
+        {
+            return Err(ProviderError::PlaintextRefused { endpoint });
         }
         if profile.is_none() {
             // Step 3: environment/keychain fallback, then a one-time TTY
@@ -1472,7 +1517,7 @@ mod tests {
     #[test]
     fn ftp_resolve_unreachable_host_fails_before_prompt() {
         let port = refused_loopback_port();
-        let url = Url::parse(&format!("ftp://127.0.0.1:{port}/pub")).unwrap();
+        let url = Url::parse(&format!("ftps://127.0.0.1:{port}/pub")).unwrap();
         let prompter = RecordingPrompter::default();
         let error = temp_env::with_vars(
             vec![
@@ -1499,7 +1544,7 @@ mod tests {
     #[test]
     fn ftp_resolve_prompts_when_reachable() {
         let (_listener, port) = reachable_loopback_port();
-        let url = Url::parse(&format!("ftp://127.0.0.1:{port}/pub")).unwrap();
+        let url = Url::parse(&format!("ftps://127.0.0.1:{port}/pub")).unwrap();
         let prompter = RecordingPrompter::default();
         // The recording prompter answers nothing, so the run still fails
         // with AuthRequired - but only after both prompts were asked.
@@ -1827,7 +1872,7 @@ mod tests {
         let store = temp_store(dir.path());
         store.add(ftp_profile()).unwrap();
         let provider = Provider::resolve(
-            &ftp_url("ftp://ftp.example.com/pub/src"),
+            &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             Some("test-ftp"),
             &Secrets::with_keychain(false),
@@ -1846,7 +1891,7 @@ mod tests {
         let store = temp_store(dir.path());
         store.add(ftp_profile()).unwrap();
         let provider = Provider::resolve(
-            &ftp_url("ftp://ftp.example.com/pub/src"),
+            &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
@@ -1893,6 +1938,100 @@ mod tests {
         assert!(matches!(error, ProviderError::ProfileMismatch { .. }));
     }
 
+    /// A profile whose `tls` key would downgrade an `ftps://` endpoint to
+    /// plaintext is refused instead of silently connecting unencrypted.
+    #[test]
+    fn resolve_ftps_refuses_profile_downgrade() {
+        let dir = tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let mut profile = ftp_profile();
+        profile.set_setting("tls".into(), "false".into());
+        store.add(profile).unwrap();
+        let error = Provider::resolve(
+            &ftp_url("ftps://ftp.example.com/pub/src"),
+            Some(&store),
+            Some("test-ftp"),
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::TlsDowngrade { .. }),
+            "expected a downgrade refusal, got {error}"
+        );
+    }
+
+    /// A profile with `tls = false` on an `ftp://` endpoint is still a
+    /// plaintext connection, so it needs the explicit opt-in as well.
+    #[test]
+    fn resolve_ftp_refuses_plaintext_without_opt_in() {
+        let dir = tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let mut profile = ftp_profile();
+        profile.set_setting("tls".into(), "false".into());
+        store.add(profile).unwrap();
+        let error = Provider::resolve(
+            &ftp_url("ftp://ftp.example.com/pub/src"),
+            Some(&store),
+            Some("test-ftp"),
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::PlaintextRefused { .. }),
+            "expected a plaintext refusal, got {error}"
+        );
+    }
+
+    /// An `ftp://` endpoint resolves once the matching profile opts in to
+    /// the insecure connection explicitly.
+    #[test]
+    fn resolve_ftp_allows_plaintext_with_opt_in() {
+        let dir = tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let mut profile = ftp_profile();
+        profile.set_setting("allow_insecure".into(), "true".into());
+        store.add(profile).unwrap();
+        let provider = Provider::resolve(
+            &ftp_url("ftp://ftp.example.com/pub/src"),
+            Some(&store),
+            Some("test-ftp"),
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap();
+        let config = ftp_config(&provider);
+        assert!(!config.tls);
+        assert_eq!(config.username, "user");
+    }
+
+    /// A profile without an explicit opt-in cannot resolve a plaintext
+    /// endpoint through the credential fallback chain either.
+    #[test]
+    fn resolve_ftp_refuses_plaintext_without_profile() {
+        temp_env::with_vars(
+            vec![
+                ("COCOMO_FTP_USER", Some("bob")),
+                ("COCOMO_FTP_PASSWORD", Some("envpass")),
+            ],
+            || {
+                let error = Provider::resolve(
+                    &ftp_url("ftp://ftp.example.com/pub/src"),
+                    None,
+                    None,
+                    &Secrets::with_keychain(false),
+                    &NullPrompter,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(error, ProviderError::PlaintextRefused { .. }),
+                    "expected a plaintext refusal, got {error}"
+                );
+            },
+        );
+    }
+
     #[test]
     fn resolve_without_credentials_fails_on_non_tty() {
         // `with_vars` also guarantees the fallback variables are unset
@@ -1904,7 +2043,7 @@ mod tests {
             ],
             || {
                 let error = Provider::resolve(
-                    &ftp_url("ftp://ftp.example.com/pub/src"),
+                    &ftp_url("ftps://ftp.example.com/pub/src"),
                     None,
                     None,
                     &Secrets::with_keychain(false),
@@ -1921,12 +2060,12 @@ mod tests {
     fn resolve_falls_back_to_environment_credentials() {
         temp_env::with_vars(
             vec![
-                ("COCOMO_FTP_USER", Some("bob")),
-                ("COCOMO_FTP_PASSWORD", Some("envpass")),
+                ("COCOMO_FTPS_USER", Some("bob")),
+                ("COCOMO_FTPS_PASSWORD", Some("envpass")),
             ],
             || {
                 let provider = Provider::resolve(
-                    &ftp_url("ftp://ftp.example.com/pub/src"),
+                    &ftp_url("ftps://ftp.example.com/pub/src"),
                     None,
                     None,
                     &Secrets::with_keychain(false),
@@ -2062,22 +2201,24 @@ mod tests {
     fn resolve_profile_tls_key_overrides_scheme_default() {
         let dir = tempdir().unwrap();
         let store = temp_store(dir.path());
-        let mut profile = Profile::new("ftps-insecure", ProviderType::Ftp);
+        let mut profile =
+            Profile::new("ftp-secure-override", ProviderType::Ftp);
         profile.set_setting("host".into(), "ftp.example.com".into());
         profile.set_setting("username".into(), "user".into());
-        profile.set_setting("tls".into(), "false".into());
+        profile.set_setting("tls".into(), "true".into());
         profile.secrets.set("password".into(), "pass".into());
         store.add(profile).unwrap();
-        // An ftps URL defaults to TLS, but the profile overrides it.
+        // An ftp URL defaults to plaintext, but a profile can raise it to
+        // TLS without an insecure opt-in (overrides may only add security).
         let provider = Provider::resolve(
-            &ftp_url("ftps://ftp.example.com/data"),
+            &ftp_url("ftp://ftp.example.com/data"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
         )
         .unwrap();
-        assert!(!ftp_config(&provider).tls);
+        assert!(ftp_config(&provider).tls);
     }
 
     #[test]
