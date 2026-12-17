@@ -204,7 +204,7 @@ impl FsFile for FtpFile {
                 // Upload the buffered data.
                 let data_copy = data.clone();
                 let path = self.path.clone();
-                let ftp_path = self.fs.to_ftp_path(&path);
+                let ftp_path = self.fs.to_ftp_path(&path)?;
                 let mut conn = self.fs.connection.lock().await;
                 let stream = conn.as_mut().ok_or(FsError::Io {
                     operation: FsOperation::Write,
@@ -421,9 +421,11 @@ impl FtpFs {
                     )
                 })?;
 
-            // Change to root directory if configured.
+            // Change to root directory if configured. The root is a path on
+            // the server, so it is used verbatim rather than translated
+            // through `to_ftp_path` (which would strip it to nothing).
             if let Some(ref root) = self.config.root_path {
-                let ftp_root = self.to_ftp_path(root);
+                let ftp_root = root.to_string_lossy().into_owned();
                 if !ftp_root.is_empty() {
                     stream.cwd(&ftp_root).await.map_err(|e| {
                         ftp_error_to_fs(e, FsOperation::Open, root.clone())
@@ -440,21 +442,19 @@ impl FtpFs {
 
     /// Convert our internal absolute path to an FTP relative path.
     ///
-    /// If `root_path` is `Some("/data")`, then `/data/sub/file.txt` becomes
-    /// `"sub/file.txt"`. If `root_path` is `None`, the path without a leading
-    /// slash is used.
-    fn to_ftp_path(&self, path: &Path) -> String {
-        let path_str = path.to_string_lossy();
-        if let Some(ref root) = self.config.root_path {
-            let root_str = root.to_string_lossy();
-            if let Some(stripped) = path_str.strip_prefix(root_str.as_ref()) {
-                return stripped.trim_start_matches('/').to_string();
-            }
-            // Fallback: use the path as-is (shouldn't happen in normal use).
-            return path_str.trim_start_matches('/').to_string();
-        }
-        // No root_path; strip leading slash if present.
-        path_str.trim_start_matches('/').to_string()
+    /// The connection changes into `root_path` at connect time, so remote
+    /// paths are relative to it: with `root_path` `Some("/data")`, logical
+    /// `/sub` and already-prefixed `/data/sub` both become `"sub"` and the
+    /// root itself becomes `""`. Stripping happens on component boundaries
+    /// only (so `/database` is not a child of `/data`), and paths that
+    /// would escape the root are rejected instead of being sent to the
+    /// server.
+    fn to_ftp_path(&self, path: &Path) -> Result<String> {
+        let rel = crate::remote_path::confine_to_root(
+            path,
+            self.config.root_path.as_deref(),
+        )?;
+        Ok(rel.to_string_lossy().into_owned())
     }
 
     /// Convert an FTP relative path (or name) into our internal absolute path.
@@ -552,25 +552,43 @@ impl FtpFs {
     /// Uses `cwd` to detect directories (if `cwd` succeeds, it is a
     /// directory). Uses `size` and `mdtm` for file metadata.
     async fn stat_path(&self, path: &Path) -> Result<Metadata> {
-        let ftp_path = self.to_ftp_path(path);
+        let ftp_path = self.to_ftp_path(path)?;
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
 
         // Ensure binary mode is set.
         let _ = stream.transfer_type(FileType::Binary).await;
 
+        // Some servers reject an empty argument, so stat the current
+        // directory explicitly when the path *is* the root.
+        let arg = if ftp_path.is_empty() {
+            "."
+        } else {
+            ftp_path.as_str()
+        };
+
+        // Remember the working directory before cd-ing so it can be
+        // restored afterwards by name.
+        let saved_cwd = stream.pwd().await.ok();
+
         // Detect if it is a directory by attempting to cd into it.
-        let is_dir = match stream.cwd(&ftp_path).await {
+        let is_dir = match stream.cwd(arg).await {
             Ok(()) => {
-                // It is a directory; navigate back.
-                let _ = stream.cwd("..").await;
+                // It is a directory; navigate back to the saved working
+                // directory. `..` cannot be trusted here: symlinks or
+                // server-side normalization can leave the shared connection
+                // in the wrong directory, corrupting later relative
+                // operations.
+                if let Some(ref dir) = saved_cwd {
+                    let _ = stream.cwd(dir).await;
+                }
                 true
             }
             Err(_) => false,
         };
 
         // Get modification time.
-        let modified = match stream.mdtm(&ftp_path).await {
+        let modified = match stream.mdtm(arg).await {
             Ok(Some(dt)) => dt,
             Ok(None) | Err(_) => Utc::now(),
         };
@@ -578,7 +596,7 @@ impl FtpFs {
         if is_dir {
             Ok(Metadata::dir(modified))
         } else {
-            let size = match stream.size(&ftp_path).await {
+            let size = match stream.size(arg).await {
                 Ok(Some(s)) => s as u64,
                 Ok(None) | Err(_) => 0,
             };
@@ -592,7 +610,7 @@ impl FtpFs {
         &self,
         dir_path: &Path,
     ) -> Result<Vec<(String, u64, DateTime<Utc>, bool)>> {
-        let ftp_dir = self.to_ftp_path(dir_path);
+        let ftp_dir = self.to_ftp_path(dir_path)?;
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
 
@@ -645,7 +663,7 @@ impl FtpFs {
 
     /// Load file content from FTP into memory.
     async fn load_file_data(&self, path: &Path) -> Result<Vec<u8>> {
-        let ftp_path = self.to_ftp_path(path);
+        let ftp_path = self.to_ftp_path(path)?;
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
         let _ = stream.transfer_type(FileType::Binary).await;
@@ -711,7 +729,7 @@ impl FtpFs {
                 });
             }
             // For ranged reads, use restart_from + get.
-            let ftp_path = self.to_ftp_path(path);
+            let ftp_path = self.to_ftp_path(path)?;
             let mut conn = self.connect().await?;
             let stream = Self::stream(&mut conn)?;
             let _ = stream.transfer_type(FileType::Binary).await;
@@ -770,7 +788,7 @@ impl FtpFs {
     }
 
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
-        let ftp_path = self.to_ftp_path(path);
+        let ftp_path = self.to_ftp_path(path)?;
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
         let _ = stream.transfer_type(FileType::Binary).await;
@@ -782,7 +800,7 @@ impl FtpFs {
     }
 
     pub(crate) async fn create_dir(&self, path: &Path) -> Result<()> {
-        let ftp_path = self.to_ftp_path(path);
+        let ftp_path = self.to_ftp_path(path)?;
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
         stream.mkdir(&ftp_path).await.map_err(|e| {
@@ -792,7 +810,7 @@ impl FtpFs {
     }
 
     pub(crate) async fn remove(&self, path: &Path) -> Result<()> {
-        let ftp_path = self.to_ftp_path(path);
+        let ftp_path = self.to_ftp_path(path)?;
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
 
@@ -806,8 +824,8 @@ impl FtpFs {
     }
 
     pub(crate) async fn rename(&self, src: &Path, dst: &Path) -> Result<()> {
-        let src_ftp = self.to_ftp_path(src);
-        let dst_ftp = self.to_ftp_path(dst);
+        let src_ftp = self.to_ftp_path(src)?;
+        let dst_ftp = self.to_ftp_path(dst)?;
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
         stream.rename(&src_ftp, &dst_ftp).await.map_err(|e| {
@@ -828,7 +846,7 @@ impl FtpFs {
     async fn remove_all_impl(&self, path: &Path) -> Result<()> {
         // Use boxed future to handle recursive async call.
         Box::pin(async {
-            let ftp_path = self.to_ftp_path(path);
+            let ftp_path = self.to_ftp_path(path)?;
             let mut conn = self.connect().await?;
             let stream = Self::stream(&mut conn)?;
 
@@ -1355,9 +1373,17 @@ mod tests {
         let fs = FtpFs::new("test", config);
 
         // Absolute path without root: strip leading slash.
-        assert_eq!(fs.to_ftp_path(Path::new("/sub/file.txt")), "sub/file.txt");
-        assert_eq!(fs.to_ftp_path(Path::new("/file.txt")), "file.txt");
-        assert_eq!(fs.to_ftp_path(Path::new("/")), "");
+        assert_eq!(
+            fs.to_ftp_path(Path::new("/sub/file.txt")).unwrap(),
+            "sub/file.txt",
+        );
+        assert_eq!(
+            fs.to_ftp_path(Path::new("/file.txt")).unwrap(),
+            "file.txt"
+        );
+        assert_eq!(fs.to_ftp_path(Path::new("/")).unwrap(), "");
+        assert_eq!(fs.to_ftp_path(Path::new("/a/../b")).unwrap(), "b");
+        assert!(fs.to_ftp_path(Path::new("/a/../..")).is_err());
     }
 
     #[test]
@@ -1367,11 +1393,33 @@ mod tests {
 
         // Path under root: strip root prefix.
         assert_eq!(
-            fs.to_ftp_path(Path::new("/data/sub/file.txt")),
+            fs.to_ftp_path(Path::new("/data/sub/file.txt")).unwrap(),
             "sub/file.txt",
         );
-        assert_eq!(fs.to_ftp_path(Path::new("/data/file.txt")), "file.txt");
-        assert_eq!(fs.to_ftp_path(Path::new("/data")), "");
+        assert_eq!(
+            fs.to_ftp_path(Path::new("/data/file.txt")).unwrap(),
+            "file.txt",
+        );
+        assert_eq!(fs.to_ftp_path(Path::new("/data")).unwrap(), "");
+        // Logical paths map under the root as well.
+        assert_eq!(
+            fs.to_ftp_path(Path::new("/sub/file.txt")).unwrap(),
+            "sub/file.txt",
+        );
+    }
+
+    #[test]
+    fn path_translation_root_boundary() {
+        // Regression test for issue #125: stripping the root must happen
+        // on component boundaries only, and `..` must not escape the root.
+        let fs = FtpFs::new("test", make_config_with_root("/data"));
+        assert_eq!(
+            fs.to_ftp_path(Path::new("/database/x")).unwrap(),
+            "database/x",
+        );
+        assert_eq!(fs.to_ftp_path(Path::new("/a/../b")).unwrap(), "b");
+        assert!(fs.to_ftp_path(Path::new("/a/../../b")).is_err());
+        assert!(fs.to_ftp_path(Path::new("/data/../../b")).is_err());
     }
 
     #[test]
@@ -1410,7 +1458,7 @@ mod tests {
         let fs = FtpFs::new("test", config);
 
         let original = PathBuf::from("/data/a/b/c.txt");
-        let ftp_rel = fs.to_ftp_path(&original);
+        let ftp_rel = fs.to_ftp_path(&original).unwrap();
         let restored = fs.to_absolute_path(&ftp_rel);
         assert_eq!(original, restored);
     }

@@ -81,6 +81,7 @@ pub mod node;
 pub mod patch;
 pub mod profile;
 pub mod provider;
+mod remote_path;
 pub mod report;
 pub mod resolver;
 pub mod scan;

@@ -706,30 +706,34 @@ impl SftpFs {
 
     /// Convert our internal absolute path to an SFTP path.
     ///
-    /// SFTP paths are absolute POSIX paths on the server. If `root_path` is
-    /// `Some("/data")`, then `/data/sub/file.txt` becomes `"/sub/file.txt"`
-    /// and the root itself becomes `"/"`. Without a `root_path`, the path is
-    /// used as-is.
-    fn to_sftp_path(&self, path: &Path) -> String {
-        let path_str = path.to_string_lossy();
-        if let Some(ref root) = self.config.root_path {
-            let root_str = root.to_string_lossy();
-            if let Some(stripped) = path_str.strip_prefix(root_str.as_ref()) {
-                // Only strip a whole path component, so `/datafoo` is not
-                // mistaken for a child of `/data`.
-                if stripped.is_empty() || stripped.starts_with('/') {
-                    if stripped.is_empty() {
-                        return "/".to_owned();
-                    }
-                    return stripped.to_string();
+    /// SFTP paths are absolute POSIX paths on the server and the session
+    /// has no notion of a working directory, so the logical path is always
+    /// mapped under `root_path`: with `root_path` `Some("/data")`, logical
+    /// `/sub` and already-prefixed `/data/sub` both become `"/data/sub"`.
+    /// Paths that would escape the root are rejected instead of being sent
+    /// to the server. Without a `root_path`, the normalized absolute path
+    /// is used.
+    fn to_sftp_path(&self, path: &Path) -> Result<String> {
+        let rel = crate::remote_path::confine_to_root(
+            path,
+            self.config.root_path.as_deref(),
+        )?;
+        let rel_str = rel.to_string_lossy();
+        match &self.config.root_path {
+            Some(root) => {
+                let mut root_str = root.to_string_lossy().into_owned();
+                while root_str.len() > 1 && root_str.ends_with('/') {
+                    root_str.pop();
                 }
+                Ok(if rel_str.is_empty() {
+                    root_str
+                } else if root_str.ends_with('/') {
+                    format!("{root_str}{rel_str}")
+                } else {
+                    format!("{root_str}/{rel_str}")
+                })
             }
-        }
-        // No root (or a path outside the root): use the absolute path.
-        if path_str.starts_with('/') {
-            path_str.to_string()
-        } else {
-            format!("/{path_str}")
+            None => Ok(format!("/{rel_str}")),
         }
     }
 
@@ -810,7 +814,7 @@ impl SftpFs {
     /// Stat a path on the SFTP server without following symlinks and return
     /// metadata.
     async fn lstat_path(&self, path: &Path) -> Result<Metadata> {
-        let sftp_path = self.to_sftp_path(path);
+        let sftp_path = self.to_sftp_path(path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         let attrs =
@@ -826,7 +830,7 @@ impl SftpFs {
         &self,
         dir_path: &Path,
     ) -> Result<Vec<(String, Metadata)>> {
-        let sftp_dir = self.to_sftp_path(dir_path);
+        let sftp_dir = self.to_sftp_path(dir_path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         let read_dir = session.read_dir(&sftp_dir).await.map_err(|e| {
@@ -923,7 +927,7 @@ impl SftpFs {
     ) -> Result<Box<dyn FsFile>> {
         let meta = self.metadata(path).await?;
 
-        let sftp_path = self.to_sftp_path(path);
+        let sftp_path = self.to_sftp_path(path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
 
@@ -981,7 +985,7 @@ impl SftpFs {
             });
         }
 
-        let sftp_path = self.to_sftp_path(path);
+        let sftp_path = self.to_sftp_path(path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         let mut file = session.open(&sftp_path).await.map_err(|e| {
@@ -1042,7 +1046,7 @@ impl SftpFs {
     }
 
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
-        let sftp_path = self.to_sftp_path(path);
+        let sftp_path = self.to_sftp_path(path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         let mut file = session.create(&sftp_path).await.map_err(|e| {
@@ -1058,7 +1062,7 @@ impl SftpFs {
     }
 
     pub(crate) async fn create_dir(&self, path: &Path) -> Result<()> {
-        let sftp_path = self.to_sftp_path(path);
+        let sftp_path = self.to_sftp_path(path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         session.create_dir(&sftp_path).await.map_err(|e| {
@@ -1068,7 +1072,7 @@ impl SftpFs {
     }
 
     pub(crate) async fn remove(&self, path: &Path) -> Result<()> {
-        let sftp_path = self.to_sftp_path(path);
+        let sftp_path = self.to_sftp_path(path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
 
@@ -1082,8 +1086,8 @@ impl SftpFs {
     }
 
     pub(crate) async fn rename(&self, src: &Path, dst: &Path) -> Result<()> {
-        let src_sftp = self.to_sftp_path(src);
-        let dst_sftp = self.to_sftp_path(dst);
+        let src_sftp = self.to_sftp_path(src)?;
+        let dst_sftp = self.to_sftp_path(dst)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         session.rename(&src_sftp, &dst_sftp).await.map_err(|e| {
@@ -1099,7 +1103,7 @@ impl SftpFs {
     }
 
     pub(crate) async fn read_link(&self, path: &Path) -> Result<PathBuf> {
-        let sftp_path = self.to_sftp_path(path);
+        let sftp_path = self.to_sftp_path(path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         let target = session.read_link(&sftp_path).await.map_err(|e| {
@@ -1113,7 +1117,7 @@ impl SftpFs {
         target: &Path,
         link: &Path,
     ) -> Result<()> {
-        let link_sftp = self.to_sftp_path(link);
+        let link_sftp = self.to_sftp_path(link)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         session
@@ -1140,7 +1144,7 @@ impl SftpFs {
                     self.remove_all_impl(&path.join(name)).await?;
                 }
 
-                let sftp_path = self.to_sftp_path(path);
+                let sftp_path = self.to_sftp_path(path)?;
                 let conn = self.connect().await?;
                 let session = Self::session(&conn)?;
                 session.remove_dir(&sftp_path).await.map_err(|e| {
@@ -1384,7 +1388,7 @@ impl WritableFileSystem for SftpFs {
         let file_path = parent_node.path().join(name);
 
         // Create the empty file on the server.
-        let sftp_path = self.to_sftp_path(&file_path);
+        let sftp_path = self.to_sftp_path(&file_path)?;
         let conn = self.connect().await?;
         let session = Self::session(&conn)?;
         session.create(&sftp_path).await.map_err(|e| {
@@ -1666,14 +1670,19 @@ mod tests {
         let config = make_config();
         let fs = SftpFs::new("test", config);
 
-        // Without a root, absolute paths are used as-is (SFTP paths are
-        // absolute on the server).
+        // Without a root, normalized absolute paths are used as-is (SFTP
+        // paths are absolute on the server).
         assert_eq!(
-            fs.to_sftp_path(Path::new("/sub/file.txt")),
+            fs.to_sftp_path(Path::new("/sub/file.txt")).unwrap(),
             "/sub/file.txt",
         );
-        assert_eq!(fs.to_sftp_path(Path::new("/file.txt")), "/file.txt");
-        assert_eq!(fs.to_sftp_path(Path::new("/")), "/");
+        assert_eq!(
+            fs.to_sftp_path(Path::new("/file.txt")).unwrap(),
+            "/file.txt"
+        );
+        assert_eq!(fs.to_sftp_path(Path::new("/")).unwrap(), "/");
+        assert_eq!(fs.to_sftp_path(Path::new("/a/../b")).unwrap(), "/b",);
+        assert!(fs.to_sftp_path(Path::new("/a/../..")).is_err());
     }
 
     #[test]
@@ -1681,19 +1690,49 @@ mod tests {
         let config = make_config_with_root("/data");
         let fs = SftpFs::new("test", config);
 
-        // Path under root: strip the root prefix, keep it absolute.
+        // The session has no working directory, so the remote path is the
+        // root joined with the logical remainder.
         assert_eq!(
-            fs.to_sftp_path(Path::new("/data/sub/file.txt")),
-            "/sub/file.txt",
+            fs.to_sftp_path(Path::new("/data/sub/file.txt")).unwrap(),
+            "/data/sub/file.txt",
         );
-        assert_eq!(fs.to_sftp_path(Path::new("/data/file.txt")), "/file.txt");
-        assert_eq!(fs.to_sftp_path(Path::new("/data")), "/");
+        assert_eq!(
+            fs.to_sftp_path(Path::new("/data/file.txt")).unwrap(),
+            "/data/file.txt",
+        );
+        assert_eq!(fs.to_sftp_path(Path::new("/data")).unwrap(), "/data");
+        assert_eq!(fs.to_sftp_path(Path::new("/")).unwrap(), "/data");
 
-        // A sibling of the root is not a child: no stripping.
+        // A sibling of the root is a logical path, not outside the root.
         assert_eq!(
-            fs.to_sftp_path(Path::new("/datafoo/file.txt")),
-            "/datafoo/file.txt",
+            fs.to_sftp_path(Path::new("/datafoo/file.txt")).unwrap(),
+            "/data/datafoo/file.txt",
         );
+    }
+
+    #[test]
+    fn path_translation_under_root_is_prefixed() {
+        // Regression test for issue #125: logical `/sub` must map to the
+        // configured root, and a path outside the root must be rejected
+        // rather than sent to the server unchanged.
+        let fs = SftpFs::new("test", make_config_with_root("/data"));
+        assert_eq!(fs.to_sftp_path(Path::new("/sub")).unwrap(), "/data/sub");
+        assert_eq!(
+            fs.to_sftp_path(Path::new("pub/file")).unwrap(),
+            "/data/pub/file",
+        );
+        assert_eq!(
+            fs.to_sftp_path(Path::new("/sub/../x")).unwrap(),
+            "/data/x",
+        );
+        // A sibling of the root is not a child of it.
+        assert_eq!(
+            fs.to_sftp_path(Path::new("/datafoo/f.txt")).unwrap(),
+            "/data/datafoo/f.txt",
+        );
+        // `..` must not escape the root.
+        assert!(fs.to_sftp_path(Path::new("/sub/../../x")).is_err());
+        assert!(fs.to_sftp_path(Path::new("/data/../../x")).is_err());
     }
 
     #[test]
