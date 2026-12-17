@@ -248,9 +248,9 @@ The split between [`NodeFileSystem`] (read) and [`WritableFileSystem`] (read
 | Provider    | Scheme                                          | Status      | Notes                                                                                                                    |
 | ----------- | ----------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `LocalFs`   | `file://` or bare paths                         | Implemented | Uses `fs_err::tokio` for rich error context; `walkdir` for directory traversal; inode-based hardlink and cycle detection |
-| `S3Fs`      | `s3://bucket/path`                              | Scaffolding | `aws-sdk-s3`; credential profiles; stub struct and trait impls                                                           |
+| `S3Fs`      | `s3://bucket/path`                              | Removed     | Stub deleted; the scheme and profile type resolve to `ProviderError::Unimplemented` until a real client exists             |
 | `FtpFs`     | `ftp://`, `ftps://`                             | Scaffolding | Async FTP via `async-ftp`; profile-based auth; stub struct and trait impls                                               |
-| `WebDavFs`  | `davs://`                                       | Scaffolding | `webdav` crate; stub struct and trait impls                                                                              |
+| `WebDavFs`  | `davs://`                                       | Removed     | Stub deleted; the scheme and profile type resolve to `ProviderError::Unimplemented` until a real client exists             |
 | `ArchiveFs` | `zip://file.zip!/inner/`, `tar://`, `tar.gz://` | Planned     | Virtual FS over read-only compressed archives                                                                            |
 | `SshFs`     | `sftp://` (future)                              | Planned     | SFTP over SSH keys/passwords                                                                                             |
 | `GitFs`     | `git://repo@rev/path` (future)                  | Planned     | Virtual FS over a specific commit                                                                                        |

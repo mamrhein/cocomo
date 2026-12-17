@@ -195,7 +195,7 @@ mod cross_provider_pairs {
 }
 
 // ---------------------------------------------------------------------------
-// Gated schemes: scaffolding backends yield a clean error, never a panic
+// Gated schemes: unimplemented backends yield a clean error, never a panic
 // ---------------------------------------------------------------------------
 
 mod gated_schemes {
@@ -204,7 +204,8 @@ mod gated_schemes {
     #[test]
     fn s3_pair_in_dir_compare_is_gated() {
         // Exit code 2 (not 101) also proves the gate is a clean error
-        // rather than the `unimplemented!()` panic of the `S3Fs` skeleton.
+        // rather than a panic: S3 has no provider at all, so nothing can
+        // reach an unimplemented backend.
         cmd()
             .args([
                 "dir",

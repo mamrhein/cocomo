@@ -10,10 +10,18 @@
 //! Provider enum and registry that unify all filesystem backends.
 //!
 //! The [`Provider`] enum wraps every concrete filesystem implementation
-//! ([`LocalFs`], [`FtpFs`], [`SftpFs`], [`S3Fs`], [`WebDavFs`], [`ZipFs`])
-//! behind a single type.
+//! ([`LocalFs`], [`FtpFs`], [`SftpFs`] and [`ZipFs`]) behind a single type.
 //! This enables the [`ProviderRegistry`] to store heterogeneous providers
 //! and resolve them from connection profiles.
+//!
+//! # Unimplemented schemes
+//!
+//! S3 and WebDAV have no working backend yet, so they are neither variants
+//! of [`Provider`] nor reachable through [`Provider::resolve`] or
+//! [`Provider::from_profile`]: both answer
+//! [`ProviderError::Unimplemented`] instead of handing out an object whose
+//! every I/O method would panic. Their [`ProviderType`]s stay available so
+//! that existing profiles keep loading.
 //!
 //! # Unified ID types
 //!
@@ -49,12 +57,10 @@ use crate::{
     meta::Metadata,
     node::Node,
     profile::{Profile, ProfileError, ProfileStore, ProviderType},
-    s3::{S3Config, S3Fs},
     secrets::{Prompter, Secrets},
     sftp::{SftpConfig, SftpFs, key_auth_fallback_available},
     snapshot::ProviderId,
     url::Url,
-    webdav::{WebDavConfig, WebDavFs},
     zip::ZipFs,
 };
 
@@ -64,9 +70,11 @@ use crate::{
 
 /// Unified wrapper around all filesystem providers.
 ///
-/// Every built-in provider is a variant of this enum. The enum implements
-/// [`NodeFileSystem`] and [`WritableFileSystem`] by delegating to the inner
-/// provider.
+/// Every implemented provider is a variant of this enum. The enum
+/// implements [`NodeFileSystem`] and [`WritableFileSystem`] by delegating
+/// to the inner provider. Schemes whose backend is not implemented yet
+/// (S3 and WebDAV) have no variant at all, so no code path can hand out a
+/// provider that would panic on first use.
 pub enum Provider {
     /// Local filesystem.
     Local(LocalFs),
@@ -74,10 +82,6 @@ pub enum Provider {
     Ftp(FtpFs),
     /// SFTP (SSH file transfer).
     Sftp(SftpFs),
-    /// Amazon S3.
-    S3(S3Fs),
-    /// WebDAV.
-    WebDav(WebDavFs),
     /// Read-only ZIP archive.
     Zip(ZipFs),
 }
@@ -195,8 +199,6 @@ impl Provider {
             Self::Local(_) => ProviderType::Local,
             Self::Ftp(_) => ProviderType::Ftp,
             Self::Sftp(_) => ProviderType::Sftp,
-            Self::S3(_) => ProviderType::S3,
-            Self::WebDav(_) => ProviderType::WebDav,
             Self::Zip(_) => ProviderType::Zip,
         }
     }
@@ -573,12 +575,18 @@ impl Provider {
     /// secrets to construct the appropriate provider. The profile should
     /// contain decrypted secrets.
     ///
+    /// Profiles of an unimplemented provider type (S3 and WebDAV) are
+    /// refused with [`ProviderError::Unimplemented`]; the profile types
+    /// remain loadable and editable, only their backend does not exist
+    /// yet.
+    ///
     /// # Errors
     ///
-    /// Returns an error if required settings are missing or invalid.
+    /// Returns an error if required settings are missing or invalid, or if
+    /// the profile's provider type has no implementation yet.
     pub fn from_profile(
         profile: &Profile,
-    ) -> std::result::Result<Self, ProfileError> {
+    ) -> std::result::Result<Self, ProviderError> {
         let label = profile.id.clone();
         match profile.provider_type {
             ProviderType::Local => {
@@ -649,51 +657,13 @@ impl Provider {
                     },
                 )))
             }
-            ProviderType::S3 => {
-                let region = profile
-                    .setting("region")
-                    .ok_or_else(|| ProfileError::NotFound(profile.id.clone()))?
-                    .to_string();
-                let bucket = profile
-                    .setting("bucket")
-                    .ok_or_else(|| ProfileError::NotFound(profile.id.clone()))?
-                    .to_string();
-                let prefix = profile.setting("prefix").map(PathBuf::from);
-
-                Ok(Self::S3(S3Fs::new(
-                    label,
-                    S3Config {
-                        region,
-                        bucket,
-                        prefix,
-                    },
-                )))
-            }
-            ProviderType::WebDav => {
-                let base_url = profile
-                    .setting("base_url")
-                    .ok_or_else(|| ProfileError::NotFound(profile.id.clone()))?
-                    .to_string();
-                let username = profile.setting("username").map(String::from);
-                let password =
-                    profile.secrets.get("password").map(String::from);
-                let tls = profile
-                    .setting("tls")
-                    .map(|s| s == "true")
-                    .unwrap_or(true);
-                let root_path =
-                    profile.setting("root_path").map(PathBuf::from);
-
-                Ok(Self::WebDav(WebDavFs::new(
-                    label,
-                    WebDavConfig {
-                        base_url,
-                        username,
-                        password,
-                        tls,
-                        root_path,
-                    },
-                )))
+            // The S3 and WebDAV backends are scaffolding only: every I/O
+            // method would panic, so a profile of these types is refused
+            // instead of yielding a provider.
+            ProviderType::S3 | ProviderType::WebDav => {
+                Err(ProviderError::Unimplemented {
+                    scheme: profile.provider_type.scheme().to_owned(),
+                })
             }
             ProviderType::Zip => {
                 // A zip profile points at a local archive file.
@@ -715,8 +685,6 @@ impl std::fmt::Debug for Provider {
             Self::Local(_) => f.debug_tuple("Provider::Local").finish(),
             Self::Ftp(_) => f.debug_tuple("Provider::Ftp").finish(),
             Self::Sftp(_) => f.debug_tuple("Provider::Sftp").finish(),
-            Self::S3(_) => f.debug_tuple("Provider::S3").finish(),
-            Self::WebDav(_) => f.debug_tuple("Provider::WebDav").finish(),
             Self::Zip(_) => f.debug_tuple("Provider::Zip").finish(),
         }
     }
@@ -799,8 +767,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.id(),
             Self::Ftp(p) => p.id(),
             Self::Sftp(p) => p.id(),
-            Self::S3(p) => p.id(),
-            Self::WebDav(p) => p.id(),
             Self::Zip(p) => p.id(),
         }
     }
@@ -810,8 +776,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.label(),
             Self::Ftp(p) => p.label(),
             Self::Sftp(p) => p.label(),
-            Self::S3(p) => p.label(),
-            Self::WebDav(p) => p.label(),
             Self::Zip(p) => p.label(),
         }
     }
@@ -821,8 +785,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.resolve_path(path).await,
             Self::Ftp(p) => p.resolve_path(path).await,
             Self::Sftp(p) => p.resolve_path(path).await,
-            Self::S3(p) => p.resolve_path(path).await,
-            Self::WebDav(p) => p.resolve_path(path).await,
             Self::Zip(p) => p.resolve_path(path).await,
         }
     }
@@ -835,8 +797,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.resolve_symlink(id).await,
             Self::Ftp(p) => p.resolve_symlink(id).await,
             Self::Sftp(p) => p.resolve_symlink(id).await,
-            Self::S3(p) => p.resolve_symlink(id).await,
-            Self::WebDav(p) => p.resolve_symlink(id).await,
             Self::Zip(p) => p.resolve_symlink(id).await,
         }
     }
@@ -846,8 +806,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.get_node(id),
             Self::Ftp(p) => p.get_node(id),
             Self::Sftp(p) => p.get_node(id),
-            Self::S3(p) => p.get_node(id),
-            Self::WebDav(p) => p.get_node(id),
             Self::Zip(p) => p.get_node(id),
         }
     }
@@ -857,8 +815,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.node_metadata(id),
             Self::Ftp(p) => p.node_metadata(id),
             Self::Sftp(p) => p.node_metadata(id),
-            Self::S3(p) => p.node_metadata(id),
-            Self::WebDav(p) => p.node_metadata(id),
             Self::Zip(p) => p.node_metadata(id),
         }
     }
@@ -872,8 +828,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.set_node_hash(id, hash),
             Self::Ftp(p) => p.set_node_hash(id, hash),
             Self::Sftp(p) => p.set_node_hash(id, hash),
-            Self::S3(p) => p.set_node_hash(id, hash),
-            Self::WebDav(p) => p.set_node_hash(id, hash),
             Self::Zip(p) => p.set_node_hash(id, hash),
         }
     }
@@ -883,8 +837,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.read_dir_node(id).await,
             Self::Ftp(p) => p.read_dir_node(id).await,
             Self::Sftp(p) => p.read_dir_node(id).await,
-            Self::S3(p) => p.read_dir_node(id).await,
-            Self::WebDav(p) => p.read_dir_node(id).await,
             Self::Zip(p) => p.read_dir_node(id).await,
         }
     }
@@ -898,8 +850,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.open_node(id, mode).await,
             Self::Ftp(p) => p.open_node(id, mode).await,
             Self::Sftp(p) => p.open_node(id, mode).await,
-            Self::S3(p) => p.open_node(id, mode).await,
-            Self::WebDav(p) => p.open_node(id, mode).await,
             Self::Zip(p) => p.open_node(id, mode).await,
         }
     }
@@ -913,8 +863,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.read_node(id, range).await,
             Self::Ftp(p) => p.read_node(id, range).await,
             Self::Sftp(p) => p.read_node(id, range).await,
-            Self::S3(p) => p.read_node(id, range).await,
-            Self::WebDav(p) => p.read_node(id, range).await,
             Self::Zip(p) => p.read_node(id, range).await,
         }
     }
@@ -928,8 +876,6 @@ impl NodeFileSystem for Provider {
             Self::Local(p) => p.read_stream_node(id, range).await,
             Self::Ftp(p) => p.read_stream_node(id, range).await,
             Self::Sftp(p) => p.read_stream_node(id, range).await,
-            Self::S3(p) => p.read_stream_node(id, range).await,
-            Self::WebDav(p) => p.read_stream_node(id, range).await,
             Self::Zip(p) => p.read_stream_node(id, range).await,
         }
     }
@@ -950,8 +896,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.create_file(parent, name).await,
             Self::Ftp(p) => p.create_file(parent, name).await,
             Self::Sftp(p) => p.create_file(parent, name).await,
-            Self::S3(p) => p.create_file(parent, name).await,
-            Self::WebDav(p) => p.create_file(parent, name).await,
             Self::Zip(p) => p.create_file(parent, name).await,
         }
     }
@@ -965,8 +909,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.create_dir_node(parent, name).await,
             Self::Ftp(p) => p.create_dir_node(parent, name).await,
             Self::Sftp(p) => p.create_dir_node(parent, name).await,
-            Self::S3(p) => p.create_dir_node(parent, name).await,
-            Self::WebDav(p) => p.create_dir_node(parent, name).await,
             Self::Zip(p) => p.create_dir_node(parent, name).await,
         }
     }
@@ -981,8 +923,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.create_symlink(parent, name, target).await,
             Self::Ftp(p) => p.create_symlink(parent, name, target).await,
             Self::Sftp(p) => p.create_symlink(parent, name, target).await,
-            Self::S3(p) => p.create_symlink(parent, name, target).await,
-            Self::WebDav(p) => p.create_symlink(parent, name, target).await,
             Self::Zip(p) => p.create_symlink(parent, name, target).await,
         }
     }
@@ -996,8 +936,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.write_node(id, data).await,
             Self::Ftp(p) => p.write_node(id, data).await,
             Self::Sftp(p) => p.write_node(id, data).await,
-            Self::S3(p) => p.write_node(id, data).await,
-            Self::WebDav(p) => p.write_node(id, data).await,
             Self::Zip(p) => p.write_node(id, data).await,
         }
     }
@@ -1007,8 +945,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.flush_node(id).await,
             Self::Ftp(p) => p.flush_node(id).await,
             Self::Sftp(p) => p.flush_node(id).await,
-            Self::S3(p) => p.flush_node(id).await,
-            Self::WebDav(p) => p.flush_node(id).await,
             Self::Zip(p) => p.flush_node(id).await,
         }
     }
@@ -1018,8 +954,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.remove_node(id).await,
             Self::Ftp(p) => p.remove_node(id).await,
             Self::Sftp(p) => p.remove_node(id).await,
-            Self::S3(p) => p.remove_node(id).await,
-            Self::WebDav(p) => p.remove_node(id).await,
             Self::Zip(p) => p.remove_node(id).await,
         }
     }
@@ -1029,8 +963,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.remove_all_node(id).await,
             Self::Ftp(p) => p.remove_all_node(id).await,
             Self::Sftp(p) => p.remove_all_node(id).await,
-            Self::S3(p) => p.remove_all_node(id).await,
-            Self::WebDav(p) => p.remove_all_node(id).await,
             Self::Zip(p) => p.remove_all_node(id).await,
         }
     }
@@ -1044,8 +976,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.rename_node(id, new_name).await,
             Self::Ftp(p) => p.rename_node(id, new_name).await,
             Self::Sftp(p) => p.rename_node(id, new_name).await,
-            Self::S3(p) => p.rename_node(id, new_name).await,
-            Self::WebDav(p) => p.rename_node(id, new_name).await,
             Self::Zip(p) => p.rename_node(id, new_name).await,
         }
     }
@@ -1060,8 +990,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.copy_node(src, dst, options).await,
             Self::Ftp(p) => p.copy_node(src, dst, options).await,
             Self::Sftp(p) => p.copy_node(src, dst, options).await,
-            Self::S3(p) => p.copy_node(src, dst, options).await,
-            Self::WebDav(p) => p.copy_node(src, dst, options).await,
             Self::Zip(p) => p.copy_node(src, dst, options).await,
         }
     }
@@ -1075,8 +1003,6 @@ impl WritableFileSystem for Provider {
             Self::Local(p) => p.move_node(src, dst).await,
             Self::Ftp(p) => p.move_node(src, dst).await,
             Self::Sftp(p) => p.move_node(src, dst).await,
-            Self::S3(p) => p.move_node(src, dst).await,
-            Self::WebDav(p) => p.move_node(src, dst).await,
             Self::Zip(p) => p.move_node(src, dst).await,
         }
     }
@@ -1133,7 +1059,7 @@ impl ProviderRegistry {
         &self,
         id: &FileSystemId<u64>,
         profile: &Profile,
-    ) -> std::result::Result<Arc<Provider>, ProfileError> {
+    ) -> std::result::Result<Arc<Provider>, ProviderError> {
         // Check cache first.
         if let Some(provider) = self.get(id) {
             return Ok(provider);
@@ -1260,16 +1186,6 @@ mod tests {
         ));
         assert_eq!(sftp.provider_type(), ProviderType::Sftp);
 
-        let s3 = Provider::S3(S3Fs::new(
-            "test",
-            S3Config {
-                region: "us-east-1".into(),
-                bucket: "b".into(),
-                prefix: None,
-            },
-        ));
-        assert_eq!(s3.provider_type(), ProviderType::S3);
-
         let dir = tempdir().unwrap();
         let zip =
             Provider::Zip(ZipFs::open(write_test_zip(dir.path())).unwrap());
@@ -1310,18 +1226,6 @@ mod tests {
             sftp.provider_id(),
             ProviderId::new("sftp", Some("test-sftp".to_owned()))
         );
-
-        let s3 = Provider::from_profile(&s3_profile()).unwrap();
-        assert_eq!(
-            s3.provider_id(),
-            ProviderId::new("s3", Some("test-s3".to_owned()))
-        );
-
-        let webdav = Provider::from_profile(&webdav_profile()).unwrap();
-        assert_eq!(
-            webdav.provider_id(),
-            ProviderId::new("webdav", Some("test-webdav".to_owned()))
-        );
     }
 
     #[test]
@@ -1349,19 +1253,25 @@ mod tests {
     }
 
     #[test]
-    fn from_profile_s3() {
-        let profile = s3_profile();
-        let provider = Provider::from_profile(&profile).unwrap();
-        assert_eq!(provider.provider_type(), ProviderType::S3);
-        assert_eq!(provider.label(), "test-s3");
+    fn from_profile_s3_is_unimplemented() {
+        // The S3 backend is only scaffolding, so a complete profile must
+        // not yield a provider whose every I/O method would panic.
+        let error = Provider::from_profile(&s3_profile()).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Unimplemented { scheme } if scheme
+                == "s3"),
+            "unexpected error for an S3 profile: {error}"
+        );
     }
 
     #[test]
-    fn from_profile_webdav() {
-        let profile = webdav_profile();
-        let provider = Provider::from_profile(&profile).unwrap();
-        assert_eq!(provider.provider_type(), ProviderType::WebDav);
-        assert_eq!(provider.label(), "test-webdav");
+    fn from_profile_webdav_is_unimplemented() {
+        let error = Provider::from_profile(&webdav_profile()).unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Unimplemented { scheme } if scheme
+                == "webdav"),
+            "unexpected error for a WebDAV profile: {error}"
+        );
     }
 
     #[test]
@@ -1570,21 +1480,6 @@ mod tests {
     }
 
     #[test]
-    fn from_profile_s3_missing_bucket_fails() {
-        let mut profile = Profile::new("bad-s3", ProviderType::S3);
-        profile.set_setting("region".into(), "us-east-1".into());
-        let result = Provider::from_profile(&profile);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn from_profile_webdav_missing_url_fails() {
-        let profile = Profile::new("bad-webdav", ProviderType::WebDav);
-        let result = Provider::from_profile(&profile);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn registry_register_and_get() {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(Provider::Local(LocalFs::new("test")));
@@ -1614,8 +1509,8 @@ mod tests {
         let registry = ProviderRegistry::new();
         // Use different provider types so they have different filesystem IDs.
         registry.register(Arc::new(Provider::Local(LocalFs::new("a"))));
-        let s3 = Provider::from_profile(&s3_profile()).unwrap();
-        registry.register(Arc::new(s3));
+        let sftp = Provider::from_profile(&sftp_profile()).unwrap();
+        registry.register(Arc::new(sftp));
 
         let list = registry.list();
         assert_eq!(list.len(), 2);
@@ -1645,18 +1540,18 @@ mod tests {
     }
 
     #[test]
-    fn provider_from_profile_s3_id_deterministic() {
-        let p1 = Provider::from_profile(&s3_profile()).unwrap();
-        let p2 = Provider::from_profile(&s3_profile()).unwrap();
+    fn provider_from_profile_sftp_id_deterministic() {
+        let p1 = Provider::from_profile(&sftp_profile()).unwrap();
+        let p2 = Provider::from_profile(&sftp_profile()).unwrap();
         assert_eq!(p1.id(), p2.id());
     }
 
     #[tokio::test]
     async fn registry_get_or_create_caches_provider() {
         let registry = ProviderRegistry::new();
-        let profile = s3_profile();
+        let profile = sftp_profile();
 
-        // Create a fake filesystem ID that matches the S3 provider's
+        // Create a fake filesystem ID that matches the SFTP provider's
         // deterministic ID.
         let provider = Provider::from_profile(&profile).unwrap();
         let id = provider.id();
@@ -1672,12 +1567,28 @@ mod tests {
     #[tokio::test]
     async fn registry_get_or_create_missing_profile_fails() {
         let registry = ProviderRegistry::new();
-        // The S3 profile is missing all required fields.
-        let bad_profile = Profile::new("bad-s3", ProviderType::S3);
+        // The FTP profile is missing all required fields.
+        let bad_profile = Profile::new("bad-ftp", ProviderType::Ftp);
         let fake_id = FileSystemId::new(999u64);
 
         let result = registry.get_or_create(&fake_id, &bad_profile).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn registry_get_or_create_refuses_unimplemented_profile() {
+        // An S3 profile must fail with the same clean error as
+        // `from_profile`, never by handing out a panicking provider.
+        let registry = ProviderRegistry::new();
+        let error = registry
+            .get_or_create(&FileSystemId::new(998u64), &s3_profile())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Unimplemented { scheme } if scheme
+                == "s3"),
+            "unexpected error for an S3 profile: {error}"
+        );
     }
 
     #[test]
@@ -1806,6 +1717,37 @@ mod tests {
                 "unexpected error for {input}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn no_provider_backend_is_a_panic_stub() {
+        // A public trait method that panics turns a supported entry point
+        // into a crash, so no provider source may contain a stub. The
+        // needles are assembled at runtime so this test does not flag its
+        // own source text.
+        let needles = [concat!("unimplemented", "!"), concat!("todo", "!")];
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for needle in needles {
+                if text.contains(needle) {
+                    offenders.push(format!(
+                        "{}: {needle}",
+                        path.file_name().unwrap().to_string_lossy()
+                    ));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "unimplemented stubs found in {}",
+            offenders.join(", ")
+        );
     }
 
     /// Write a minimal valid archive and return its path.

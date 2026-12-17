@@ -14,11 +14,14 @@
 //!
 //! All filesystem I/O is async behind the [`NodeFileSystem`] and
 //! [`WritableFileSystem`] traits. Built-in
-//! providers include [`LocalFs`] for the local filesystem, [`S3Fs`] for
-//! Amazon S3, [`FtpFs`] for FTP/FTPS, [`SftpFs`] for SFTP, [`WebDavFs`]
-//! for WebDAV, and the read-only [`ZipFs`] for ZIP archives. Front-ends
-//! (TUI, GUI, CLI) await on the same abstractions, keeping the library as the
-//! single source of business logic.
+//! providers include [`LocalFs`] for the local filesystem, [`FtpFs`] for
+//! FTP/FTPS, [`SftpFs`] for SFTP, and the read-only [`ZipFs`] for ZIP
+//! archives. Front-ends (TUI, GUI, CLI) await on the same abstractions,
+//! keeping the library as the single source of business logic.
+//!
+//! S3 and WebDAV have no backend yet, so their schemes and profile types
+//! resolve to [`ProviderError::Unimplemented`] instead of a provider; that
+//! keeps any endpoint from reaching a stub whose every method would panic.
 //!
 //! # Key modules
 //!
@@ -26,10 +29,8 @@
 //! - [`identity`] — Opaque identifiers for filesystems and nodes.
 //! - [`node`] — Filesystem node model, classification, and symlink targets.
 //! - [`local`] — [`LocalFs`], the local filesystem provider.
-//! - [`s3`] — [`S3Fs`], the Amazon S3 provider.
 //! - [`ftp`] — [`FtpFs`], the FTP/FTPS provider.
 //! - [`sftp`] — [`SftpFs`], the SFTP (SSH file transfer) provider.
-//! - [`webdav`] — [`WebDavFs`], the WebDAV provider.
 //! - [`zip`] — [`ZipFs`], the read-only ZIP archive provider.
 //! - [`provider`] — [`Provider`] enum and [`ProviderRegistry`] for unified
 //!   access to all backends.
@@ -82,7 +83,6 @@ pub mod profile;
 pub mod provider;
 pub mod report;
 pub mod resolver;
-pub mod s3;
 pub mod scan;
 pub mod secrets;
 pub mod session;
@@ -92,7 +92,6 @@ pub mod sync;
 pub mod text;
 pub mod transfer;
 pub mod url;
-pub mod webdav;
 pub mod workspace;
 pub mod zip;
 
@@ -135,7 +134,6 @@ pub use resolver::{
     endpoint_identity, resolve_endpoint, resolve_endpoint_pair,
     resolve_provider,
 };
-pub use s3::{S3Config, S3DirId, S3FileId, S3Fs, S3NodeId};
 pub use scan::{
     ScanConfig, ScanEntry, ScanResult, resolve_final_target,
     scan_directory_node,
@@ -170,7 +168,4 @@ pub use transfer::{
     execute_transfers, plan_transfers,
 };
 pub use url::{Url, UrlError};
-pub use webdav::{
-    WebDavConfig, WebDavDirId, WebDavFileId, WebDavFs, WebDavNodeId,
-};
 pub use zip::{ZipDirId, ZipFile, ZipFileId, ZipFs, ZipNodeId};

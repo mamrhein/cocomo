@@ -46,7 +46,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
 use thiserror::Error;
 
-use crate::{CompareConfig, fs::CopyOptions, provider::Provider};
+use crate::{
+    CompareConfig,
+    fs::CopyOptions,
+    provider::{Provider, ProviderError},
+};
 
 type HmacSha256 = SimpleHmac<Sha256>;
 
@@ -606,7 +610,16 @@ impl ProfileStore {
     /// This method loads the profile, decrypts its secrets, and constructs
     /// a [`Provider`] from the profile's settings. The returned provider
     /// is ready for I/O operations.
-    pub fn resolve(&self, id: &str) -> ProfileResult<Provider> {
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError::Unimplemented`] for a profile whose
+    /// provider type has no backend yet (S3 and WebDAV), and a
+    /// [`ProviderError::Profile`] if the profile is missing or incomplete.
+    pub fn resolve(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Provider, ProviderError> {
         let profile = self
             .get_decrypted(id)?
             .ok_or_else(|| ProfileError::NotFound(id.to_string()))?;
@@ -1340,9 +1353,34 @@ mod tests {
         let result = store.resolve("nonexistent");
         assert!(result.is_err());
         match result.unwrap_err() {
-            ProfileError::NotFound(id) => assert_eq!(id, "nonexistent"),
+            ProviderError::Profile(ProfileError::NotFound(id)) => {
+                assert_eq!(id, "nonexistent");
+            }
             other => panic!("expected NotFound, got: {other}"),
         }
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn resolve_unimplemented_profile_fails() {
+        // A stored S3 profile stays loadable, but resolving it must refuse
+        // instead of handing out a provider that panics on first I/O.
+        let (store, dir) = make_test_store();
+
+        let mut profile = Profile::new("my-s3", ProviderType::S3);
+        profile.set_setting("region".into(), "us-east-1".into());
+        profile.set_setting("bucket".into(), "my-bucket".into());
+        store.add(profile).unwrap();
+
+        let error = store.resolve("my-s3").unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Unimplemented { scheme } if scheme
+                == "s3"),
+            "unexpected error for an S3 profile: {error}"
+        );
+        // The profile itself remains available for inspection and editing.
+        assert!(store.get("my-s3").unwrap().is_some());
 
         cleanup(&dir);
     }
