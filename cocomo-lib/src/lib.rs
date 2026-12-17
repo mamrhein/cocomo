@@ -123,8 +123,9 @@ pub use mockfs::{MockFile, MockFs, MockWritableFile};
 pub use node::{Node, NodeKind, SymlinkTarget, UserPermissions};
 pub use patch::{PatchError, PatchResult, apply_patch, generate_unified_diff};
 pub use profile::{
-    EncryptedSecrets, Profile, ProfileError, ProfileStore, ProviderType,
-    compare_defaults, copy_defaults, default_config_path, default_master_key,
+    EncryptedSecrets, PlainProfile, PlainSecrets, Profile, ProfileError,
+    ProfileStore, ProviderType, SecretState, StoredProfile, compare_defaults,
+    copy_defaults, default_config_path, default_master_key,
     default_store_path, derive_master_key, set_compare_defaults,
     set_copy_defaults,
 };

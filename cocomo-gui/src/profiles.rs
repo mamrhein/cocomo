@@ -21,8 +21,8 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use cocomo_lib::{
-    Profile, ProfileError, ProfileStore, ProviderType, default_master_key,
-    default_store_path,
+    Profile, ProfileError, ProfileStore, ProviderType, SecretState,
+    default_master_key, default_store_path,
 };
 use gpui::{
     App, ClickEvent, Context, ElementId, Entity, IntoElement, Render,
@@ -191,7 +191,11 @@ fn has_secret(kind: ProviderType) -> bool {
 }
 
 /// A short one-line summary of a profile for the list rows.
-fn profile_summary(profile: &Profile) -> String {
+///
+/// Generic over the secrets state: the summary reads settings only, so it
+/// works both for the stored profiles the list shows and for the decrypted
+/// profile the editor is filled from.
+fn profile_summary<S: SecretState>(profile: &Profile<S>) -> String {
     let endpoint = ["host", "base_url", "bucket", "archive"]
         .iter()
         .find_map(|key| profile.setting(key))

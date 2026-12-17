@@ -56,7 +56,10 @@ use crate::{
     local::LocalFs,
     meta::Metadata,
     node::Node,
-    profile::{Profile, ProfileError, ProfileStore, ProviderType},
+    profile::{
+        PlainProfile, Profile, ProfileError, ProfileStore, ProviderType,
+        SecretState,
+    },
     secrets::{Prompter, Secrets},
     sftp::{SftpConfig, SftpFs, key_auth_fallback_available},
     snapshot::ProviderId,
@@ -572,8 +575,9 @@ impl Provider {
     /// Create a new `Provider` from a profile.
     ///
     /// This is a factory method that reads the profile's settings and
-    /// secrets to construct the appropriate provider. The profile should
-    /// contain decrypted secrets.
+    /// secrets to construct the appropriate provider. The profile must carry
+    /// plaintext secrets: only a [`PlainProfile`] (see
+    /// [`ProfileStore::get_decrypted`]) can supply a usable password.
     ///
     /// Profiles of an unimplemented provider type (S3 and WebDAV) are
     /// refused with [`ProviderError::Unimplemented`]; the profile types
@@ -585,7 +589,7 @@ impl Provider {
     /// Returns an error if required settings are missing or invalid, or if
     /// the profile's provider type has no implementation yet.
     pub fn from_profile(
-        profile: &Profile,
+        profile: &PlainProfile,
     ) -> std::result::Result<Self, ProviderError> {
         let label = profile.id.clone();
         match profile.provider_type {
@@ -727,7 +731,10 @@ fn probe_reachable(
 /// equal an explicit `port` setting of the profile (a profile without a
 /// `port` setting matches any port, since the port only distinguishes
 /// endpoints on the same host).
-fn profile_matches_endpoint(profile: &Profile, url: &Url) -> bool {
+fn profile_matches_endpoint<S: SecretState>(
+    profile: &Profile<S>,
+    url: &Url,
+) -> bool {
     let type_ok = match url.scheme.as_str() {
         "ftp" | "ftps" => matches!(profile.provider_type, ProviderType::Ftp),
         "sftp" => matches!(profile.provider_type, ProviderType::Sftp),
@@ -1058,7 +1065,7 @@ impl ProviderRegistry {
     pub async fn get_or_create(
         &self,
         id: &FileSystemId<u64>,
-        profile: &Profile,
+        profile: &PlainProfile,
     ) -> std::result::Result<Arc<Provider>, ProviderError> {
         // Check cache first.
         if let Some(provider) = self.get(id) {
@@ -1113,16 +1120,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        profile::{Profile, ProfileStore},
+        profile::{PlainProfile, Profile, ProfileStore},
         secrets::{NullPrompter, Prompter, Secrets},
         url::Url,
     };
 
-    fn local_profile() -> Profile {
+    fn local_profile() -> PlainProfile {
         Profile::new("test-local", ProviderType::Local)
     }
 
-    fn ftp_profile() -> Profile {
+    fn ftp_profile() -> PlainProfile {
         let mut profile = Profile::new("test-ftp", ProviderType::Ftp);
         profile.set_setting("host".into(), "ftp.example.com".into());
         profile.set_setting("port".into(), "21".into());
@@ -1131,7 +1138,7 @@ mod tests {
         profile
     }
 
-    fn sftp_profile() -> Profile {
+    fn sftp_profile() -> PlainProfile {
         let mut profile = Profile::new("test-sftp", ProviderType::Sftp);
         profile.set_setting("host".into(), "sftp.example.com".into());
         profile.set_setting("port".into(), "22".into());
@@ -1140,14 +1147,14 @@ mod tests {
         profile
     }
 
-    fn s3_profile() -> Profile {
+    fn s3_profile() -> PlainProfile {
         let mut profile = Profile::new("test-s3", ProviderType::S3);
         profile.set_setting("region".into(), "us-east-1".into());
         profile.set_setting("bucket".into(), "my-bucket".into());
         profile
     }
 
-    fn webdav_profile() -> Profile {
+    fn webdav_profile() -> PlainProfile {
         let mut profile = Profile::new("test-webdav", ProviderType::WebDav);
         profile
             .set_setting("base_url".into(), "https://dav.example.com/".into());

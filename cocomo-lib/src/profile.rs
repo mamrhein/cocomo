@@ -19,6 +19,15 @@
 //! ChaCha20-Poly1305. A per-profile key is derived from a master key using
 //! HMAC-SHA256, so compromising one profile does not expose others.
 //!
+//! Plaintext and ciphertext secrets are distinct types ([`PlainSecrets`] and
+//! [`EncryptedSecrets`]) and so are the profiles carrying them
+//! ([`PlainProfile`] and [`StoredProfile`]). Only the stored form is
+//! serializable, which makes "serialize a decrypted profile and write the
+//! password out" a type error rather than a documented don't. Decrypted
+//! values are reachable only through the explicit
+//! [`ProfileStore::get_decrypted`] and [`ProfileStore::list_decrypted`]
+//! methods.
+//!
 //! # Storage layout
 //!
 //! Profiles are stored as TOML in `~/.config/cocomo/profiles.toml`. Each
@@ -45,7 +54,9 @@ use chacha20poly1305::{
 };
 use getrandom::{SysRng, rand_core::TryRng};
 use hmac::{Mac, SimpleHmac};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer, de::Error as _,
+};
 use sha2::Sha256;
 use thiserror::Error;
 
@@ -150,18 +161,43 @@ impl fmt::Display for ProviderType {
 }
 
 // ---------------------------------------------------------------------------
-// Encrypted secrets
+// Secrets
 // ---------------------------------------------------------------------------
 
-/// Secrets that are encrypted at rest.
-///
-/// In memory, this is just a plain `BTreeMap<String, String>`. When
-/// serialized, values are encrypted with ChaCha20-Poly1305 and stored as
-/// base64 strings.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct EncryptedSecrets(BTreeMap<String, String>);
+mod private {
+    /// Sealed supertrait of [`SecretState`](super::SecretState).
+    ///
+    /// Being private to this module, it cannot be implemented outside the
+    /// crate, hence nobody can invent a third secrets state that dodges the
+    /// serialization rules of the two existing ones.
+    pub trait Sealed {}
+}
 
-impl EncryptedSecrets {
+/// Length of the nonce packed in front of every stored ciphertext.
+const NONCE_LEN: usize = 12;
+
+/// Length of the authentication tag ChaCha20-Poly1305 appends.
+const TAG_LEN: usize = 16;
+
+/// The state of the secrets a [`Profile`] carries.
+///
+/// Sealed: [`PlainSecrets`] and [`EncryptedSecrets`] are the only states, so
+/// "this profile might hold plaintext I forgot about" is not a state the type
+/// system can express.
+pub trait SecretState: private::Sealed {}
+
+/// Secrets held in cleartext, in memory only.
+///
+/// This type implements neither `Serialize` nor `Deserialize`: plaintext can
+/// be read out of it explicitly, but never written out, so a decrypted
+/// profile cannot leak its values through a serializer by accident.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct PlainSecrets(BTreeMap<String, String>);
+
+impl private::Sealed for PlainSecrets {}
+impl SecretState for PlainSecrets {}
+
+impl PlainSecrets {
     /// Create an empty secrets map.
     pub fn new() -> Self {
         Self(BTreeMap::new())
@@ -192,6 +228,11 @@ impl EncryptedSecrets {
         self.0.contains_key(key)
     }
 
+    /// Return the secret names, without their values.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(|k| k.as_str())
+    }
+
     /// Return the number of secrets.
     pub fn len(&self) -> usize {
         self.0.len()
@@ -208,11 +249,128 @@ impl EncryptedSecrets {
     }
 }
 
+impl fmt::Debug for PlainSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Show key names but never the secret values.
+        write!(
+            f,
+            "PlainSecrets {{ {:?} }}",
+            self.keys().collect::<Vec<_>>()
+        )
+    }
+}
+
+/// Secrets that are ciphertext, proven so by construction.
+///
+/// Every value in here is the base64 of a nonce followed by a
+/// ChaCha20-Poly1305 ciphertext. The only ways in are
+/// `PlainSecrets::encrypt`, an empty map, or deserialization, which rejects
+/// values that cannot be ciphertext, so serializing this map again can never
+/// emit a plaintext value.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct EncryptedSecrets(BTreeMap<String, String>);
+
+impl private::Sealed for EncryptedSecrets {}
+impl SecretState for EncryptedSecrets {}
+
+impl EncryptedSecrets {
+    /// Create an empty secrets map.
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// Adopt a map of freshly produced ciphertext.
+    ///
+    /// Private to this module: values may only come from
+    /// [`PlainSecrets::encrypt`], never from a caller who might hand in
+    /// plaintext.
+    fn from_map(map: BTreeMap<String, String>) -> Self {
+        Self(map)
+    }
+
+    /// Check whether a stored value is well-formed ciphertext.
+    ///
+    /// This cannot prove authorship, but anything shorter than a nonce plus
+    /// an authentication tag, or not base64 at all, is certainly not
+    /// ciphertext produced by this crate.
+    fn is_ciphertext(value: &str) -> bool {
+        B64.decode(value)
+            .is_ok_and(|packed| packed.len() >= NONCE_LEN + TAG_LEN)
+    }
+
+    /// Return the secret names, without their ciphertext.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(|k| k.as_str())
+    }
+
+    /// Return the number of secrets.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Check if there are no secrets.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Decrypt the secrets with the cipher derived for one profile.
+    pub(crate) fn decrypt(
+        &self,
+        profile_id: &str,
+        cipher: &ChaCha20Poly1305,
+    ) -> ProfileResult<PlainSecrets> {
+        if self.is_empty() {
+            return Ok(PlainSecrets::new());
+        }
+
+        let mut decrypted = BTreeMap::new();
+        for (k, v) in self.0.iter() {
+            let packed =
+                B64.decode(v).map_err(|e| ProfileError::DecryptionFailed {
+                    profile_id: profile_id.to_string(),
+                    reason: format!("base64 decode failed: {e}"),
+                })?;
+
+            if packed.len() < NONCE_LEN {
+                return Err(ProfileError::DecryptionFailed {
+                    profile_id: profile_id.to_string(),
+                    reason: "packed data too short".into(),
+                });
+            }
+
+            let (nonce_bytes, ciphertext) = packed.split_at(NONCE_LEN);
+            let nonce = Nonce::try_from(nonce_bytes)
+                .expect("nonce is exactly 12 bytes");
+            let payload = Payload {
+                msg: ciphertext,
+                aad: k.as_bytes(),
+            };
+
+            let plaintext = cipher.decrypt(&nonce, payload).map_err(|e| {
+                ProfileError::DecryptionFailed {
+                    profile_id: profile_id.to_string(),
+                    reason: e.to_string(),
+                }
+            })?;
+
+            decrypted.insert(
+                k.clone(),
+                String::from_utf8_lossy(&plaintext).to_string(),
+            );
+        }
+
+        Ok(PlainSecrets::from_map(decrypted))
+    }
+}
+
 impl fmt::Debug for EncryptedSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Show key names but never the secret values.
-        let keys: Vec<_> = self.0.keys().map(|k| k.as_str()).collect();
-        write!(f, "EncryptedSecrets {{ {:?} }}", keys)
+        write!(
+            f,
+            "EncryptedSecrets {{ {:?} }}",
+            self.keys().collect::<Vec<_>>()
+        )
     }
 }
 
@@ -221,7 +379,7 @@ impl Serialize for EncryptedSecrets {
         &self,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        // Serialize as a plain map; encryption is handled by ProfileStore.
+        // Safe to emit verbatim: the map can only hold ciphertext.
         self.0.serialize(serializer)
     }
 }
@@ -230,8 +388,62 @@ impl<'de> Deserialize<'de> for EncryptedSecrets {
     fn deserialize<D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Self, D::Error> {
-        let map = BTreeMap::deserialize(deserializer)?;
+        let map = BTreeMap::<String, String>::deserialize(deserializer)?;
+        // The safety of `Serialize` above rests on this check: a file that
+        // carries a value too short to be nonce plus tag is not a store this
+        // code wrote, and echoing it back out would leak it.
+        if let Some(key) = map.keys().find(|k| !Self::is_ciphertext(&map[*k]))
+        {
+            return Err(D::Error::custom(format!(
+                "secret \"{key}\" is not ciphertext; refusing to load a \
+                 profile store that appears to hold plaintext secrets"
+            )));
+        }
         Ok(Self(map))
+    }
+}
+
+impl PlainSecrets {
+    /// Encrypt the secrets with the cipher derived for one profile.
+    pub(crate) fn encrypt(
+        &self,
+        profile_id: &str,
+        cipher: &ChaCha20Poly1305,
+    ) -> ProfileResult<EncryptedSecrets> {
+        if self.is_empty() {
+            return Ok(EncryptedSecrets::new());
+        }
+
+        let mut encrypted = BTreeMap::new();
+        for (k, v) in self.0.iter() {
+            let mut nonce_bytes = [0u8; NONCE_LEN];
+            SysRng.try_fill_bytes(&mut nonce_bytes).map_err(|e| {
+                ProfileError::EncryptionFailed {
+                    profile_id: profile_id.to_string(),
+                    reason: format!("failed to generate nonce: {e}"),
+                }
+            })?;
+            let nonce = Nonce::try_from(&nonce_bytes[..])
+                .expect("nonce is exactly 12 bytes");
+            let payload = Payload {
+                msg: v.as_bytes(),
+                aad: k.as_bytes(),
+            };
+            let ciphertext = cipher.encrypt(&nonce, payload).map_err(|e| {
+                ProfileError::EncryptionFailed {
+                    profile_id: profile_id.to_string(),
+                    reason: e.to_string(),
+                }
+            })?;
+
+            // Pack nonce + ciphertext into base64.
+            let mut packed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+            packed.extend_from_slice(&nonce);
+            packed.extend_from_slice(&ciphertext);
+            encrypted.insert(k.clone(), B64.encode(&packed));
+        }
+
+        Ok(EncryptedSecrets::from_map(encrypted))
     }
 }
 
@@ -244,8 +456,17 @@ impl<'de> Deserialize<'de> for EncryptedSecrets {
 /// Profiles store all the settings and secrets needed to connect to a remote
 /// filesystem. They are referenced by ID in sessions, snapshots, and CLI
 /// commands.
+///
+/// The `secrets` field is generic over the [`SecretState`] so that the two
+/// shapes of a profile are distinct types:
+///
+/// - `Profile<EncryptedSecrets>` (a [`StoredProfile`]) is what the store reads
+///   and writes; it is serializable, and its secrets are ciphertext.
+/// - `Profile<PlainSecrets>` (a [`PlainProfile`]) is what
+///   [`ProfileStore::get_decrypted`] hands out; it is *not* serializable, so
+///   plaintext secrets cannot be written to disk by accident.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Profile {
+pub struct Profile<S: SecretState = EncryptedSecrets> {
     /// Unique profile identifier.
     pub id: String,
     /// The kind of provider this profile configures.
@@ -253,22 +474,36 @@ pub struct Profile {
     /// Non-sensitive settings (host, port, bucket name, etc.).
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
-    /// Encrypted secrets (password, access key, etc.).
+    /// Secrets (password, access key, etc.) in the state `S`.
     #[serde(default)]
-    pub secrets: EncryptedSecrets,
+    pub secrets: S,
 }
 
-impl Profile {
+/// A profile as it lives in the store: its secrets are ciphertext.
+pub type StoredProfile = Profile<EncryptedSecrets>;
+
+/// A profile whose secrets are readable, held in memory only.
+///
+/// Not serializable: writing it out would emit plaintext secrets.
+pub type PlainProfile = Profile<PlainSecrets>;
+
+impl Profile<PlainSecrets> {
     /// Create a new profile.
+    ///
+    /// A profile under construction carries cleartext secrets (the user has
+    /// just typed them); [`ProfileStore::add`] is what turns it into a
+    /// [`StoredProfile`].
     pub fn new(id: impl Into<String>, provider_type: ProviderType) -> Self {
         Self {
             id: id.into(),
             provider_type,
             settings: BTreeMap::new(),
-            secrets: EncryptedSecrets::new(),
+            secrets: PlainSecrets::new(),
         }
     }
+}
 
+impl<S: SecretState> Profile<S> {
     /// Get a setting by key.
     pub fn setting(&self, key: &str) -> Option<&str> {
         self.settings.get(key).map(|s| s.as_str())
@@ -283,15 +518,28 @@ impl Profile {
     pub fn scheme(&self) -> &str {
         self.provider_type.scheme()
     }
+
+    /// Replace the secrets, switching the profile's state.
+    pub(crate) fn with_secrets<T: SecretState>(
+        self,
+        secrets: T,
+    ) -> Profile<T> {
+        Profile {
+            id: self.id,
+            provider_type: self.provider_type,
+            settings: self.settings,
+            secrets,
+        }
+    }
 }
 
-impl fmt::Display for Profile {
+impl<S: SecretState> fmt::Display for Profile<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({})", self.id, self.provider_type)
     }
 }
 
-impl fmt::Debug for Profile {
+impl<S: SecretState> fmt::Debug for Profile<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Profile")
             .field("id", &self.id)
@@ -304,20 +552,21 @@ impl fmt::Debug for Profile {
 
 /// TOML wrapper for serializing/deserializing a collection of profiles.
 ///
-/// The `toml` crate requires the top level to be a table, so a `Vec<Profile>`
-/// must be wrapped in a struct that produces a TOML array of tables.
+/// The `toml` crate requires the top level to be a table, so a
+/// `Vec<StoredProfile>` must be wrapped in a struct that produces a TOML
+/// array of tables.
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 struct ProfileCollection {
     #[serde(rename = "profile")]
-    items: Vec<Profile>,
+    items: Vec<StoredProfile>,
 }
 
 impl ProfileCollection {
-    fn new(profiles: Vec<Profile>) -> Self {
+    fn new(profiles: Vec<StoredProfile>) -> Self {
         Self { items: profiles }
     }
 
-    fn into_profiles(self) -> Vec<Profile> {
+    fn into_profiles(self) -> Vec<StoredProfile> {
         self.items
     }
 }
@@ -373,7 +622,7 @@ impl ProfileStore {
     }
 
     /// Load profiles from disk.
-    fn load_profiles(&self) -> ProfileResult<Vec<Profile>> {
+    fn load_profiles(&self) -> ProfileResult<Vec<StoredProfile>> {
         if !self.store_path.exists() {
             return Ok(Vec::new());
         }
@@ -387,7 +636,7 @@ impl ProfileStore {
     }
 
     /// Save profiles to disk.
-    fn save_profiles(&self, profiles: &[Profile]) -> ProfileResult<()> {
+    fn save_profiles(&self, profiles: &[StoredProfile]) -> ProfileResult<()> {
         let dir = self.store_path.parent().ok_or_else(|| {
             ProfileError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -410,21 +659,22 @@ impl ProfileStore {
     // ── CRUD operations ──
 
     /// List all profiles (without decrypted secrets).
-    pub fn list(&self) -> ProfileResult<Vec<Profile>> {
+    pub fn list(&self) -> ProfileResult<Vec<StoredProfile>> {
         self.load_profiles()
     }
 
     /// Get a profile by ID.
-    pub fn get(&self, id: &str) -> ProfileResult<Option<Profile>> {
+    pub fn get(&self, id: &str) -> ProfileResult<Option<StoredProfile>> {
         let profiles = self.load_profiles()?;
         Ok(profiles.into_iter().find(|p| p.id == id))
     }
 
     /// Add a new profile.
     ///
-    /// Secrets are encrypted before storage. Returns an error if a profile
+    /// Secrets are encrypted before storage. Returns the stored profile,
+    /// whose secrets are no longer readable. Returns an error if a profile
     /// with the same ID already exists.
-    pub fn add(&self, mut profile: Profile) -> ProfileResult<Profile> {
+    pub fn add(&self, profile: PlainProfile) -> ProfileResult<StoredProfile> {
         // Check for duplicates.
         let existing = self.load_profiles()?;
         if existing.iter().any(|p| p.id == profile.id) {
@@ -432,20 +682,22 @@ impl ProfileStore {
         }
 
         // Encrypt secrets before storage.
-        let encrypted = self.encrypt_secrets(&profile.id, &profile.secrets)?;
-        profile.secrets = encrypted;
+        let stored = self.encrypt_profile(&profile)?;
 
         let mut profiles = existing;
-        profiles.push(profile.clone());
+        profiles.push(stored.clone());
         self.save_profiles(&profiles)?;
 
-        Ok(profile)
+        Ok(stored)
     }
 
     /// Update an existing profile.
     ///
-    /// Returns the updated profile. Errors if the profile doesn't exist.
-    pub fn update(&self, mut profile: Profile) -> ProfileResult<Profile> {
+    /// Returns the stored profile. Errors if the profile doesn't exist.
+    pub fn update(
+        &self,
+        profile: PlainProfile,
+    ) -> ProfileResult<StoredProfile> {
         let mut profiles = self.load_profiles()?;
         let target = profiles
             .iter_mut()
@@ -453,17 +705,16 @@ impl ProfileStore {
             .ok_or_else(|| ProfileError::NotFound(profile.id.clone()))?;
 
         // Encrypt secrets before storage.
-        let encrypted = self.encrypt_secrets(&profile.id, &profile.secrets)?;
-        profile.secrets = encrypted;
+        let stored = self.encrypt_profile(&profile)?;
 
-        *target = profile.clone();
+        *target = stored.clone();
         self.save_profiles(&profiles)?;
 
-        Ok(profile)
+        Ok(stored)
     }
 
     /// Remove a profile by ID.
-    pub fn remove(&self, id: &str) -> ProfileResult<Option<Profile>> {
+    pub fn remove(&self, id: &str) -> ProfileResult<Option<PlainProfile>> {
         let mut profiles = self.load_profiles()?;
         let removed = profiles.iter().find(|p| p.id == id).cloned();
         if removed.is_some() {
@@ -476,13 +727,16 @@ impl ProfileStore {
     }
 
     /// Get a profile with decrypted secrets.
-    pub fn get_decrypted(&self, id: &str) -> ProfileResult<Option<Profile>> {
+    pub fn get_decrypted(
+        &self,
+        id: &str,
+    ) -> ProfileResult<Option<PlainProfile>> {
         let profile = self.get(id)?;
         profile.map(|p| self.decrypt_profile(&p)).transpose()
     }
 
     /// List all profiles with decrypted secrets.
-    pub fn list_decrypted(&self) -> ProfileResult<Vec<Profile>> {
+    pub fn list_decrypted(&self) -> ProfileResult<Vec<PlainProfile>> {
         let profiles = self.load_profiles()?;
         profiles
             .into_iter()
@@ -504,105 +758,31 @@ impl ProfileStore {
         key.into()
     }
 
-    /// Encrypt a secrets map.
-    fn encrypt_secrets(
-        &self,
-        profile_id: &str,
-        secrets: &EncryptedSecrets,
-    ) -> ProfileResult<EncryptedSecrets> {
-        if secrets.is_empty() {
-            return Ok(EncryptedSecrets::new());
-        }
-
-        let cipher = ChaCha20Poly1305::new(&self.derive_key(profile_id));
-        let mut encrypted = BTreeMap::new();
-
-        for (k, v) in secrets.0.iter() {
-            let mut nonce_bytes = [0u8; 12];
-            SysRng.try_fill_bytes(&mut nonce_bytes).map_err(|e| {
-                ProfileError::EncryptionFailed {
-                    profile_id: profile_id.to_string(),
-                    reason: format!("failed to generate nonce: {e}"),
-                }
-            })?;
-            let nonce = Nonce::try_from(&nonce_bytes[..])
-                .expect("nonce is exactly 12 bytes");
-            let payload = Payload {
-                msg: v.as_bytes(),
-                aad: k.as_bytes(),
-            };
-            let ciphertext = cipher.encrypt(&nonce, payload).map_err(|e| {
-                ProfileError::EncryptionFailed {
-                    profile_id: profile_id.to_string(),
-                    reason: e.to_string(),
-                }
-            })?;
-
-            // Pack nonce + ciphertext into base64.
-            let mut packed = Vec::with_capacity(12 + ciphertext.len());
-            packed.extend_from_slice(&nonce);
-            packed.extend_from_slice(&ciphertext);
-            encrypted.insert(k.clone(), B64.encode(&packed));
-        }
-
-        Ok(EncryptedSecrets::from_map(encrypted))
+    /// Cipher for one profile, derived from the master key.
+    fn cipher(&self, profile_id: &str) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new(&self.derive_key(profile_id))
     }
 
-    /// Decrypt a secrets map.
-    fn decrypt_secrets(
+    /// Turn a profile with plaintext secrets into one that can be stored.
+    fn encrypt_profile(
         &self,
-        profile_id: &str,
-        encrypted: &EncryptedSecrets,
-    ) -> ProfileResult<EncryptedSecrets> {
-        if encrypted.is_empty() {
-            return Ok(EncryptedSecrets::new());
-        }
-
-        let cipher = ChaCha20Poly1305::new(&self.derive_key(profile_id));
-        let mut decrypted = BTreeMap::new();
-
-        for (k, v) in encrypted.0.iter() {
-            let packed =
-                B64.decode(v).map_err(|e| ProfileError::DecryptionFailed {
-                    profile_id: profile_id.to_string(),
-                    reason: format!("base64 decode failed: {e}"),
-                })?;
-
-            if packed.len() < 12 {
-                return Err(ProfileError::DecryptionFailed {
-                    profile_id: profile_id.to_string(),
-                    reason: "packed data too short".into(),
-                });
-            }
-
-            let (nonce_bytes, ciphertext) = packed.split_at(12);
-            let nonce = Nonce::try_from(nonce_bytes)
-                .expect("nonce is exactly 12 bytes");
-            let payload = Payload {
-                msg: ciphertext,
-                aad: k.as_bytes(),
-            };
-
-            let plaintext = cipher.decrypt(&nonce, payload).map_err(|e| {
-                ProfileError::DecryptionFailed {
-                    profile_id: profile_id.to_string(),
-                    reason: e.to_string(),
-                }
-            })?;
-
-            let value = String::from_utf8_lossy(&plaintext).to_string();
-            decrypted.insert(k.clone(), value);
-        }
-
-        Ok(EncryptedSecrets::from_map(decrypted))
+        profile: &PlainProfile,
+    ) -> ProfileResult<StoredProfile> {
+        let secrets = profile
+            .secrets
+            .encrypt(&profile.id, &self.cipher(&profile.id))?;
+        Ok(profile.clone().with_secrets(secrets))
     }
 
-    /// Decrypt a profile's secrets.
-    fn decrypt_profile(&self, profile: &Profile) -> ProfileResult<Profile> {
-        let mut decrypted = profile.clone();
-        decrypted.secrets =
-            self.decrypt_secrets(&profile.id, &profile.secrets)?;
-        Ok(decrypted)
+    /// Turn a stored profile into one with readable secrets.
+    fn decrypt_profile(
+        &self,
+        profile: &StoredProfile,
+    ) -> ProfileResult<PlainProfile> {
+        let secrets = profile
+            .secrets
+            .decrypt(&profile.id, &self.cipher(&profile.id))?;
+        Ok(profile.clone().with_secrets(secrets))
     }
 
     /// Resolve a profile by ID into a filesystem provider.
@@ -1178,8 +1358,8 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_secrets_basic() {
-        let mut secrets = EncryptedSecrets::new();
+    fn plain_secrets_basic() {
+        let mut secrets = PlainSecrets::new();
         secrets.set("password".into(), "supersecret".into());
         secrets.set("token".into(), "abc123".into());
 
@@ -1194,30 +1374,85 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_secrets_serialization() {
-        let mut secrets = EncryptedSecrets::new();
+    fn plain_secrets_are_not_serializable() {
+        let mut secrets = PlainSecrets::new();
         secrets.set("key".into(), "value".into());
 
-        let toml = toml::to_string(&secrets).unwrap();
-        assert!(toml.contains("key"));
-        assert!(toml.contains("value"));
+        assert!(
+            !SerializeProbe(&secrets).is_serializable(),
+            "plaintext secrets must never implement Serialize"
+        );
+    }
 
-        let deserialized: EncryptedSecrets = toml::from_str(&toml).unwrap();
-        assert_eq!(deserialized.get("key"), Some("value"));
+    #[test]
+    fn encrypted_secrets_round_trip() {
+        let (store, dir) = make_test_store();
+
+        let mut profile = Profile::new("round-trip", ProviderType::Ftp);
+        profile.secrets.set("key".into(), "value".into());
+        let stored = store.add(profile).unwrap();
+
+        let content = toml::to_string(&stored.secrets).unwrap();
+        // The key survives, the value only as base64 ciphertext.
+        assert!(content.contains("key"));
+        assert!(!content.contains("\"value\""));
+
+        let deserialized: EncryptedSecrets = toml::from_str(&content).unwrap();
+        assert_eq!(deserialized.len(), 1);
+        assert!(deserialized.keys().eq(["key"]));
+
+        cleanup(&dir);
     }
 
     #[test]
     fn profile_serialization() {
+        let (store, dir) = make_test_store();
+
         let mut profile = Profile::new("test", ProviderType::Ftp);
         profile.set_setting("host".into(), "example.com".into());
+        let stored = store.add(profile).unwrap();
 
-        let toml = toml::to_string_pretty(&profile).unwrap();
+        let toml = toml::to_string_pretty(&stored).unwrap();
         assert!(toml.contains("id = \"test\""));
         assert!(toml.contains("provider_type = \"ftp\""));
 
-        let deserialized: Profile = toml::from_str(&toml).unwrap();
+        let deserialized: StoredProfile = toml::from_str(&toml).unwrap();
         assert_eq!(deserialized.id, "test");
         assert_eq!(deserialized.provider_type, ProviderType::Ftp);
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn secrets_round_trip_through_the_store() {
+        let (store, dir) = make_test_store();
+
+        let mut profile = Profile::new("rt", ProviderType::Sftp);
+        profile.secrets.set("password".into(), "pässwörd".into());
+        profile.secrets.set("username".into(), "user".into());
+        store.add(profile).unwrap();
+
+        let decrypted = store
+            .get_decrypted("rt")
+            .unwrap()
+            .expect("profile should exist");
+        assert_eq!(decrypted.secrets.get("password"), Some("pässwörd"));
+        assert_eq!(decrypted.secrets.get("username"), Some("user"));
+
+        // Updating a profile re-encrypts, so the ciphertext must stay
+        // decryptable with the same per-profile key.
+        let mut updated = decrypted.clone();
+        updated.secrets.set("password".into(), "second".into());
+        store.update(updated).unwrap();
+
+        let decrypted = store
+            .get_decrypted("rt")
+            .unwrap()
+            .expect("profile should exist");
+        assert_eq!(decrypted.secrets.get("password"), Some("second"));
+        assert_eq!(decrypted.secrets.get("username"), Some("user"));
+
+        cleanup(&dir);
     }
 
     #[test]
@@ -2027,12 +2262,12 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_secrets_debug_redacts_values() {
-        let mut secrets = EncryptedSecrets::new();
-        secrets.set("password".into(), "super-secret".into());
-        secrets.set("token".into(), "abc123".into());
+    fn secrets_debug_redacts_values_in_both_states() {
+        let mut plain = PlainSecrets::new();
+        plain.set("password".into(), "super-secret".into());
+        plain.set("token".into(), "abc123".into());
 
-        let debug = format!("{secrets:?}");
+        let debug = format!("{plain:?}");
         assert!(debug.contains("password"));
         assert!(debug.contains("token"));
         assert!(
@@ -2043,6 +2278,20 @@ mod tests {
             !debug.contains("abc123"),
             "secret value should not appear in debug output"
         );
+
+        let (store, dir) = make_test_store();
+        let mut profile = Profile::new("debug-secrets", ProviderType::Ftp);
+        profile.secrets = plain;
+        let stored = store.add(profile).unwrap();
+
+        let debug = format!("{:?}", stored.secrets);
+        assert!(debug.contains("password"));
+        assert!(debug.contains("token"));
+        // Even the ciphertext is not worth a line of log output.
+        assert!(!debug.contains("super-secret"));
+        assert!(!debug.contains("abc123"));
+
+        cleanup(&dir);
     }
 
     #[test]
@@ -2059,5 +2308,99 @@ mod tests {
             !debug.contains("my-password"),
             "secret should not appear in debug output"
         );
+    }
+
+    /// Probe that answers whether its argument's type implements
+    /// [`Serialize`].
+    ///
+    /// Method resolution prefers inherent methods over trait methods, so the
+    /// inherent implementation answers for serializable types and the blanket
+    /// trait implementation for every other type.
+    struct SerializeProbe<T>(T);
+
+    /// Blanket fallback for types that are *not* serializable.
+    trait NotSerializable {
+        fn is_serializable(&self) -> bool;
+    }
+
+    impl<T> NotSerializable for SerializeProbe<T> {
+        fn is_serializable(&self) -> bool {
+            false
+        }
+    }
+
+    impl<T: Serialize> SerializeProbe<T> {
+        fn is_serializable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn decrypted_profile_is_not_serializable() {
+        // Regression for issue #124: a profile handed out by `get_decrypted`
+        // holds plaintext secrets, so serializing it must be impossible to
+        // even type-check, not merely discouraged by documentation.
+        let (store, dir) = make_test_store();
+
+        let mut profile = Profile::new("leaky", ProviderType::Ftp);
+        profile.set_setting("host".into(), "ftp.example.com".into());
+        profile.secrets.set("password".into(), "hunter2".into());
+        store.add(profile).unwrap();
+
+        let decrypted = store
+            .get_decrypted("leaky")
+            .unwrap()
+            .expect("profile should exist");
+        assert_eq!(decrypted.secrets.get("password"), Some("hunter2"));
+        assert!(
+            !SerializeProbe(&decrypted).is_serializable(),
+            "a decrypted profile must not implement Serialize"
+        );
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn stored_profile_serializes_to_ciphertext_only() {
+        // The one profile type that stays serializable has to prove it: what
+        // lands in the TOML file is base64 ciphertext, never the value.
+        let (store, dir) = make_test_store();
+
+        let mut profile = Profile::new("safe", ProviderType::Ftp);
+        profile.set_setting("host".into(), "ftp.example.com".into());
+        profile.secrets.set("password".into(), "hunter2".into());
+        store.add(profile).unwrap();
+
+        let stored = store.get("safe").unwrap().expect("profile should exist");
+        assert!(SerializeProbe(&stored).is_serializable());
+
+        let content = toml::to_string_pretty(&stored).unwrap();
+        assert!(
+            !content.contains("hunter2"),
+            "plaintext leaked into the serialized profile: {content}"
+        );
+        assert!(content.contains("password"));
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn encrypted_secrets_rejects_plaintext_values() {
+        // Regression for issue #124: an `EncryptedSecrets` value is only ever
+        // safe to serialize because it is proven ciphertext, so a map that
+        // carries a value too short to be a nonce plus an authentication tag
+        // has to be refused instead of silently accepted.
+        let err = toml::from_str::<EncryptedSecrets>("password = \"hunter2\"")
+            .expect_err("plaintext must not deserialize as ciphertext");
+        assert!(
+            format!("{err}").contains("password"),
+            "the error should name the offending key, got: {err}"
+        );
+
+        // A well-formed nonce plus ciphertext does deserialize.
+        let packed = [0x5Au8; 12 + 16];
+        let valid = format!("password = \"{}\"\n", B64.encode(packed));
+        let secrets = toml::from_str::<EncryptedSecrets>(&valid).unwrap();
+        assert_eq!(secrets.len(), 1);
     }
 }
