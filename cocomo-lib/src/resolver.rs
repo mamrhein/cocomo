@@ -37,7 +37,7 @@ use crate::{
     profile::{ProfileError, ProfileStore},
     provider::{Provider, ProviderError},
     secrets::{Prompter, Secrets},
-    url::{Url, UrlError},
+    url::{Url, UrlError, format_host},
     zip::canonical_archive_path,
 };
 
@@ -418,11 +418,7 @@ impl Endpoint {
         }
         let host = self.url.host.clone().unwrap_or_default();
         // Bracket IPv6 literals so the authority re-parses as a host.
-        let host = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host
-        };
+        let host = format_host(&host);
         match self.url.port {
             Some(port) => {
                 format!("{}://{host}:{port}", self.url.scheme)
@@ -676,6 +672,20 @@ mod tests {
         assert!(left.same_provider(&right));
         assert!(left.is_local());
         assert_eq!(left.provider_ref(), Url::LOCAL_SCHEME);
+    }
+
+    #[test]
+    fn a_remote_ref_brackets_ipv6_hosts() {
+        let endpoint = Endpoint::new(
+            Endpoint::local("/").fs_arc(),
+            Url::parse("ftp://[fe80::1]:2121/pub").unwrap(),
+        );
+        assert_eq!(endpoint.provider_ref(), "ftp://[fe80::1]:2121");
+        let no_port = Endpoint::new(
+            Endpoint::local("/").fs_arc(),
+            Url::parse("sftp://[fe80::1]/pub").unwrap(),
+        );
+        assert_eq!(no_port.provider_ref(), "sftp://[fe80::1]");
     }
 
     #[test]

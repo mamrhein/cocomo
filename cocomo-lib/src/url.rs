@@ -42,6 +42,7 @@
 //! password-safe, not in argv.
 
 use std::{
+    borrow::Cow,
     fmt,
     path::{Path, PathBuf},
 };
@@ -401,11 +402,21 @@ impl Url {
     }
 }
 
+/// Render a parsed host so the authority re-parses as a host: IPv6
+/// literals contain colons and must be wrapped in brackets.
+pub(crate) fn format_host(host: &str) -> Cow<'_, str> {
+    if host.contains(':') && !host.starts_with('[') {
+        Cow::Owned(format!("[{host}]"))
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
 impl fmt::Display for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.host {
             Some(host) => {
-                write!(f, "{}://{}", self.scheme, host)?;
+                write!(f, "{}://{}", self.scheme, format_host(host))?;
                 if let Some(port) = self.port {
                     write!(f, ":{port}")?;
                 }
@@ -460,6 +471,26 @@ mod tests {
         assert_eq!(url.path, Path::new("pub/src"));
         // A parsed remote url renders back exactly as it was typed.
         assert_eq!(url.to_string(), "ftp://ftp.example.com:21/pub/src");
+    }
+
+    #[test]
+    fn parse_ipv6_url_round_trips() {
+        // A bracketed IPv6 literal parses to a bare host; displaying it
+        // must re-bracket so the result reparses to the same URL.
+        let url = Url::parse("ftp://[fe80::1]:21/pub").unwrap();
+        assert_eq!(url.host.as_deref(), Some("fe80::1"));
+        assert_eq!(url.port, Some(21));
+        assert_eq!(url.path, Path::new("pub"));
+        assert_eq!(url.to_string(), "ftp://[fe80::1]:21/pub");
+        let again = Url::parse(&url.to_string()).unwrap();
+        assert_eq!(again.host, url.host);
+        assert_eq!(again.port, url.port);
+        assert_eq!(again.path, url.path);
+        // Without an explicit port there is no colon ambiguity to resolve,
+        // but the brackets are still required by the authority grammar.
+        let no_port = Url::parse("sftp://[fe80::1]/pub").unwrap();
+        assert_eq!(no_port.to_string(), "sftp://[fe80::1]/pub");
+        assert_eq!(Url::parse(&no_port.to_string()).unwrap(), no_port);
     }
 
     #[test]
