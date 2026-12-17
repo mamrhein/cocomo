@@ -294,12 +294,11 @@ impl Provider {
                 false,
                 String::from(Url::LOCAL_SCHEME),
             ),
-            Url::ZIP_SCHEME => Self::build(
-                url,
-                &Credentials::default(),
-                false,
-                url.lookup_key(),
-            ),
+            // The label of a zip provider names its archive, so no lookup
+            // key is needed here.
+            Url::ZIP_SCHEME => {
+                Self::build(url, &Credentials::default(), false, String::new())
+            }
             "ftp" | "ftps" => {
                 Self::resolve_ftp(url, store, profile_id, secrets, prompter)
             }
@@ -562,10 +561,11 @@ impl Provider {
                 ),
             ))),
             // The archive is a local file; opening it reads the central
-            // directory eagerly.
-            Url::ZIP_SCHEME => {
-                Ok(Self::Zip(ZipFs::with_label(label, &url.path)?))
-            }
+            // directory eagerly. A zip endpoint *is* its archive, so the
+            // label names the archive rather than the generic lookup key
+            // (the bare `zip` scheme), which would alias the cache keys of
+            // every archive.
+            Url::ZIP_SCHEME => Ok(Self::Zip(ZipFs::open(&url.path)?)),
             scheme => Err(ProviderError::Unimplemented {
                 scheme: scheme.to_owned(),
             }),
@@ -1120,6 +1120,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        hash::{ContentCache, ContentId},
         profile::{PlainProfile, Profile, ProfileStore},
         secrets::{NullPrompter, Prompter, Secrets},
         url::Url,
@@ -1786,6 +1787,67 @@ mod tests {
         .unwrap();
         assert!(matches!(provider, Provider::Zip(_)));
         assert_eq!(provider.provider_type(), ProviderType::Zip);
+    }
+
+    /// Write an archive named `name` holding `entry` with `content`.
+    fn write_zip_with(
+        dir: &std::path::Path,
+        name: &str,
+        entry: &str,
+        content: &[u8],
+    ) -> PathBuf {
+        use std::io::Write;
+
+        let path = dir.join(name);
+        let mut zw =
+            ::zip::ZipWriter::new(fs_err::File::create(&path).unwrap());
+        let opts = ::zip::write::SimpleFileOptions::default();
+        zw.start_file(entry, opts).unwrap();
+        zw.write_all(content).unwrap();
+        zw.finish().unwrap();
+        path
+    }
+
+    /// Resolve `archive` as a zip provider.
+    fn resolve_zip(archive: &std::path::Path) -> Provider {
+        let url = Url::parse(&format!("zip://{}", archive.display())).unwrap();
+        Provider::resolve(
+            &url,
+            None,
+            None,
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn zip_providers_of_two_archives_have_distinct_labels() {
+        let dir = tempdir().unwrap();
+        // Same entry name, same content: only the archive differs.
+        let a = write_zip_with(dir.path(), "a.zip", "hello.txt", b"one");
+        let b = write_zip_with(dir.path(), "b.zip", "hello.txt", b"one");
+        let left = resolve_zip(&a);
+        let right = resolve_zip(&b);
+        assert_ne!(left.label(), right.label());
+        // Distinct labels keep the shared ContentCache namespaces apart.
+        let cache = ContentCache::default_config();
+        let now = chrono::Utc::now();
+        let id = ContentId::new(3, now, "hash".to_owned());
+        cache.insert(left.label(), Path::new("hello.txt"), id.clone());
+        assert_eq!(cache.get(left.label(), Path::new("hello.txt")), Some(id));
+        assert_eq!(cache.get(right.label(), Path::new("hello.txt")), None);
+    }
+
+    #[test]
+    fn one_archive_two_spellings_share_one_zip_label() {
+        let dir = tempdir().unwrap();
+        let a = write_zip_with(dir.path(), "a.zip", "hello.txt", b"one");
+        let sub = dir.path().join("sub");
+        fs_err::create_dir(&sub).unwrap();
+        let left = resolve_zip(&a);
+        let right = resolve_zip(&sub.join("..").join("a.zip"));
+        assert_eq!(left.label(), right.label());
     }
 
     #[test]

@@ -67,6 +67,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, UserPermissions},
+    url::Url,
 };
 
 // ---------------------------------------------------------------------------
@@ -103,6 +104,31 @@ struct ZipEntryInfo {
     modified: DateTime<Utc>,
     /// Keys of the child entries (directories only), sorted.
     children: Vec<String>,
+}
+
+/// Canonical identity of the archive at `path`.
+///
+/// Both the provider label and the endpoint identity are derived from
+/// this, so two spellings of the same archive (`..` detours, symlinks)
+/// resolve to one identity while distinct archives never collapse into
+/// one. Falls back to the path as given when the archive cannot be
+/// canonicalized; the subsequent open then reports the real error.
+pub(crate) fn canonical_archive_path(path: &Path) -> PathBuf {
+    fs_err::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Provider label naming the archive at `path`: the `zip` scheme plus the
+/// canonical archive path.
+///
+/// The `:` separator keeps the label recognizable as an endpoint label
+/// (never a profile id) while the archive path keeps it unique per
+/// archive.
+pub(crate) fn archive_label(path: &Path) -> String {
+    format!(
+        "{}:{}",
+        Url::ZIP_SCHEME,
+        canonical_archive_path(path).display()
+    )
 }
 
 /// Normalize an entry name or caller-supplied path to a tree key:
@@ -380,15 +406,22 @@ pub struct ZipFs {
 }
 
 impl ZipFs {
-    /// Open the ZIP archive at `archive` as a read-only provider, using the
-    /// archive path as the provider label.
+    /// Open the ZIP archive at `archive` as a read-only provider, labeled
+    /// with the canonical archive path.
+    ///
+    /// The label is the cache namespace of the instance (see
+    /// [`ContentCache`](crate::hash::ContentCache)), so it names the
+    /// archive rather than a bare scheme: distinct archives then never
+    /// alias each other and equivalent spellings of one archive keep one
+    /// label.
     ///
     /// # Errors
     ///
     /// Returns [`FsError`] if the archive cannot be opened or its central
     /// directory cannot be read.
     pub fn open(archive: impl AsRef<Path>) -> Result<Self> {
-        Self::with_label(archive.as_ref().display().to_string(), archive)
+        let path = archive.as_ref();
+        Self::with_label(archive_label(path), path)
     }
 
     /// Open the ZIP archive at `archive` with an explicit `label`.
@@ -417,8 +450,7 @@ impl ZipFs {
         let tree = build_tree(&mut zip, archive_mtime);
         // The canonical path identifies the archive instance regardless of
         // how it was addressed.
-        let canonical =
-            fs_err::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical = canonical_archive_path(path);
         let mut hasher = DefaultHasher::new();
         canonical.hash(&mut hasher);
         Ok(Self {

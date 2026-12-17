@@ -189,11 +189,9 @@ fn folder_or_archive_endpoint(path: PathBuf) -> anyhow::Result<Endpoint> {
             "Only .zip archives can be used as a folder side, not {}.",
             path.display()
         );
-        let label = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "archive".to_string());
-        let zip = ZipFs::with_label(label, &path)?;
+        // The label of a zip provider names its archive, so two archives
+        // never share a cache namespace.
+        let zip = ZipFs::open(&path)?;
         let mut url = Url::from_path(&path);
         url.scheme = Url::ZIP_SCHEME.to_string();
         Ok(Endpoint::new(Arc::new(Provider::Zip(zip)), url))

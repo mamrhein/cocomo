@@ -38,6 +38,7 @@ use crate::{
     provider::{Provider, ProviderError},
     secrets::{Prompter, Secrets},
     url::{Url, UrlError},
+    zip::canonical_archive_path,
 };
 
 // ---------------------------------------------------------------------------
@@ -77,6 +78,15 @@ pub struct EndpointIdentity {
     pub host: Option<String>,
     /// Effective port (explicit or scheme default), `None` for local URLs.
     pub port: Option<u16>,
+    /// Canonical path of the backing archive for `zip` URLs, `None` for
+    /// every other scheme.
+    ///
+    /// A ZIP URL has no host or port, so without the archive path every
+    /// archive would share one identity and one side of a comparison would
+    /// silently be served by the other archive's provider. The location
+    /// *inside* the archive is deliberately not part of the identity: both
+    /// sides of a comparison read the same archive through one provider.
+    pub archive: Option<PathBuf>,
 }
 
 /// Return the identity of the endpoint `url` addresses.
@@ -85,6 +95,8 @@ pub fn endpoint_identity(url: &Url) -> EndpointIdentity {
         scheme: url.scheme.clone(),
         host: url.host.clone(),
         port: url.effective_port(),
+        archive: (url.scheme == Url::ZIP_SCHEME)
+            .then(|| canonical_archive_path(&url.path)),
     }
 }
 
@@ -415,7 +427,7 @@ impl PartialEq for Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NullPrompter;
+    use crate::{NullPrompter, fs::NodeFileSystem};
 
     #[test]
     fn pair_title_joins_the_entry_names() {
@@ -464,6 +476,69 @@ mod tests {
         let a = Url::parse("sftp://host-a.example/data").unwrap();
         let b = Url::parse("sftp://host-b.example/data").unwrap();
         assert_ne!(endpoint_identity(&a), endpoint_identity(&b));
+    }
+
+    /// Write a minimal archive named `name` holding `entry`, and return
+    /// its path.
+    fn write_zip(
+        dir: &Path,
+        name: &str,
+        entry: &str,
+        content: &[u8],
+    ) -> PathBuf {
+        use std::io::Write;
+
+        let path = dir.join(name);
+        let mut zw = zip::ZipWriter::new(fs_err::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file(entry, opts).unwrap();
+        zw.write_all(content).unwrap();
+        zw.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn two_archives_are_distinct_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_zip(dir.path(), "a.zip", "hello.txt", b"one");
+        let b = write_zip(dir.path(), "b.zip", "hello.txt", b"two");
+        let url_a = Url::parse(&format!("zip://{}", a.display())).unwrap();
+        let url_b = Url::parse(&format!("zip://{}", b.display())).unwrap();
+        assert_ne!(endpoint_identity(&url_a), endpoint_identity(&url_b));
+    }
+
+    #[test]
+    fn two_archives_resolve_to_separate_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_zip(dir.path(), "a.zip", "hello.txt", b"one");
+        let b = write_zip(dir.path(), "b.zip", "hello.txt", b"two");
+        let (pair, ..) = resolve_endpoint_pair(
+            &format!("zip://{}", a.display()),
+            &format!("zip://{}", b.display()),
+            None,
+            &NullPrompter,
+        )
+        .unwrap();
+        let (left_fs, right_fs) = match pair {
+            EndpointPair::Separate(l, r) => (l, r),
+            EndpointPair::Shared(_) => panic!("archives shared a provider"),
+        };
+        assert!(!left_fs.label().is_empty());
+        assert_ne!(left_fs.label(), right_fs.label());
+    }
+
+    #[test]
+    fn one_archive_addressed_two_ways_shares_one_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_zip(dir.path(), "a.zip", "hello.txt", b"one");
+        let direct = Url::parse(&format!("zip://{}", a.display())).unwrap();
+        // The same archive addressed through a `.`/`..` detour.
+        let sub = dir.path().join("sub");
+        fs_err::create_dir(&sub).unwrap();
+        let roundabout = sub.join("..").join("a.zip");
+        let indirect =
+            Url::parse(&format!("zip://{}", roundabout.display())).unwrap();
+        assert_eq!(endpoint_identity(&direct), endpoint_identity(&indirect));
     }
 
     #[test]
