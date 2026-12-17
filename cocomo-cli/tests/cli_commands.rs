@@ -1559,6 +1559,38 @@ mod text_diff {
     }
 
     #[test]
+    fn ignore_case_skips_case_only_lines() {
+        // Line 3 differs only in case, line 7 substantively. Under
+        // `--ignore-case` the diff must agree with `text compare` and carry
+        // only the real change.
+        let dir = TempDir::with_prefix("cocomo_diff_ic").unwrap();
+        let left = dir.path().join("left.txt");
+        let right = dir.path().join("right.txt");
+        fs::write(&left, "one\ntwo\nTHREE\nfour\nfive\nsix\nOLD\n").unwrap();
+        fs::write(&right, "one\ntwo\nthree\nfour\nfive\nsix\nNEW\n").unwrap();
+
+        let output = cmd()
+            .args(["text", "diff", "--ignore-case"])
+            .args([left.to_str().unwrap(), right.to_str().unwrap()])
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+
+        let stdout = String::from_utf8(output).unwrap();
+        assert!(
+            stdout.contains("-OLD"),
+            "expected the real change:\n{stdout}"
+        );
+        assert!(stdout.contains("+NEW"));
+        assert!(
+            !stdout.contains("THREE") && !stdout.contains("three"),
+            "a case-only line must not show up as a change:\n{stdout}"
+        );
+    }
+
+    #[test]
     fn invalid_utf8_reports_error() {
         let dir = TempDir::with_prefix("cocomo_diff_bin").unwrap();
         fs::write(dir.path().join("a.txt"), b"ok\n\xff\n").unwrap();

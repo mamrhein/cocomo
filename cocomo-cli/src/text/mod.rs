@@ -12,8 +12,7 @@ mod diff;
 use std::path::Path;
 
 use cocomo_lib::{
-    NodeFileSystem,
-    patch::generate_unified_diff_with_settings,
+    NodeFileSystem, generate_unified_diff_with_settings,
     text::{TextCompareSettings, compare_texts},
 };
 use diff::print_text_diff_table;

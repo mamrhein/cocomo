@@ -20,6 +20,7 @@
 //!   hunks landed cleanly, some required fuzz, or some failed entirely.
 
 use std::{
+    collections::HashSet,
     fmt,
     path::{Path, PathBuf},
 };
@@ -134,6 +135,9 @@ pub(crate) struct PatchHunk {
     pub(crate) new_lines: usize,
     /// Operations to apply: keep context, remove, or add lines.
     pub(crate) lines: Vec<HunkLine>,
+    /// Set when a `\ No newline at end of file` marker followed the hunk's
+    /// last new-side line, so the patched file must not end in a newline.
+    pub(crate) new_no_newline: bool,
 }
 
 /// A single line within a hunk.
@@ -160,6 +164,7 @@ const CONTEXT_LINES: usize = 3;
 /// - File header lines (`--- left`, `+++ right`)
 /// - Hunk headers (`@@ -old_start,old_count +new_start,new_count @@`)
 /// - Context lines around changes
+/// - A `\ No newline at end of file` marker for a file with no final newline
 ///
 /// Lines that are identical are included as context around changes.
 /// When changes are adjacent (within 2×context lines), hunks are merged.
@@ -192,8 +197,9 @@ pub fn generate_unified_diff(
 /// Generate a unified diff with custom comparison settings.
 ///
 /// When settings like `ignore_case` make the texts equal, an empty string
-/// is returned. Otherwise the raw (non-normalized) lines are used for
-/// output so the diff reflects the actual character-level differences.
+/// is returned. A change range that the settings consider equal is dropped,
+/// so the hunks match what [`compare_texts`] reports; the body still shows
+/// the raw lines, so the output reflects the actual characters.
 pub fn generate_unified_diff_with_settings(
     left_path: &str,
     right_path: &str,
@@ -217,13 +223,21 @@ pub fn generate_unified_diff_with_settings(
     let left_lines: Vec<&str> = left.lines().collect();
     let right_lines: Vec<&str> = right.lines().collect();
 
+    // A file that does not end in a newline must be marked as such in every
+    // hunk that carries its last line, or a patch tool would append one.
+    let left_no_newline = !left.is_empty() && !left.ends_with('\n');
+    let right_no_newline = !right.is_empty() && !right.ends_with('\n');
+
     // Collect changed ranges by walking similar's ops on the raw lines.
     let ops = capture_diff_slices(
         diff_algorithm(left_lines.len() + right_lines.len()),
         &left_lines,
         &right_lines,
     );
-    let ranges = collect_change_ranges(&ops);
+    let ranges = filter_ranges_by_settings(
+        &collect_change_ranges(&ops),
+        &diff.difference_line_numbers_by_side(),
+    );
 
     if ranges.is_empty() {
         return String::new();
@@ -268,10 +282,38 @@ pub fn generate_unified_diff_with_settings(
             &left_lines,
             &right_lines,
             (*l_start, *l_end, *r_start, *r_end),
+            left_no_newline,
+            right_no_newline,
         );
     }
 
     output
+}
+
+/// Drop raw-line change ranges that the comparison settings consider equal.
+///
+/// The hunks come from the raw lines so their bodies show the actual
+/// characters, but which lines count as changed is decided by the settings:
+/// a line that only differs in case is not a change under `ignore_case`, and
+/// must not appear in the diff even though `text compare` does not report it.
+/// A range survives when it contains a differing line on either side; pure
+/// insertions and deletions are matched on their non-empty side only.
+fn filter_ranges_by_settings(
+    ranges: &[(usize, usize, usize, usize)],
+    changed: &(HashSet<usize>, HashSet<usize>),
+) -> Vec<(usize, usize, usize, usize)> {
+    let (left_numbers, right_numbers) = changed;
+    ranges
+        .iter()
+        .filter(|(l_start, l_end, r_start, r_end)| {
+            let left_changed =
+                (*l_start..*l_end).any(|i| left_numbers.contains(&(i + 1)));
+            let right_changed =
+                (*r_start..*r_end).any(|i| right_numbers.contains(&(i + 1)));
+            left_changed || right_changed
+        })
+        .copied()
+        .collect()
 }
 
 /// Walk similar's diff ops and collect ranges of changed lines.
@@ -350,16 +392,37 @@ fn merge_and_expand_ranges(
 
 /// Emit the body of a unified diff hunk by re-walking similar's diff ops
 /// and only outputting lines that fall within the merged range.
+///
+/// `left_no_newline` and `right_no_newline` tell whether the respective
+/// file lacks a final newline; if so, the marker `\ No newline at end of
+/// file` follows that file's last line, as `diff` and `git` write it.
 fn emit_hunk_body(
     output: &mut String,
     ops: &[DiffOp],
     left_lines: &[&str],
     right_lines: &[&str],
     range: (usize, usize, usize, usize),
+    left_no_newline: bool,
+    right_no_newline: bool,
 ) {
     let (l_start, l_end, r_start, r_end) = range;
     let mut lp = 0usize;
     let mut rp = 0usize;
+
+    // The marker applies to the line just emitted, so it is written inline
+    // rather than at the end of the hunk.
+    let push_line = |output: &mut String,
+                     prefix: char,
+                     line: &str,
+                     ends_left: bool,
+                     ends_right: bool| {
+        output.push(prefix);
+        output.push_str(line);
+        output.push('\n');
+        if (ends_left && left_no_newline) || (ends_right && right_no_newline) {
+            output.push_str("\\ No newline at end of file\n");
+        }
+    };
 
     for op in ops {
         match op.tag() {
@@ -370,9 +433,13 @@ fn emit_hunk_body(
                         && rp >= r_start
                         && rp < r_end
                     {
-                        output.push(' ');
-                        output.push_str(left_lines[lp]);
-                        output.push('\n');
+                        push_line(
+                            output,
+                            ' ',
+                            left_lines[lp],
+                            lp + 1 == left_lines.len(),
+                            rp + 1 == right_lines.len(),
+                        );
                     }
                     lp += 1;
                     rp += 1;
@@ -381,9 +448,13 @@ fn emit_hunk_body(
             DiffTag::Delete => {
                 for _ in op.old_range() {
                     if lp >= l_start && lp < l_end {
-                        output.push('-');
-                        output.push_str(left_lines[lp]);
-                        output.push('\n');
+                        push_line(
+                            output,
+                            '-',
+                            left_lines[lp],
+                            lp + 1 == left_lines.len(),
+                            false,
+                        );
                     }
                     lp += 1;
                 }
@@ -391,9 +462,13 @@ fn emit_hunk_body(
             DiffTag::Insert => {
                 for _ in op.new_range() {
                     if rp >= r_start && rp < r_end {
-                        output.push('+');
-                        output.push_str(right_lines[rp]);
-                        output.push('\n');
+                        push_line(
+                            output,
+                            '+',
+                            right_lines[rp],
+                            false,
+                            rp + 1 == right_lines.len(),
+                        );
                     }
                     rp += 1;
                 }
@@ -401,17 +476,25 @@ fn emit_hunk_body(
             DiffTag::Replace => {
                 for _ in op.old_range() {
                     if lp >= l_start && lp < l_end {
-                        output.push('-');
-                        output.push_str(left_lines[lp]);
-                        output.push('\n');
+                        push_line(
+                            output,
+                            '-',
+                            left_lines[lp],
+                            lp + 1 == left_lines.len(),
+                            false,
+                        );
                     }
                     lp += 1;
                 }
                 for _ in op.new_range() {
                     if rp >= r_start && rp < r_end {
-                        output.push('+');
-                        output.push_str(right_lines[rp]);
-                        output.push('\n');
+                        push_line(
+                            output,
+                            '+',
+                            right_lines[rp],
+                            false,
+                            rp + 1 == right_lines.len(),
+                        );
                     }
                     rp += 1;
                 }
@@ -461,6 +544,9 @@ pub(crate) fn parse_patch(
             let mut hunk_lines = Vec::new();
             let mut old_count = hunk.old_lines;
             let mut new_count = hunk.new_lines;
+            // The no-newline marker refers to the line above it, so the
+            // parser remembers whether that was a new-side line.
+            let mut last_side_new = false;
 
             while i < lines.len()
                 && !lines[i].starts_with("@@")
@@ -473,20 +559,37 @@ pub(crate) fn parse_patch(
                     hunk_lines.push(HunkLine::Context(rest.to_string()));
                     old_count = old_count.saturating_sub(1);
                     new_count = new_count.saturating_sub(1);
+                    last_side_new = true;
                 } else if cur_line.starts_with('-') {
                     hunk_lines.push(HunkLine::Remove);
                     old_count = old_count.saturating_sub(1);
+                    last_side_new = false;
                 } else if let Some(rest) = cur_line.strip_prefix('+') {
                     hunk_lines.push(HunkLine::Add(rest.to_string()));
                     new_count = new_count.saturating_sub(1);
+                    last_side_new = true;
                 } else if cur_line == "\\ No newline at end of file" {
                     // Marker; keep track but don't add as content line.
+                    if last_side_new {
+                        hunk.new_no_newline = true;
+                    }
                 } else {
                     // Fallback: treat as context line for robustness.
                     hunk_lines.push(HunkLine::Context(cur_line.to_string()));
                     old_count = old_count.saturating_sub(1);
                     new_count = new_count.saturating_sub(1);
+                    last_side_new = true;
                 }
+                i += 1;
+            }
+
+            // The marker trails the line it describes, so it can sit past
+            // the point where the hunk's line counts are exhausted; the
+            // loop above stops there.
+            if last_side_new
+                && lines.get(i) == Some(&"\\ No newline at end of file")
+            {
+                hunk.new_no_newline = true;
                 i += 1;
             }
 
@@ -535,6 +638,7 @@ fn parse_hunk_header(
         new_start,
         new_lines,
         lines: Vec::new(),
+        new_no_newline: false,
     })
 }
 
@@ -657,8 +761,13 @@ pub async fn apply_patch(
         output.push_str(line);
     }
 
-    // Preserve trailing newline if the original had one.
-    if content.ends_with('\n') && !output.ends_with('\n') {
+    // Preserve trailing newline if the original had one, unless the patch
+    // says with its marker that the result must not end in a newline.
+    let target_lacks_newline = hunks.iter().any(|h| h.new_no_newline);
+    if content.ends_with('\n')
+        && !output.ends_with('\n')
+        && !target_lacks_newline
+    {
         output.push('\n');
     }
 
@@ -894,6 +1003,65 @@ mod tests {
         assert!(diff.contains("+MODIFIED 50"));
     }
 
+    #[test]
+    fn missing_trailing_newline_emits_no_newline_marker() {
+        // Both files end without a newline, so the emitted hunks must carry
+        // the `\ No newline at end of file` marker; otherwise a patch tool
+        // would add a newline to the result and `patch` would reject the
+        // hunk as not matching the target.
+        let left = "one\ntwo\nthree";
+        let right = "one\ntwo\nfour";
+        let diff = generate_unified_diff("left.txt", "right.txt", left, right);
+        assert!(
+            diff.contains("\\ No newline at end of file"),
+            "expected a no-newline marker, got:\n{diff}"
+        );
+    }
+
+    #[test]
+    fn ignore_case_suppresses_case_only_hunks() {
+        // Line 3 differs only in case, line 7 differs substantively. With
+        // `ignore_case` the diff must read like `text compare` does and
+        // carry only the second hunk, while still emitting raw lines.
+        let left = "one\ntwo\nTHREE\nfour\nfive\nsix\nOLD\n";
+        let right = "one\ntwo\nthree\nfour\nfive\nsix\nNEW\n";
+        let settings = TextCompareSettings {
+            ignore_case: true,
+            ..TextCompareSettings::new()
+        };
+        let diff = generate_unified_diff_with_settings(
+            "left.txt",
+            "right.txt",
+            left,
+            right,
+            &settings,
+        );
+        assert!(diff.contains("-OLD"), "expected the real change:\n{diff}");
+        assert!(diff.contains("+NEW"));
+        assert!(
+            !diff.contains("THREE") && !diff.contains("three"),
+            "a case-only line must not show up as a change:\n{diff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generated_diff_round_trips_through_apply_patch() {
+        // The generated diff must be applicable by the patch engine, which
+        // is what `patch` and `git apply` do with the CLI's output.
+        let left = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+        let right = "one\ntwo\nthree\nfour\n5\nsix\nseven\neight";
+        let diff = generate_unified_diff("left.txt", "right.txt", left, right);
+        assert!(!diff.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("left.txt");
+        fs_err::write(&path, left).unwrap();
+
+        let result = apply_patch(&path, &diff).await;
+        assert!(matches!(result, Ok(PatchResult::Applied)), "{result:?}");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), right);
+    }
+
     // -- Parsing tests --
 
     #[test]
@@ -1045,6 +1213,7 @@ index abc1234..def5678 100644
                 HunkLine::Add("line 2 modified".to_string()),
                 HunkLine::Context("line 3".to_string()),
             ],
+            new_no_newline: false,
         };
         assert!(match_hunk(&target, &hunk, 0));
     }
@@ -1066,6 +1235,7 @@ index abc1234..def5678 100644
                 HunkLine::Context("line 2".to_string()),
                 HunkLine::Context("line 3".to_string()),
             ],
+            new_no_newline: false,
         };
         assert!(!match_hunk(&target, &hunk, 0));
     }
@@ -1079,6 +1249,7 @@ index abc1234..def5678 100644
             new_start: 1,
             new_lines: 1,
             lines: vec![HunkLine::Context("line 1".to_string())],
+            new_no_newline: false,
         };
         assert!(!match_hunk(&target, &hunk, 10));
     }

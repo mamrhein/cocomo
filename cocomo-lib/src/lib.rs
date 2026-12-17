@@ -123,7 +123,10 @@ pub use merge::{MergeKind, MergeResult, MergeSection, merge_texts};
 pub use meta::Metadata;
 pub use mockfs::{MockFile, MockFs, MockWritableFile};
 pub use node::{Node, NodeKind, SymlinkTarget, UserPermissions};
-pub use patch::{PatchError, PatchResult, apply_patch, generate_unified_diff};
+pub use patch::{
+    PatchError, PatchResult, apply_patch, generate_unified_diff,
+    generate_unified_diff_with_settings,
+};
 pub use profile::{
     EncryptedSecrets, PlainProfile, PlainSecrets, Profile, ProfileError,
     ProfileStore, ProviderType, SecretState, StoredProfile, compare_defaults,
