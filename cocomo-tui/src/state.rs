@@ -26,9 +26,9 @@ use std::{
 pub use cocomo_lib::TextSide;
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, Grammar,
-    MergedDiffRow, SessionSettings, SummaryBucket, SyncOperation, SyncResult,
-    TextCompareSettings, TextContentEdit, TextDiff, TransferAction,
-    TransferItem, WhitespaceMode, compare_texts,
+    MergedDiffRow, MergedRowStatus, SessionSettings, SummaryBucket,
+    SyncOperation, SyncResult, TextCompareSettings, TextContentEdit, TextDiff,
+    TransferAction, TransferItem, WhitespaceMode, compare_texts,
     filter::DisplayFilters,
     report::{ReportConfig, ReportFormat},
     resolve_copy_options, resolve_follow_links,
@@ -1106,17 +1106,142 @@ impl TextSelection {
     }
 }
 
+bitflags::bitflags! {
+    /// The chunk groups the text view displays.
+    ///
+    /// The show-mask mirrors [`DisplayFilters`] on the node level: one bit
+    /// per row group derived from [`MergedRowStatus`]. A chunk whose bit is
+    /// cleared drops out of the display list only; the diff model and any
+    /// transfer or merge scope keep the hidden rows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChunkStatus: u8 {
+        /// Runs of identical lines.
+        const EQUAL = 1 << 0;
+        /// Blocks with a changed line on both sides.
+        const DIFFERENT = 1 << 1;
+        /// Blocks with lines only on the left.
+        const LEFT_ONLY = 1 << 2;
+        /// Blocks with lines only on the right.
+        const RIGHT_ONLY = 1 << 3;
+        /// Every group.
+        const ALL = Self::EQUAL.bits() | Self::DIFFERENT.bits()
+            | Self::LEFT_ONLY.bits() | Self::RIGHT_ONLY.bits();
+    }
+}
+
+impl From<MergedRowStatus> for ChunkStatus {
+    /// The display-filter group the rows of a merged row's chunk belong
+    /// to.
+    fn from(status: MergedRowStatus) -> Self {
+        match status {
+            MergedRowStatus::Same => Self::EQUAL,
+            MergedRowStatus::Changed => Self::DIFFERENT,
+            MergedRowStatus::Deleted => Self::LEFT_ONLY,
+            MergedRowStatus::Inserted => Self::RIGHT_ONLY,
+        }
+    }
+}
+
+/// A chunk group whose visibility the View menu toggles in the text view.
+///
+/// The state is derived from the show-mask rather than stored, and the
+/// left/right-only groups are the text-level counterparts of the folder
+/// view's orphan sub-bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkFilter {
+    /// Chunks of identical lines.
+    Equal,
+    /// Chunks with a changed line on both sides.
+    Different,
+    /// Chunks with lines only on the left.
+    LeftOnly,
+    /// Chunks with lines only on the right.
+    RightOnly,
+}
+
+impl ChunkFilter {
+    /// All chunk groups, in the order the filter panel lists them.
+    pub const ALL: [Self; 4] = [
+        Self::Equal,
+        Self::Different,
+        Self::LeftOnly,
+        Self::RightOnly,
+    ];
+
+    /// The show-mask bit this toggle controls.
+    pub fn mask(self) -> ChunkStatus {
+        match self {
+            Self::Equal => ChunkStatus::EQUAL,
+            Self::Different => ChunkStatus::DIFFERENT,
+            Self::LeftOnly => ChunkStatus::LEFT_ONLY,
+            Self::RightOnly => ChunkStatus::RIGHT_ONLY,
+        }
+    }
+
+    /// Whether the given show-mask currently displays this chunk group.
+    pub fn is_shown(self, show_chunks: ChunkStatus) -> bool {
+        show_chunks.contains(self.mask())
+    }
+
+    /// The show-mask after toggling this group.
+    pub fn toggle(self, show_chunks: ChunkStatus) -> ChunkStatus {
+        if self.is_shown(show_chunks) {
+            show_chunks.difference(self.mask())
+        } else {
+            show_chunks.union(self.mask())
+        }
+    }
+}
+
+/// Build the display list of the merged rows under a chunk show-mask.
+///
+/// Returns the display→model map (the model index of every visible row, in
+/// model order) and the model→display map (`None` for a hidden row). The
+/// model itself is untouched: filtering only decides which rows the view
+/// renders and navigates.
+fn display_rows(
+    merged_rows: &[MergedDiffRow],
+    show_chunks: ChunkStatus,
+) -> (Vec<usize>, Vec<Option<usize>>) {
+    let mut to_model = Vec::with_capacity(merged_rows.len());
+    let mut to_display = Vec::with_capacity(merged_rows.len());
+    for (model, row) in merged_rows.iter().enumerate() {
+        let shown = show_chunks.contains(ChunkStatus::from(row.status));
+        to_display.push(shown.then_some(to_model.len()));
+        if shown {
+            to_model.push(model);
+        }
+    }
+    (to_model, to_display)
+}
+
 /// Text diff state: the diff result plus the derived display model.
 pub struct TextDiffView {
     /// Text diff result, or `None` while loading.
     pub text_diff: Option<TextDiff>,
     /// Aligned side-by-side rows derived from [`Self::text_diff`]: the row
-    /// model that the text view renders and that every row index (cursor,
-    /// search, diff-group navigation) is based on.
+    /// model that content-level operations address. What the view renders
+    /// and navigates is the filtered projection of these rows, the display
+    /// list (see [`Self::display_rows`]).
     ///
     /// Always in sync with the diff; replace the diff only through
     /// [`Self::set_text_diff`] to preserve the invariant.
     pub merged_rows: Vec<MergedDiffRow>,
+    /// The chunk groups the view displays (see [`ChunkStatus`]).
+    ///
+    /// Display-only state: hidden rows stay in [`Self::merged_rows`] and
+    /// in the diff, so transfers, diff-group navigation and the report keep
+    /// seeing the full model.
+    pub show_chunks: ChunkStatus,
+    /// The display list: display index → index into [`Self::merged_rows`].
+    ///
+    /// Rebuilt whenever the diff or [`Self::show_chunks`] changes (see
+    /// [`Self::rebuild_display_rows`]); with the full mask it is the
+    /// identity, so an unfiltered view pays nothing but a copy.
+    display_rows: Vec<usize>,
+    /// The reverse display list: model index → display index, `None` for a
+    /// hidden row.
+    display_index: Vec<Option<usize>>,
     /// Grammar used for syntax classification.
     pub grammar: Grammar,
     /// The compared contents and the rules the current diff was computed
@@ -1142,6 +1267,53 @@ impl TextDiffView {
             .map_or_else(Vec::new, TextDiff::merged_rows);
         self.text_diff = text_diff;
         self.revision += 1;
+        self.rebuild_display_rows();
+    }
+
+    /// Rebuild the display list from the current [`Self::show_chunks`]
+    /// mask.
+    fn rebuild_display_rows(&mut self) {
+        (self.display_rows, self.display_index) =
+            display_rows(&self.merged_rows, self.show_chunks);
+    }
+
+    /// Number of rows the view currently displays.
+    pub fn display_row_count(&self) -> usize {
+        self.display_rows.len()
+    }
+
+    /// The model row behind display index `display`, `None` when the mask
+    /// hides it or the index is out of range.
+    pub fn model_row(&self, display: usize) -> Option<usize> {
+        self.display_rows.get(display).copied()
+    }
+
+    /// The display index of model row `model`, `None` while the mask hides
+    /// it.
+    pub fn display_row_of(&self, model: usize) -> Option<usize> {
+        self.display_index.get(model).copied().flatten()
+    }
+
+    /// The display index of the first visible row at or after model row
+    /// `model`, falling back to the last visible row. `None` when nothing
+    /// is visible.
+    pub fn display_row_at_or_after(&self, model: usize) -> Option<usize> {
+        let display = self.display_rows.partition_point(|&m| m < model);
+        let last = self.display_rows.len().checked_sub(1)?;
+        Some(display.min(last))
+    }
+
+    /// Toggle one chunk group in the show-mask and rebuild the display
+    /// list.
+    pub fn toggle_chunk_filter(&mut self, filter: ChunkFilter) {
+        self.show_chunks = filter.toggle(self.show_chunks);
+        self.rebuild_display_rows();
+    }
+
+    /// Show every chunk group again, the `Show all` command.
+    pub fn show_all_chunk_filters(&mut self) {
+        self.show_chunks = ChunkStatus::ALL;
+        self.rebuild_display_rows();
     }
 
     /// Re-run the diff from the retained [`Self::source`] contents with
@@ -1230,11 +1402,17 @@ impl SessionView {
         source: TextSource,
     ) -> Self {
         let merged_rows = text_diff.merged_rows();
+        let show_chunks = ChunkStatus::ALL;
+        let (display_rows, display_index) =
+            display_rows(&merged_rows, show_chunks);
         Self {
             core: SessionCore::new(left, right),
             content: SessionContent::Text(TextDiffView {
                 text_diff: Some(text_diff),
                 merged_rows,
+                show_chunks,
+                display_rows,
+                display_index,
                 grammar,
                 source,
                 revision: 0,
@@ -1351,12 +1529,20 @@ impl SessionView {
     /// semantics: while a drag anchor is set, the selection spans
     /// anchor..=cursor; without one it covers only the cursor row.
     /// `None` for a directory session or while no row is selected.
+    ///
+    /// The cursor and the drag anchor are display indices; the returned
+    /// range addresses model rows, since a content-level operation rewrites
+    /// the merged model, not the filtered view. Rows hidden between two
+    /// visible ones therefore stay inside the range, exactly as they do in
+    /// an unfiltered selection.
     pub fn text_selection(&self) -> Option<TextSelection> {
         let text = self.text()?;
         let cursor = self.ui.table_state.selected()?;
         let rows = self.selection_range().unwrap_or((cursor, cursor));
+        let first = text.model_row(rows.0)?;
+        let last = text.model_row(rows.1)?;
         Some(TextSelection {
-            rows,
+            rows: (first, last),
             side: text.content_side,
         })
     }
@@ -1383,8 +1569,45 @@ impl SessionView {
     pub fn row_count(&self) -> usize {
         match &self.content {
             SessionContent::Dir(_) => self.visible_rows().len(),
-            SessionContent::Text(text) => text.merged_rows.len(),
+            SessionContent::Text(text) => text.display_row_count(),
         }
+    }
+
+    /// Toggle a chunk group on the active text session and keep the cursor
+    /// on a visible row.
+    ///
+    /// Hiding the chunk the cursor sits in moves it to the next visible row
+    /// (or the last one), so the selection can never point at a row the
+    /// view no longer renders. A silent no-op on a directory session.
+    pub fn toggle_chunk_filter(&mut self, filter: ChunkFilter) {
+        self.apply_chunk_filter(|text| text.toggle_chunk_filter(filter));
+    }
+
+    /// Show every chunk group on the active text session (see
+    /// [`Self::toggle_chunk_filter`] for the cursor handling).
+    pub fn show_all_chunk_filters(&mut self) {
+        self.apply_chunk_filter(TextDiffView::show_all_chunk_filters);
+    }
+
+    /// Change the chunk show-mask and snap the text cursor back onto the
+    /// display list.
+    fn apply_chunk_filter(&mut self, change: impl FnOnce(&mut TextDiffView)) {
+        // The cursor is a display index, so capture the model row it
+        // addresses *before* the mask changes the display list.
+        let anchor = self.text().zip(self.ui.table_state.selected()).and_then(
+            |(text, cursor)| {
+                // A stale cursor beyond the model anchors on its last row.
+                text.model_row(cursor)
+                    .or_else(|| text.merged_rows.len().checked_sub(1))
+            },
+        );
+        let Some(text) = self.text_mut() else {
+            return;
+        };
+        change(text);
+        let target =
+            anchor.and_then(|model| text.display_row_at_or_after(model));
+        self.set_cursor(target);
     }
 
     /// Return the visible tree rows: the filtered entries flattened
@@ -1716,7 +1939,12 @@ impl SessionView {
                 .get(i)
                 .is_some_and(|r| r.entry.name.to_lowercase().contains(query)),
             SessionContent::Text(text) => {
-                let Some(row) = text.merged_rows.get(i) else {
+                // `i` is a display index; the search reads the model row
+                // the display list maps it to.
+                let Some(model) = text.model_row(i) else {
+                    return false;
+                };
+                let Some(row) = text.merged_rows.get(model) else {
                     return false;
                 };
                 [row.left.as_ref(), row.right.as_ref()]
@@ -3444,8 +3672,8 @@ mod tests {
 
         // Keyboard navigation drops the anchor, collapsing the selection
         // back to the single cursor row.
-        session.set_cursor(Some(4));
-        assert_eq!(session.text_selection().unwrap().rows, (4, 4));
+        session.set_cursor(Some(3));
+        assert_eq!(session.text_selection().unwrap().rows, (3, 3));
     }
 
     #[test]
@@ -3465,6 +3693,224 @@ mod tests {
         assert!(session.text_selection().is_none());
         // Setting the content side is a silent no-op on a dir session.
         session.set_text_content_side(TextSide::Left);
+    }
+
+    /// Statuses of the merged rows of `session`'s text view.
+    fn row_statuses(session: &SessionView) -> Vec<MergedRowStatus> {
+        session
+            .text()
+            .unwrap()
+            .merged_rows
+            .iter()
+            .map(|row| row.status)
+            .collect()
+    }
+
+    #[test]
+    fn chunk_status_maps_every_merged_row_status() {
+        assert_eq!(
+            ChunkStatus::from(MergedRowStatus::Same),
+            ChunkStatus::EQUAL
+        );
+        assert_eq!(
+            ChunkStatus::from(MergedRowStatus::Changed),
+            ChunkStatus::DIFFERENT
+        );
+        assert_eq!(
+            ChunkStatus::from(MergedRowStatus::Deleted),
+            ChunkStatus::LEFT_ONLY
+        );
+        assert_eq!(
+            ChunkStatus::from(MergedRowStatus::Inserted),
+            ChunkStatus::RIGHT_ONLY
+        );
+    }
+
+    #[test]
+    fn chunk_filter_toggles_exactly_one_bit() {
+        let mut mask = ChunkStatus::ALL;
+        for filter in ChunkFilter::ALL {
+            let off = filter.toggle(mask);
+            assert!(!filter.is_shown(off));
+            // Every other group keeps its state.
+            for other in ChunkFilter::ALL {
+                if other != filter {
+                    assert_eq!(other.is_shown(off), other.is_shown(mask));
+                }
+            }
+            assert_eq!(filter.toggle(off), mask);
+            mask = off;
+        }
+        // Toggling every group off leaves nothing shown.
+        assert_eq!(mask, ChunkStatus::empty());
+    }
+
+    #[test]
+    fn display_list_maps_only_the_rows_the_mask_shows() {
+        let mut session = text_session();
+        let statuses = row_statuses(&session);
+        // An unfiltered view is the identity map.
+        let all = statuses.len();
+        assert_eq!(session.row_count(), all);
+        for i in 0..all {
+            assert_eq!(session.text().unwrap().model_row(i), Some(i));
+            assert_eq!(session.text().unwrap().display_row_of(i), Some(i));
+        }
+
+        session
+            .text_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Equal);
+        let text = session.text().unwrap();
+        let expected: Vec<usize> = statuses
+            .iter()
+            .enumerate()
+            .filter(|(_, status)| {
+                ChunkStatus::from(**status) != ChunkStatus::EQUAL
+            })
+            .map(|(model, _)| model)
+            .collect();
+        assert_eq!(text.display_rows, expected);
+        assert_eq!(session.row_count(), expected.len());
+        // The reverse map agrees with the forward one and reports the
+        // hidden rows as having no display index.
+        for (display, model) in expected.iter().enumerate() {
+            assert_eq!(text.display_row_of(*model), Some(display));
+        }
+        for model in 0..statuses.len() {
+            if !expected.contains(&model) {
+                assert_eq!(text.display_row_of(model), None);
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_a_chunk_leaves_the_model_untouched() {
+        let mut session = text_session();
+        let statuses = row_statuses(&session);
+        session
+            .text_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Equal);
+        session
+            .text_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Different);
+        let text = session.text().unwrap();
+        // Filtering is display-only: every row stays in the model, so
+        // transfers and the report keep seeing the full diff.
+        assert_eq!(text.merged_rows.len(), statuses.len());
+        assert_eq!(text.revision, 0);
+        session.text_mut().unwrap().show_all_chunk_filters();
+        let text = session.text().unwrap();
+        assert_eq!(text.show_chunks, ChunkStatus::ALL);
+        assert_eq!(text.display_row_count(), statuses.len());
+    }
+
+    #[test]
+    fn set_text_diff_rebuilds_the_display_list() {
+        let mut session = text_session();
+        session.text_mut().unwrap().show_all_chunk_filters();
+        session
+            .text_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Equal);
+        let hidden = session.row_count();
+        assert!(hidden < row_statuses(&session).len());
+
+        // A fresh diff keeps the mask and re-derives the list from the new
+        // rows.
+        session.text_mut().unwrap().set_text_diff(None);
+        assert_eq!(session.row_count(), 0);
+        session
+            .text_mut()
+            .unwrap()
+            .set_text_diff(Some(compare_texts(
+                "alpha\nbeta\n",
+                "alpha\nBETA\n",
+                &TextCompareSettings::new(),
+            )));
+        let text = session.text().unwrap();
+        assert_eq!(text.show_chunks, ChunkStatus::ALL - ChunkStatus::EQUAL);
+        // Only the changed row survives the mask here.
+        assert_eq!(session.row_count(), 1);
+        assert_eq!(
+            text.model_row(0).map(|m| text.merged_rows[m].status),
+            Some(MergedRowStatus::Changed)
+        );
+    }
+
+    #[test]
+    fn search_skips_rows_hidden_by_the_chunk_mask() {
+        let mut session = text_session();
+        // "alpha" is an identical row, so it disappears with the group.
+        assert!(session.find_row_matching("alpha", 0).is_some());
+        session
+            .text_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Equal);
+        assert_eq!(session.find_row_matching("alpha", 0), None);
+        // A row of a shown group is still found, addressed by its display
+        // index.
+        let hit = session.find_row_matching("beta", 0).unwrap();
+        let text = session.text().unwrap();
+        let model = text.model_row(hit).unwrap();
+        assert_ne!(text.merged_rows[model].status, MergedRowStatus::Same);
+    }
+
+    #[test]
+    fn text_selection_translates_the_cursor_to_model_rows() {
+        let mut session = text_session();
+        session.set_cursor(Some(0));
+        assert_eq!(session.text_selection().unwrap().rows, (0, 0));
+
+        session
+            .text_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Equal);
+        // Display row 0 is no longer model row 0 once the identical rows
+        // are hidden.
+        let cursor = session.ui.table_state.selected().unwrap();
+        let model = session.text().unwrap().model_row(cursor).unwrap();
+        let selection = session.text_selection().unwrap();
+        assert!(model > 0);
+        assert_eq!(selection.rows, (model, model));
+    }
+
+    #[test]
+    fn toggling_a_chunk_filter_keeps_the_cursor_on_a_visible_row() {
+        let mut session = text_session();
+        let statuses = row_statuses(&session);
+        // Park the cursor on the first identical row.
+        let equal = statuses
+            .iter()
+            .position(|s| *s == MergedRowStatus::Same)
+            .unwrap();
+        session.set_cursor(Some(equal));
+
+        session.toggle_chunk_filter(ChunkFilter::Equal);
+        let text = session.text().unwrap();
+        let cursor = session.ui.table_state.selected().unwrap();
+        assert!(cursor < text.display_row_count());
+        let model = text.model_row(cursor).unwrap();
+        assert!(model > equal);
+        assert_ne!(text.merged_rows[model].status, MergedRowStatus::Same);
+
+        // Showing everything again keeps a valid cursor and the full list.
+        session.show_all_chunk_filters();
+        assert!(
+            session.ui.table_state.selected().unwrap() < session.row_count()
+        );
+        assert_eq!(session.row_count(), statuses.len());
+    }
+
+    #[test]
+    fn chunk_filters_are_no_ops_on_a_dir_session() {
+        let mut session = dir_session();
+        session.set_cursor(Some(0));
+        session.toggle_chunk_filter(ChunkFilter::Equal);
+        session.show_all_chunk_filters();
+        assert_eq!(session.ui.table_state.selected(), Some(0));
     }
 
     #[test]
