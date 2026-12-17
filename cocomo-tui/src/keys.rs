@@ -46,10 +46,11 @@ use ratatui_kit::{
 use crate::{
     diff_model::diff_group_starts,
     state::{
-        FilterDraft, FilterFocus, FilterRow, NamePattern, NewSessionDraft,
-        NewSessionFocus, ReportDraft, ReportFocus, ReportSelection,
-        SessionAction, SessionContent, SessionMode, SessionView, StatusFilter,
-        TextSide, TransferChoice, TransferOp, transferable_sides,
+        ChunkFilter, FilterDraft, FilterFocus, FilterRow, NamePattern,
+        NewSessionDraft, NewSessionFocus, ReportDraft, ReportFocus,
+        ReportSelection, SessionAction, SessionContent, SessionMode,
+        SessionView, StatusFilter, TextSide, TransferChoice, TransferOp,
+        transferable_sides,
     },
 };
 
@@ -204,6 +205,12 @@ pub enum Cmd {
     SyncUpdateRight,
     /// Toggle the visibility of one entry-status class (dropdown item).
     ToggleStatusFilter(StatusFilter),
+    /// Toggle one chunk group of the text view's show-mask (`2`–`5`).
+    ///
+    /// Display-only, like the dir status toggles: the hidden rows stay in
+    /// the diff model, so transfers and the report keep seeing the full
+    /// diff.
+    ToggleChunkFilter(ChunkFilter),
     /// Enter save-session mode.
     StartSaveSession,
     /// Open the session browser modal and list saved sessions (`O`).
@@ -724,6 +731,43 @@ const KEYMAP: &[KeyBinding] = &[
         scope: KeyScope::TextNormal,
         cmd: Cmd::OpenSessionInfo,
         help: Some(("I", "info")),
+    },
+    // The chunk toggles mirror the dir scope's status digits: one digit per
+    // row group of the text view, `F` restoring every group.
+    KeyBinding {
+        key: KeyCode::Char('2'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::ToggleChunkFilter(ChunkFilter::Equal),
+        help: Some(("2", "identical")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('3'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::ToggleChunkFilter(ChunkFilter::Different),
+        help: Some(("3", "changed")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('4'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::ToggleChunkFilter(ChunkFilter::LeftOnly),
+        help: Some(("4", "left only")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('5'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::ToggleChunkFilter(ChunkFilter::RightOnly),
+        help: Some(("5", "right only")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('F'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::ShowAllFilters,
+        help: Some(("F", "show all")),
     },
     // -- Transfer dialog (its own input layer; the `OptionList` inside
     //    owns j/k/Enter, so only the accelerators are listed here). --
@@ -1418,8 +1462,13 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             if let Some(dir) = session.dir_mut() {
                 dir.display.show_statuses = DirEntryStatus::all();
                 dir.display.show_hidden = true;
+                session.set_cursor(Some(0));
+            } else {
+                // A text session has no hidden-entry or status filter; the
+                // same key restores every chunk group and leaves the cursor
+                // on the row it already addressed.
+                session.show_all_chunk_filters();
             }
-            session.set_cursor(Some(0));
             SessionAction::None
         }
         Cmd::ToggleCompareContent => {
@@ -1471,6 +1520,12 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
                     status.toggle(dir.display.show_statuses);
             }
             session.set_cursor(Some(0));
+            SessionAction::None
+        }
+        Cmd::ToggleChunkFilter(chunk) => {
+            // `toggle_chunk_filter` keeps the cursor on a visible row, so
+            // unlike the dir toggles it must not reset it to the top.
+            session.toggle_chunk_filter(chunk);
             SessionAction::None
         }
         Cmd::StartSaveSession => {
@@ -2319,7 +2374,7 @@ mod tests {
     use ratatui_kit::crossterm::event::KeyEvent;
 
     use super::*;
-    use crate::state::{TextRules, TextSource};
+    use crate::state::{ChunkStatus, TextRules, TextSource};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, NONE)
@@ -2772,6 +2827,127 @@ mod tests {
                 "key {code:?}",
             );
         }
+    }
+
+    /// Text session whose diff carries one row of every chunk group:
+    /// identical, changed, left-only and right-only.
+    fn text_session_with_every_chunk() -> SessionView {
+        let left = "a\nb\nc\nd\ne\n";
+        let right = "a\nB\nX\nd\ne\n";
+        let diff = compare_texts(left, right, &TextCompareSettings::new());
+        SessionView::new_text_compare(
+            Endpoint::local(PathBuf::from("/left")),
+            Endpoint::local(PathBuf::from("/right")),
+            diff,
+            Grammar::plain_text(),
+            TextSource {
+                left: left.to_string(),
+                rules: TextRules::default(),
+                right: right.to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn chunk_filter_digits_and_show_all_are_bound_in_text_scope() {
+        let cases = [
+            (
+                KeyCode::Char('2'),
+                Cmd::ToggleChunkFilter(ChunkFilter::Equal),
+            ),
+            (
+                KeyCode::Char('3'),
+                Cmd::ToggleChunkFilter(ChunkFilter::Different),
+            ),
+            (
+                KeyCode::Char('4'),
+                Cmd::ToggleChunkFilter(ChunkFilter::LeftOnly),
+            ),
+            (
+                KeyCode::Char('5'),
+                Cmd::ToggleChunkFilter(ChunkFilter::RightOnly),
+            ),
+            (KeyCode::Char('F'), Cmd::ShowAllFilters),
+        ];
+        for (code, cmd) in cases {
+            assert_eq!(
+                lookup(KeyScope::TextNormal, key(code)),
+                Some(cmd),
+                "key {code:?}"
+            );
+        }
+        // The dir scope keeps its own digits: the chunk keys exist only
+        // where a text view can show chunks.
+        assert_eq!(
+            lookup(KeyScope::DirNormal, key(KeyCode::Char('2'))),
+            Some(Cmd::ToggleStatusFilter(StatusFilter::Equal))
+        );
+    }
+
+    #[test]
+    fn each_chunk_key_flips_exactly_one_group() {
+        let mut session = text_session_with_every_chunk();
+        let bindings = [
+            ('2', ChunkFilter::Equal),
+            ('3', ChunkFilter::Different),
+            ('4', ChunkFilter::LeftOnly),
+            ('5', ChunkFilter::RightOnly),
+        ];
+        let model_rows = session.text().unwrap().merged_rows.len();
+        for (code, filter) in bindings {
+            assert_eq!(session.text().unwrap().show_chunks, ChunkStatus::ALL);
+            press(&mut session, KeyCode::Char(code));
+            assert_eq!(
+                session.text().unwrap().show_chunks,
+                ChunkStatus::ALL - filter.mask(),
+                "key {code}"
+            );
+            // The rows stay in the model: filtering is display-only.
+            assert_eq!(session.text().unwrap().merged_rows.len(), model_rows);
+            // Pressing the key again restores the group.
+            press(&mut session, KeyCode::Char(code));
+            assert_eq!(session.text().unwrap().show_chunks, ChunkStatus::ALL);
+        }
+    }
+
+    #[test]
+    fn show_all_key_resets_the_chunk_mask_on_a_text_session() {
+        let mut session = text_session_with_every_chunk();
+        session.set_cursor(Some(2));
+        let model_under_cursor = session.text().unwrap().model_row(2).unwrap();
+        press(&mut session, KeyCode::Char('2'));
+        press(&mut session, KeyCode::Char('4'));
+        assert_eq!(
+            session.text().unwrap().show_chunks,
+            ChunkStatus::ALL - ChunkStatus::EQUAL - ChunkStatus::LEFT_ONLY
+        );
+        press(&mut session, KeyCode::Char('F'));
+        assert_eq!(session.text().unwrap().show_chunks, ChunkStatus::ALL);
+        // `F` restores the mask without sending the cursor to the top: it
+        // still addresses the row it sat on before the first toggle.
+        let cursor = session.ui.table_state.selected().unwrap();
+        assert_eq!(
+            session.text().unwrap().model_row(cursor),
+            Some(model_under_cursor)
+        );
+    }
+
+    #[test]
+    fn dir_filter_keys_stay_untouched_by_the_chunk_bindings() {
+        let mut session = dir_session();
+        // `2` and `F` keep their dir meaning on a dir session.
+        press(&mut session, KeyCode::Char('2'));
+        assert!(
+            !StatusFilter::Equal
+                .is_shown(session.dir().unwrap().display.show_statuses)
+        );
+        press(&mut session, KeyCode::Char('F'));
+        assert_eq!(
+            session.dir().unwrap().display.show_statuses,
+            DirEntryStatus::all()
+        );
+        // A dir session has no chunk mask at all.
+        assert!(session.text().is_none());
     }
 
     #[test]
