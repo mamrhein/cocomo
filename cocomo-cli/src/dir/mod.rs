@@ -37,6 +37,7 @@ use cocomo_lib::{
     transfer::FsPair,
 };
 pub(crate) use display::format_size;
+use filter::ViewOptions;
 use render::{
     print_comparison_csv, print_comparison_json, print_comparison_tree,
 };
@@ -67,6 +68,9 @@ pub(crate) async fn dir_compare<R: EndpointResolver>(
     args: &DirCompareArgs,
     resolver: &R,
 ) -> Result<DiffResult, CliError> {
+    // Compile the filters before any I/O so an unusable `--filter` pattern
+    // fails immediately instead of after a full scan.
+    let view = ViewOptions::from_args(args)?;
     let (pair, left, right) = resolve_endpoint_pair(
         resolver,
         &args.left,
@@ -98,11 +102,11 @@ pub(crate) async fn dir_compare<R: EndpointResolver>(
     // what the renderer shows.
     let use_tree_filter = args.format == OutputFormat::Text;
     let (mut visible_entries, summary) =
-        collect_and_count(&comparison.entries, args, use_tree_filter);
+        collect_and_count(&comparison.entries, &view, use_tree_filter);
 
     match args.format {
         OutputFormat::Text => {
-            print_comparison_tree(&comparison, args);
+            print_comparison_tree(&comparison, &view);
         }
         OutputFormat::Csv => {
             if let Some(sort) = args.sort {

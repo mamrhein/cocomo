@@ -7,42 +7,142 @@
 // $Source$
 // $Revision$
 
-use cocomo_lib::compare::{DirEntry, DirEntryStatus};
-use globset::Glob;
+//! CLI view of the shared filtering system.
+//!
+//! The name matching, the hidden-name rule and the status show-mask are
+//! the library's [`FilterSet`]; this module only adapts the CLI flags to it
+//! and adds the one rule the library cannot express, `--dirs-only`.
 
-use crate::cli::DirCompareArgs;
+use cocomo_lib::{
+    compare::{DirEntry, DirEntryStatus},
+    filter::{DisplayFilters, FilterSet, NameFilter, OtherFilters, Pattern},
+};
+
+use crate::{cli::DirCompareArgs, error::CliError};
 
 // ---------------------------------------------------------------------------
 // Entry filtering
 // ---------------------------------------------------------------------------
 
-/// Check whether an entry passes the name/type filters: `--excl-hidden`,
-/// `--dirs-only`, and `--filter`.
-pub(super) fn matches_name_filter(
-    entry: &DirEntry,
-    args: &DirCompareArgs,
-) -> bool {
-    if args.excl_hidden && entry.name.starts_with('.') {
-        return false;
-    }
-    if args.dirs_only && !is_dir_entry(entry) {
-        return false;
-    }
-    if let Some(pattern) = &args.filter
-        && let Ok(glob) = Glob::new(pattern)
-    {
-        let matcher = glob.compile_matcher();
-        if !matcher.is_match(&entry.name) {
-            return false;
+/// Entry filters compiled once per run and applied to every entry.
+///
+/// The patterns go through the library's [`FilterSet`], so the CLI matches
+/// names exactly like the other frontends and the patterns are compiled a
+/// single time instead of once per entry. Patterns that fail to compile are
+/// reported by [`EntryFilter::from_args`] as a usage error rather than
+/// silently dropping the filter, which would present an unfiltered
+/// comparison as the result the user asked for.
+#[derive(Debug)]
+pub(super) struct EntryFilter {
+    /// Name and hidden rules, without any status mask; used by tree mode,
+    /// which decides on the status only for non-directory entries.
+    by_name: FilterSet,
+    /// Name and hidden rules combined with the status show-mask.
+    by_status: FilterSet,
+    /// `--dirs-only`. Kept here because the library filters by name and has
+    /// no view on the per-side entry info a comparison carries.
+    dirs_only: bool,
+}
+
+impl EntryFilter {
+    /// Compile the filters implied by `args`, rejecting an uncompilable
+    /// `--filter` pattern.
+    pub(super) fn from_args(args: &DirCompareArgs) -> Result<Self, CliError> {
+        let mut name_filters = Vec::new();
+        if let Some(pattern) = &args.filter {
+            name_filters
+                .push(NameFilter::Include(Pattern::Glob(pattern.clone())));
         }
+        let other = OtherFilters {
+            ignore_hidden: args.excl_hidden,
+            ..Default::default()
+        };
+
+        let by_name = FilterSet::new(
+            &name_filters,
+            other.clone(),
+            DisplayFilters::all(),
+        );
+        let by_status = FilterSet::new(
+            &name_filters,
+            other,
+            DisplayFilters {
+                show_statuses: show_mask(args),
+                ..Default::default()
+            },
+        );
+
+        let errors = by_status.compilation_errors();
+        if !errors.is_empty() {
+            return Err(CliError::Usage(format!(
+                "invalid --filter pattern: {}",
+                errors.join("; ")
+            )));
+        }
+
+        Ok(Self {
+            by_name,
+            by_status,
+            dirs_only: args.dirs_only,
+        })
     }
-    true
+
+    /// Check whether an entry should be shown in CSV or JSON output.
+    /// Applies the name/type and status filters.
+    pub(super) fn should_show_entry(&self, entry: &DirEntry) -> bool {
+        self.passes_name_filter(entry)
+            && self.by_status.passes(&entry.name, &entry.status)
+    }
+
+    /// Check whether an entry should be shown in tree mode.
+    ///
+    /// The name/type filter applies to all entries (so hidden or
+    /// non-matching directories are excluded entirely). Directories are
+    /// always shown as structural nodes unless filtered by name/type,
+    /// preserving the tree skeleton when status filters like
+    /// `--show-different` are active.
+    pub(super) fn should_show_in_tree(&self, entry: &DirEntry) -> bool {
+        self.passes_name_filter(entry)
+            && (is_dir_entry(entry)
+                || self.by_status.passes(&entry.name, &entry.status))
+    }
+
+    /// Check whether an entry passes the name/type filters:
+    /// `--excl-hidden`, `--dirs-only`, and `--filter`.
+    fn passes_name_filter(&self, entry: &DirEntry) -> bool {
+        (!self.dirs_only || is_dir_entry(entry))
+            && self.by_name.passes(&entry.name, &entry.status)
+    }
+}
+
+/// The CLI flags together with the filters compiled from them.
+///
+/// Rendering and counting take this instead of the bare arguments, so that
+/// nothing can filter entries with a filter set that was never validated.
+pub(super) struct ViewOptions<'a> {
+    /// The parsed `dir compare` flags.
+    pub(super) args: &'a DirCompareArgs,
+    /// The entry filters compiled from those flags.
+    pub(super) filter: EntryFilter,
+}
+
+impl<'a> ViewOptions<'a> {
+    /// Compile the filters implied by `args`, rejecting an uncompilable
+    /// `--filter` pattern.
+    pub(super) fn from_args(
+        args: &'a DirCompareArgs,
+    ) -> Result<Self, CliError> {
+        Ok(Self {
+            args,
+            filter: EntryFilter::from_args(args)?,
+        })
+    }
 }
 
 /// Return the status show-mask derived from the `--show-different` and
 /// `--show-orphans` flags. The mask is the set of status bits to show;
 /// when neither flag is set, every status is shown.
-pub(super) fn show_mask(args: &DirCompareArgs) -> DirEntryStatus {
+fn show_mask(args: &DirCompareArgs) -> DirEntryStatus {
     let mut mask = DirEntryStatus::empty();
     if args.show_different {
         mask |= DirEntryStatus::DIFFERENT;
@@ -57,45 +157,6 @@ pub(super) fn show_mask(args: &DirCompareArgs) -> DirEntryStatus {
     }
 }
 
-/// Check whether an entry passes the status display filters:
-/// `--show-different` and `--show-orphans`.
-///
-/// An entry is shown when its status bitmap carries at least one bit of
-/// the show-mask; for directories this reads the aggregated bitmap, so a
-/// dir survives a differences-only filter exactly when its subtree
-/// contains differences.
-pub(super) fn matches_status_filter(
-    entry: &DirEntry,
-    args: &DirCompareArgs,
-) -> bool {
-    entry.status.intersects(show_mask(args))
-}
-
-/// Check whether an entry should be shown in CSV or JSON output.
-/// Applies both name/type and status filters.
-pub(super) fn should_show_entry(
-    entry: &DirEntry,
-    args: &DirCompareArgs,
-) -> bool {
-    matches_name_filter(entry, args) && matches_status_filter(entry, args)
-}
-
-/// Check whether an entry should be shown in tree mode.
-///
-/// The name/type filter applies to all entries (so hidden or non-matching
-/// directories are excluded entirely). Directories are always shown as
-/// structural nodes unless filtered by name/type, preserving the tree
-/// skeleton when status filters like `--show-different` are active.
-pub(super) fn should_show_in_tree(
-    entry: &DirEntry,
-    args: &DirCompareArgs,
-) -> bool {
-    if !matches_name_filter(entry, args) {
-        return false;
-    }
-    is_dir_entry(entry) || matches_status_filter(entry, args)
-}
-
 /// Return `true` when the entry is a directory on any side.
 pub(super) fn is_dir_entry(entry: &DirEntry) -> bool {
     entry.left.as_ref().map(|l| l.is_dir).unwrap_or(false)
@@ -105,16 +166,13 @@ pub(super) fn is_dir_entry(entry: &DirEntry) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::compare::{
-        DirComparison, DirEntry, DirEntryStatus, EntryInfo,
-    };
+    use cocomo_lib::compare::{DirEntry, DirEntryStatus, EntryInfo};
 
     use super::{
         super::test_helpers::{
             make_dir_entry, make_hidden_file_entry, make_test_comparison,
         },
-        is_dir_entry, matches_name_filter, matches_status_filter,
-        should_show_in_tree, show_mask,
+        EntryFilter, is_dir_entry, show_mask,
     };
     use crate::cli::DirCompareArgs;
 
@@ -124,9 +182,14 @@ mod tests {
         DirCompareArgs::test_defaults()
     }
 
+    /// Compile the filters of `args`; a pattern error fails the test.
+    fn test_filter(args: &DirCompareArgs) -> EntryFilter {
+        EntryFilter::from_args(args).unwrap()
+    }
+
     /// Look up a fixture entry by name.
-    fn entry_named<'a>(comp: &'a DirComparison, name: &str) -> &'a DirEntry {
-        comp.entries.iter().find(|e| e.name == name).unwrap()
+    fn entry_named<'a>(comp: &'a [DirEntry], name: &str) -> &'a DirEntry {
+        comp.iter().find(|e| e.name == name).unwrap()
     }
 
     #[test]
@@ -161,11 +224,11 @@ mod tests {
     }
 
     #[test]
-    fn excl_hidden_filters_dotfiles() {
+    fn excl_hidden_excludes_dotfiles() {
         let entry = make_hidden_file_entry();
         let mut args = test_args();
         args.excl_hidden = true;
-        assert!(!matches_name_filter(&entry, &args));
+        assert!(!test_filter(&args).should_show_entry(&entry));
     }
 
     #[test]
@@ -174,7 +237,7 @@ mod tests {
         let entry = &comp.entries[0]; // "same.txt"
         let mut args = test_args();
         args.excl_hidden = true;
-        assert!(matches_name_filter(entry, &args));
+        assert!(test_filter(&args).should_show_entry(entry));
     }
 
     #[test]
@@ -183,7 +246,7 @@ mod tests {
         let entry = &comp.entries[0]; // "same.txt" — a file
         let mut args = test_args();
         args.dirs_only = true;
-        assert!(!matches_name_filter(entry, &args));
+        assert!(!test_filter(&args).should_show_entry(entry));
     }
 
     #[test]
@@ -191,7 +254,7 @@ mod tests {
         let entry = make_dir_entry();
         let mut args = test_args();
         args.dirs_only = true;
-        assert!(matches_name_filter(&entry, &args));
+        assert!(test_filter(&args).should_show_entry(&entry));
     }
 
     #[test]
@@ -200,7 +263,7 @@ mod tests {
         let entry = &comp.entries[0]; // "same.txt"
         let mut args = test_args();
         args.filter = Some("*.txt".to_string());
-        assert!(matches_name_filter(entry, &args));
+        assert!(test_filter(&args).should_show_entry(entry));
     }
 
     #[test]
@@ -209,7 +272,18 @@ mod tests {
         let entry = &comp.entries[0]; // "same.txt"
         let mut args = test_args();
         args.filter = Some("*.log".to_string());
-        assert!(!matches_name_filter(entry, &args));
+        assert!(!test_filter(&args).should_show_entry(entry));
+    }
+
+    #[test]
+    fn invalid_filter_glob_is_a_usage_error() {
+        let mut args = test_args();
+        args.filter = Some("*.txt[".to_string());
+        let err = EntryFilter::from_args(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("--filter"),
+            "expected the offending flag in: {err}"
+        );
     }
 
     #[test]
@@ -219,7 +293,7 @@ mod tests {
         args.show_different = true;
         // A directory with LeftOrphan status should be shown in tree mode
         // even though LeftOrphan is not a difference status.
-        assert!(should_show_in_tree(&dir_entry, &args));
+        assert!(test_filter(&args).should_show_in_tree(&dir_entry));
     }
 
     #[test]
@@ -227,8 +301,9 @@ mod tests {
         let comp = make_test_comparison();
         let args = test_args();
         assert_eq!(show_mask(&args), DirEntryStatus::all());
+        let filter = test_filter(&args);
         for entry in &comp.entries {
-            assert!(matches_status_filter(entry, &args), "{}", entry.name);
+            assert!(filter.should_show_entry(entry), "{}", entry.name);
         }
     }
 
@@ -237,19 +312,24 @@ mod tests {
         let comp = make_test_comparison();
         let mut args = test_args();
         args.show_different = true;
-        assert!(matches_status_filter(entry_named(&comp, "diff.txt"), &args));
-        assert!(!matches_status_filter(
-            entry_named(&comp, "same.txt"),
-            &args
-        ));
-        assert!(!matches_status_filter(
-            entry_named(&comp, "only_left.txt"),
-            &args
-        ));
-        assert!(!matches_status_filter(
-            entry_named(&comp, "only_right.txt"),
-            &args
-        ));
+        let comp_entries = comp.entries.as_slice();
+        let filter = test_filter(&args);
+        assert!(
+            filter.should_show_entry(entry_named(comp_entries, "diff.txt"))
+        );
+        assert!(
+            !filter.should_show_entry(entry_named(comp_entries, "same.txt"))
+        );
+        assert!(
+            !filter
+                .should_show_entry(entry_named(comp_entries, "only_left.txt"))
+        );
+        assert!(
+            !filter.should_show_entry(entry_named(
+                comp_entries,
+                "only_right.txt"
+            ))
+        );
     }
 
     #[test]
@@ -257,22 +337,24 @@ mod tests {
         let comp = make_test_comparison();
         let mut args = test_args();
         args.show_orphans = true;
-        assert!(matches_status_filter(
-            entry_named(&comp, "only_left.txt"),
-            &args
-        ));
-        assert!(matches_status_filter(
-            entry_named(&comp, "only_right.txt"),
-            &args
-        ));
-        assert!(!matches_status_filter(
-            entry_named(&comp, "same.txt"),
-            &args
-        ));
-        assert!(!matches_status_filter(
-            entry_named(&comp, "diff.txt"),
-            &args
-        ));
+        let comp_entries = comp.entries.as_slice();
+        let filter = test_filter(&args);
+        assert!(
+            filter
+                .should_show_entry(entry_named(comp_entries, "only_left.txt"))
+        );
+        assert!(
+            filter.should_show_entry(entry_named(
+                comp_entries,
+                "only_right.txt"
+            ))
+        );
+        assert!(
+            !filter.should_show_entry(entry_named(comp_entries, "same.txt"))
+        );
+        assert!(
+            !filter.should_show_entry(entry_named(comp_entries, "diff.txt"))
+        );
     }
 
     #[test]
@@ -287,15 +369,18 @@ mod tests {
             show_mask(&args),
             DirEntryStatus::DIFFERENT | DirEntryStatus::ORPHAN
         );
-        assert!(matches_status_filter(entry_named(&comp, "diff.txt"), &args));
-        assert!(matches_status_filter(
-            entry_named(&comp, "only_left.txt"),
-            &args
-        ));
-        assert!(!matches_status_filter(
-            entry_named(&comp, "same.txt"),
-            &args
-        ));
+        let comp_entries = comp.entries.as_slice();
+        let filter = test_filter(&args);
+        assert!(
+            filter.should_show_entry(entry_named(comp_entries, "diff.txt"))
+        );
+        assert!(
+            filter
+                .should_show_entry(entry_named(comp_entries, "only_left.txt"))
+        );
+        assert!(
+            !filter.should_show_entry(entry_named(comp_entries, "same.txt"))
+        );
     }
 
     #[test]
@@ -329,10 +414,10 @@ mod tests {
         };
         let mut args = test_args();
         args.show_orphans = true;
-        assert!(matches_status_filter(&dir_entry, &args));
+        assert!(test_filter(&args).should_show_entry(&dir_entry));
         args.show_orphans = false;
         args.show_different = true;
-        assert!(!matches_status_filter(&dir_entry, &args));
+        assert!(!test_filter(&args).should_show_entry(&dir_entry));
     }
 
     #[test]
@@ -356,6 +441,6 @@ mod tests {
         };
         let mut args = test_args();
         args.excl_hidden = true;
-        assert!(!should_show_in_tree(&hidden_dir, &args));
+        assert!(!test_filter(&args).should_show_in_tree(&hidden_dir));
     }
 }

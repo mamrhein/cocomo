@@ -105,24 +105,34 @@ pub(super) fn truncate_name(name: &str, width: usize) -> String {
 }
 
 /// Format a file size as a human-readable string with binary units.
-pub(crate) fn format_size(size: u64) -> String {
-    if size >= 1_073_741_824 {
-        format!("{:.1}G", size as f64 / 1_073_741_824.0)
-    } else if size >= 1_048_576 {
-        format!("{:.1}M", size as f64 / 1_048_576.0)
-    } else if size >= 1024 {
-        format!("{:.1}K", size as f64 / 1024.0)
-    } else {
-        format!("{}B", size)
-    }
-}
+///
+/// Re-exported from the library rather than reimplemented here, so the
+/// tree view, the snapshot listing and the HTML/Markdown reports can
+/// never render the same byte count differently.
+pub(crate) use cocomo_lib::human::format_size;
 
 #[cfg(test)]
 mod tests {
     use cocomo_lib::compare::{DirEntryStatus, StatusColor};
 
-    use super::{Colorizer, color_code, format_modified, truncate_name};
+    use super::{
+        Colorizer, color_code, format_modified, format_size, truncate_name,
+    };
     use crate::cli::ColorMode;
+
+    #[test]
+    fn format_size_matches_the_shared_renderer() {
+        // Characterization of the sizes the tree view prints, pinned to the
+        // library implementation.
+        for bytes in [0u64, 1, 999, 1024, 1536, 1024 * 1024, 3 << 30] {
+            assert_eq!(
+                format_size(bytes),
+                cocomo_lib::human::format_size(bytes),
+                "mismatch at {bytes} bytes"
+            );
+        }
+        assert_eq!(format_size(1536), "1.5K");
+    }
 
     #[test]
     fn colorizer_never_strips_codes() {

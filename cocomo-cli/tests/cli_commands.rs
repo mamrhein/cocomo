@@ -889,6 +889,23 @@ mod dir_compare {
     }
 
     #[test]
+    fn filter_invalid_glob_is_a_usage_error() {
+        // An uncompilable pattern must abort instead of silently disabling
+        // the filter, which would report an unfiltered comparison as if it
+        // had matched the user's intent.
+        let dir = create_test_dirs();
+        cmd()
+            .args(["dir", "compare", "--filter", "*.txt["])
+            .args([
+                dir.path().join("left").to_str().unwrap(),
+                dir.path().join("right").to_str().unwrap(),
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("--filter"));
+    }
+
+    #[test]
     fn filter_with_json_shows_only_matching_names() {
         let dir = create_test_dirs();
         let output = cmd()
@@ -1499,6 +1516,46 @@ mod text_diff {
         assert!(stdout.contains("@@"), "should have hunk header");
         assert!(stdout.contains("-"), "should have removed lines");
         assert!(stdout.contains("+"), "should have added lines");
+    }
+
+    #[test]
+    fn unified_diff_hunk_headers_carry_both_line_counts() {
+        // The hunk header must follow the unified diff syntax `@@ -l,c +r,c
+        // @@`, so that the output can be fed to `patch`. The left file has
+        // four lines, the right five, and the change touches all of them
+        // within the context window, hence one hunk covering both files.
+        let dir = create_diff_text_files();
+        let output = cmd()
+            .args(["text", "diff"])
+            .args([
+                dir.path().join("left.txt").to_str().unwrap(),
+                dir.path().join("right.txt").to_str().unwrap(),
+            ])
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+
+        let stdout = String::from_utf8(output).unwrap();
+        assert!(
+            stdout.contains("@@ -1,4 +1,5 @@"),
+            "expected a well-formed hunk header, got:\n{stdout}"
+        );
+
+        let removed = stdout
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+            .count();
+        let added = stdout
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .count();
+        assert_eq!(
+            (removed, added),
+            (1, 2),
+            "expected one removed and two added lines, got:\n{stdout}"
+        );
     }
 
     #[test]

@@ -13,9 +13,10 @@ use std::path::Path;
 
 use cocomo_lib::{
     NodeFileSystem,
+    patch::generate_unified_diff_with_settings,
     text::{TextCompareSettings, compare_texts},
 };
-use diff::{generate_unified_diff, print_text_diff_table};
+use diff::print_text_diff_table;
 
 use crate::{
     cli::{
@@ -195,16 +196,18 @@ pub(super) async fn text_diff<R: EndpointResolver>(
         return Ok(DiffResult::NoDiffs);
     }
 
-    // Generate unified diff from the TextDiff result.
-    let unified = generate_unified_diff(
-        Path::new(&args.left),
-        Path::new(&args.right),
+    // The hunk layout comes from the shared patch renderer, so `text diff`
+    // output is a valid unified diff that `patch` can consume, and honours
+    // the same comparison settings as `text compare`.
+    let unified = generate_unified_diff_with_settings(
+        &args.left,
+        &args.right,
         &left_content,
         &right_content,
-        &diff,
+        &settings,
     );
 
-    print!("{}", unified);
+    print!("{unified}");
 
     Ok(DiffResult::HasDiffs)
 }

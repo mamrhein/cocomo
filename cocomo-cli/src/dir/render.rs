@@ -15,11 +15,10 @@ use super::{
     display::{
         Colorizer, format_modified, format_size, terminal_width, truncate_name,
     },
-    filter::{is_dir_entry, should_show_in_tree},
+    filter::{ViewOptions, is_dir_entry},
     sort::sort_entry_refs,
     summary::Summary,
 };
-use crate::cli::DirCompareArgs;
 
 // ---------------------------------------------------------------------------
 // Rendering
@@ -44,9 +43,10 @@ pub(super) fn render_tree_entries(
     depth: usize,
     output: &mut dyn Write,
     colorizer: &Colorizer,
-    args: &DirCompareArgs,
+    view: &ViewOptions,
     name_col_width: usize,
 ) {
+    let args = view.args;
     // The depth limit restricts the listed output only; the comparison
     // always covers the full tree. Depth is 0-based at the top level.
     if args.max_depth.is_some_and(|max| depth >= max) {
@@ -55,7 +55,7 @@ pub(super) fn render_tree_entries(
 
     let mut visible: Vec<&DirEntry> = entries
         .iter()
-        .filter(|e| should_show_in_tree(e, args))
+        .filter(|e| view.filter.should_show_in_tree(e))
         .collect();
     if let Some(sort) = args.sort {
         sort_entry_refs(&mut visible, sort);
@@ -145,7 +145,7 @@ pub(super) fn render_tree_entries(
                 depth + 1,
                 output,
                 colorizer,
-                args,
+                view,
                 name_col_width,
             );
         }
@@ -161,11 +161,11 @@ pub(super) fn render_tree_entries_to_vec(
     depth: usize,
     buf: &mut Vec<u8>,
     colorizer: &Colorizer,
-    args: &DirCompareArgs,
+    view: &ViewOptions,
     name_width: usize,
 ) {
     render_tree_entries(
-        entries, prefix, depth, buf, colorizer, args, name_width,
+        entries, prefix, depth, buf, colorizer, view, name_width,
     );
 }
 
@@ -175,9 +175,10 @@ pub(super) fn render_tree_entries_to_vec(
 /// display filters, a single "No matching entries." line is printed instead.
 fn render_comparison_tree(
     comparison: &cocomo_lib::compare::DirComparison,
-    args: &DirCompareArgs,
+    view: &ViewOptions,
     output: &mut dyn Write,
 ) {
+    let args = view.args;
     // An empty top level means nothing can be visible at deeper levels
     // either, since recursion only descends into visible directories. A max
     // depth of 0 lists nothing at all.
@@ -185,7 +186,7 @@ fn render_comparison_tree(
         || !comparison
             .entries
             .iter()
-            .any(|e| should_show_in_tree(e, args))
+            .any(|e| view.filter.should_show_in_tree(e))
     {
         writeln!(output, "No matching entries.").unwrap();
         return;
@@ -222,7 +223,7 @@ fn render_comparison_tree(
         0,
         output,
         &colorizer,
-        args,
+        view,
         name_col_width,
     );
 }
@@ -231,10 +232,10 @@ fn render_comparison_tree(
 /// output form).
 pub(super) fn print_comparison_tree(
     comparison: &cocomo_lib::compare::DirComparison,
-    args: &DirCompareArgs,
+    view: &ViewOptions,
 ) {
     let mut stdout = std::io::stdout();
-    render_comparison_tree(comparison, args, &mut stdout);
+    render_comparison_tree(comparison, view, &mut stdout);
 }
 
 /// Wrapper around [`render_comparison_tree`] that writes to a `Vec<u8>`
@@ -243,10 +244,10 @@ pub(super) fn print_comparison_tree(
 #[cfg(test)]
 pub(super) fn render_comparison_tree_to_vec(
     comparison: &cocomo_lib::compare::DirComparison,
-    args: &DirCompareArgs,
+    view: &ViewOptions,
     buf: &mut Vec<u8>,
 ) {
-    render_comparison_tree(comparison, args, buf);
+    render_comparison_tree(comparison, view, buf);
 }
 
 pub(super) fn print_comparison_csv(entries: &[DirEntry]) {
@@ -385,6 +386,7 @@ mod tests {
     use super::{
         super::{
             display::Colorizer,
+            filter::ViewOptions,
             test_helpers::{make_nested_comparison, make_test_comparison},
         },
         entry_to_json, render_comparison_tree_to_vec,
@@ -396,6 +398,11 @@ mod tests {
     /// for unit tests that need an args instance.
     fn test_args() -> DirCompareArgs {
         DirCompareArgs::test_defaults()
+    }
+
+    /// Bundle `args` with its compiled filters for the render tests.
+    fn view(args: &DirCompareArgs) -> ViewOptions<'_> {
+        ViewOptions::from_args(args).unwrap()
     }
 
     #[test]
@@ -413,7 +420,7 @@ mod tests {
             0,
             &mut buf,
             &Colorizer::new(ColorMode::Never),
-            &args,
+            &view(&args),
             40,
         );
         let output = String::from_utf8(buf).unwrap();
@@ -439,7 +446,7 @@ mod tests {
             0,
             &mut buf,
             &Colorizer::new(ColorMode::Never),
-            &test_args(),
+            &view(&test_args()),
             40,
         );
         let output = String::from_utf8(buf).unwrap();
@@ -464,7 +471,7 @@ mod tests {
                 0,
                 &mut buf,
                 &Colorizer::new(ColorMode::Never),
-                &args,
+                &view(&args),
                 40,
             );
             String::from_utf8(buf).unwrap()
@@ -490,7 +497,7 @@ mod tests {
         let mut args = test_args();
         args.max_depth = Some(0);
         let mut buf = Vec::new();
-        render_comparison_tree_to_vec(&comp, &args, &mut buf);
+        render_comparison_tree_to_vec(&comp, &view(&args), &mut buf);
         let output = String::from_utf8(buf).unwrap();
         assert!(output.contains("No matching entries."));
         assert!(!output.contains("sub/"));
@@ -563,7 +570,7 @@ mod tests {
             0,
             &mut buf,
             &Colorizer::new(ColorMode::Never),
-            &args,
+            &view(&args),
             40,
         );
         let output = String::from_utf8(buf).unwrap();
@@ -588,7 +595,7 @@ mod tests {
             0,
             &mut buf,
             &Colorizer::new(ColorMode::Always),
-            &test_args(),
+            &view(&test_args()),
             40,
         );
         let output = String::from_utf8(buf).unwrap();
@@ -610,7 +617,7 @@ mod tests {
             }
         }
         let mut buf = Vec::new();
-        render_comparison_tree_to_vec(&comp, &test_args(), &mut buf);
+        render_comparison_tree_to_vec(&comp, &view(&test_args()), &mut buf);
         let output = String::from_utf8(buf).unwrap();
         // The formatted date should appear (truncated to 16 chars to match
         // the TUI's column width), not the raw RFC 3339 string.
@@ -624,7 +631,7 @@ mod tests {
         let mut args = test_args();
         args.filter = Some("nonexistent*".to_string());
         let mut buf = Vec::new();
-        render_comparison_tree_to_vec(&comp, &args, &mut buf);
+        render_comparison_tree_to_vec(&comp, &view(&args), &mut buf);
         let output = String::from_utf8(buf).unwrap();
         assert_eq!(output, "No matching entries.\n");
     }
@@ -637,7 +644,7 @@ mod tests {
         let mut args = test_args();
         args.sort = Some(SortField::Name);
         let mut buf = Vec::new();
-        render_comparison_tree_to_vec(&comp, &args, &mut buf);
+        render_comparison_tree_to_vec(&comp, &view(&args), &mut buf);
         let output = String::from_utf8(buf).unwrap();
         let names: Vec<&str> = output
             .lines()

@@ -11,7 +11,7 @@ use std::{collections::HashMap, io::Write};
 
 use cocomo_lib::compare::{DirEntry, DirEntryStatus, SummaryBucket};
 
-use super::filter::{should_show_entry, should_show_in_tree};
+use super::filter::ViewOptions;
 use crate::cli::{DirCompareArgs, SummaryMode};
 
 // ---------------------------------------------------------------------------
@@ -78,15 +78,17 @@ impl Summary {
 /// entries are collected; the comparison itself always covers the full tree.
 pub(super) fn collect_and_count(
     entries: &[DirEntry],
-    args: &DirCompareArgs,
+    view: &ViewOptions,
     use_tree_filter: bool,
 ) -> (Vec<DirEntry>, Summary) {
+    let args = view.args;
     let mut visible = Vec::new();
     let mut by_status = HashMap::new();
     collect_and_count_into(
         entries,
         1,
         args,
+        view,
         use_tree_filter,
         &mut visible,
         &mut by_status,
@@ -100,6 +102,7 @@ pub(super) fn collect_and_count_into(
     entries: &[DirEntry],
     depth: usize,
     args: &DirCompareArgs,
+    view: &ViewOptions,
     use_tree_filter: bool,
     visible: &mut Vec<DirEntry>,
     by_status: &mut HashMap<DirEntryStatus, usize>,
@@ -113,9 +116,9 @@ pub(super) fn collect_and_count_into(
 
     for entry in entries {
         let is_visible = if use_tree_filter {
-            should_show_in_tree(entry, args)
+            view.filter.should_show_in_tree(entry)
         } else {
-            should_show_entry(entry, args)
+            view.filter.should_show_entry(entry)
         };
 
         if is_visible {
@@ -136,6 +139,7 @@ pub(super) fn collect_and_count_into(
                 &sub.entries,
                 depth + 1,
                 args,
+                view,
                 use_tree_filter,
                 visible,
                 by_status,
@@ -245,9 +249,12 @@ mod tests {
     use cocomo_lib::compare::DirEntryStatus;
 
     use super::{
-        super::test_helpers::{
-            make_nested_comparison, make_nested_comparison_with_hidden,
-            make_test_comparison,
+        super::{
+            filter::ViewOptions,
+            test_helpers::{
+                make_nested_comparison, make_nested_comparison_with_hidden,
+                make_test_comparison,
+            },
         },
         Summary, collect_and_count, print_summary_to_vec,
     };
@@ -259,11 +266,16 @@ mod tests {
         DirCompareArgs::test_defaults()
     }
 
+    /// Bundle `args` with its compiled filters for the summary tests.
+    fn view(args: &DirCompareArgs) -> ViewOptions<'_> {
+        ViewOptions::from_args(args).unwrap()
+    }
+
     #[test]
     fn summary_brief_prints_aggregate_line() {
         let comp = make_test_comparison();
         let (_, summary) =
-            collect_and_count(&comp.entries, &test_args(), false);
+            collect_and_count(&comp.entries, &view(&test_args()), false);
         let mut buf = Vec::new();
         print_summary_to_vec(&summary, SummaryMode::Brief, &mut buf);
         let output = String::from_utf8(buf).unwrap();
@@ -278,7 +290,7 @@ mod tests {
     fn summary_full_prints_breakdown_table() {
         let comp = make_test_comparison();
         let (_, summary) =
-            collect_and_count(&comp.entries, &test_args(), false);
+            collect_and_count(&comp.entries, &view(&test_args()), false);
         let mut buf = Vec::new();
         print_summary_to_vec(&summary, SummaryMode::Full, &mut buf);
         let output = String::from_utf8(buf).unwrap();
@@ -296,7 +308,7 @@ mod tests {
     fn summary_full_only_shows_nonzero_statuses() {
         let comp = make_test_comparison();
         let (_, summary) =
-            collect_and_count(&comp.entries, &test_args(), false);
+            collect_and_count(&comp.entries, &view(&test_args()), false);
         let mut buf = Vec::new();
         print_summary_to_vec(&summary, SummaryMode::Full, &mut buf);
         let output = String::from_utf8(buf).unwrap();
@@ -313,7 +325,7 @@ mod tests {
         let mut args = test_args();
         args.show_different = true;
         let (visible, summary) =
-            collect_and_count(&comp.entries, &args, false);
+            collect_and_count(&comp.entries, &view(&args), false);
         assert_eq!(visible.len(), 1); // only diff.txt (DIFFERENT)
         assert_eq!(summary.total(), 1);
         assert_eq!(summary.same_count(), 0);
@@ -329,7 +341,7 @@ mod tests {
         let mut args = test_args();
         args.show_orphans = true;
         let (visible, summary) =
-            collect_and_count(&comp.entries, &args, false);
+            collect_and_count(&comp.entries, &view(&args), false);
         assert_eq!(visible.len(), 2); // only_left.txt + only_right.txt
         assert_eq!(summary.total(), 2);
         assert_eq!(summary.same_count(), 0);
@@ -346,7 +358,7 @@ mod tests {
         // Count the full tree, ignoring the default output depth limit.
         args.max_depth = None;
         let (visible, summary) =
-            collect_and_count(&comp.entries, &args, false);
+            collect_and_count(&comp.entries, &view(&args), false);
         // Root level: 1 dir + 1 file = 2 entries
         // Sub-level (sub/): 1 equal + 1 diff + 1 left orphan = 3 entries
         // Total: 5
@@ -365,7 +377,8 @@ mod tests {
         let mut args = test_args();
         // Count the full tree, ignoring the default output depth limit.
         args.max_depth = None;
-        let (visible, summary) = collect_and_count(&comp.entries, &args, true);
+        let (visible, summary) =
+            collect_and_count(&comp.entries, &view(&args), true);
         // Root level: 1 dir + 1 file = 2 entries (all visible with default
         // args) Sub-level (sub/): 3 entries
         // Total: 5
@@ -380,7 +393,8 @@ mod tests {
         let comp = make_nested_comparison_with_hidden();
         let mut args = test_args();
         args.excl_hidden = true;
-        let (visible, summary) = collect_and_count(&comp.entries, &args, true);
+        let (visible, summary) =
+            collect_and_count(&comp.entries, &view(&args), true);
         // Root: sub/ (visible, Equal) + visible.txt (visible, Equal) = 2
         // .hidden_dir/ is filtered out, so its children are not counted.
         assert!(!visible.iter().any(|e| e.name.starts_with('.')));
@@ -397,7 +411,7 @@ mod tests {
         // Count the full tree, ignoring the default output depth limit.
         args.max_depth = None;
         let (_visible, summary) =
-            collect_and_count(&comp.entries, &args, false);
+            collect_and_count(&comp.entries, &view(&args), false);
         // Root: sub/ (Equal) + visible.txt (Equal) + .hidden_dir/ (filtered
         // out) .hidden_dir/child.txt (passes name filter, counted)
         assert_eq!(summary.total(), 3); // sub, visible.txt, child.txt
@@ -412,21 +426,24 @@ mod tests {
         let mut args = test_args();
         args.max_depth = Some(1);
         let (visible, summary) =
-            collect_and_count(&comp.entries, &args, false);
+            collect_and_count(&comp.entries, &view(&args), false);
         // Root level only: the sub/ directory row + same.txt.
         assert_eq!(visible.len(), 2);
         assert_eq!(summary.total(), 2);
 
         args.max_depth = Some(2);
-        let (_, summary) = collect_and_count(&comp.entries, &args, false);
+        let (_, summary) =
+            collect_and_count(&comp.entries, &view(&args), false);
         assert_eq!(summary.total(), 5);
 
         // The same holds for the tree filter mode.
         args.max_depth = Some(1);
-        let (_, summary) = collect_and_count(&comp.entries, &args, true);
+        let (_, summary) =
+            collect_and_count(&comp.entries, &view(&args), true);
         assert_eq!(summary.total(), 2);
         args.max_depth = None;
-        let (_, summary) = collect_and_count(&comp.entries, &args, true);
+        let (_, summary) =
+            collect_and_count(&comp.entries, &view(&args), true);
         assert_eq!(summary.total(), 5);
     }
 
@@ -436,7 +453,7 @@ mod tests {
         // by their raw value; each appears in exactly one row.
         let comp = make_test_comparison();
         let (_, summary) =
-            collect_and_count(&comp.entries, &test_args(), false);
+            collect_and_count(&comp.entries, &view(&test_args()), false);
         let mut buf = Vec::new();
         print_summary_to_vec(&summary, SummaryMode::Full, &mut buf);
         let output = String::from_utf8(buf).unwrap();
