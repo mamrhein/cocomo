@@ -461,9 +461,11 @@ pub enum FilterFocus {
 ///
 /// The fields stay `PartialEq` (neither a compiled `Regex` nor
 /// [`DisplayFilters`] is comparable); `statuses` and `show_hidden` mirror
-/// the two [`DisplayFilters`] fields they will replace on apply. The panel
-/// applies the draft to the session on `Enter`; an invalid regex keeps the
-/// panel open with [`Self::error`] set.
+/// the two [`DisplayFilters`] fields they will replace on apply, `chunks`
+/// the text view's chunk show-mask. A text session has no name pattern, so
+/// its draft leaves `pattern` empty and the panel drops that section. The
+/// panel applies the draft to the session on `Enter`; an invalid regex
+/// keeps the panel open with [`Self::error`] set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterDraft {
     /// Name pattern text.
@@ -474,9 +476,11 @@ pub struct FilterDraft {
     pub statuses: DirEntryStatus,
     /// Draft of `DisplayFilters::show_hidden`.
     pub show_hidden: bool,
+    /// Draft of `TextDiffView::show_chunks`.
+    pub chunks: ChunkStatus,
     /// Which section owns the keys.
     pub focus: FilterFocus,
-    /// Index of the highlighted checkbox row (into [`FilterRow::ALL`])
+    /// Index of the highlighted checkbox row (into [`FilterRow::rows`])
     /// while [`FilterFocus::Statuses`] owns the keys.
     pub selected: usize,
     /// Validation message shown in the panel (e.g. an invalid regex).
@@ -490,6 +494,7 @@ impl Default for FilterDraft {
             cursor: 0,
             statuses: DirEntryStatus::all(),
             show_hidden: true,
+            chunks: ChunkStatus::all(),
             focus: FilterFocus::default(),
             selected: 0,
             error: None,
@@ -503,6 +508,7 @@ impl FilterDraft {
         match row {
             FilterRow::Hidden => self.show_hidden,
             FilterRow::Status(filter) => filter.is_shown(self.statuses),
+            FilterRow::Chunk(filter) => filter.is_shown(self.chunks),
         }
     }
 
@@ -514,14 +520,19 @@ impl FilterDraft {
             FilterRow::Status(filter) => {
                 self.statuses = filter.toggle(self.statuses);
             }
+            FilterRow::Chunk(filter) => {
+                self.chunks = filter.toggle(self.chunks);
+            }
         }
     }
 
     /// Move the checkbox cursor by `delta`, wrapping at both ends.
-    pub fn move_cursor(&mut self, delta: isize) {
-        let len = FilterRow::ALL.len();
-        self.selected =
-            (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    ///
+    /// `row_count` is the length of the row set the panel lists, which
+    /// differs between the folder and the text variant.
+    pub fn move_cursor(&mut self, delta: isize, row_count: usize) {
+        self.selected = (self.selected as isize + delta)
+            .rem_euclid(row_count as isize) as usize;
     }
 }
 
@@ -666,22 +677,25 @@ impl StatusFilter {
     }
 }
 
-/// A checkbox row of the filter panel's "Show items:" list.
+/// A checkbox row of the filter panel's checkbox list.
 ///
-/// The rows are the draft's checkbox view over the show-mask: one for the
-/// hidden group plus one per [`StatusFilter`] target, in panel and menu
-/// order.
+/// The rows are the draft's checkbox view over a show-mask: a folder
+/// session lists the hidden group plus one row per [`StatusFilter`]
+/// target, a text session one row per [`ChunkFilter`] group, in both cases
+/// in panel and menu order (see [`FilterRow::rows`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterRow {
     /// The hidden (dot-prefixed) entries toggle; not a status bit.
     Hidden,
     /// A status-class checkbox.
     Status(StatusFilter),
+    /// A chunk-group checkbox of the text view.
+    Chunk(ChunkFilter),
 }
 
 impl FilterRow {
-    /// Every checkbox row in panel and menu order.
-    pub const ALL: [Self; 8] = [
+    /// The checkbox rows of the folder panel, in panel and menu order.
+    pub const DIR_ROWS: [Self; 8] = [
         Self::Hidden,
         Self::Status(StatusFilter::Equal),
         Self::Status(StatusFilter::Different),
@@ -691,6 +705,27 @@ impl FilterRow {
         Self::Status(StatusFilter::LeftOnly),
         Self::Status(StatusFilter::RightOnly),
     ];
+
+    /// The checkbox rows of the text panel, in View-menu order.
+    pub const TEXT_ROWS: [Self; 4] = [
+        Self::Chunk(ChunkFilter::Equal),
+        Self::Chunk(ChunkFilter::Different),
+        Self::Chunk(ChunkFilter::LeftOnly),
+        Self::Chunk(ChunkFilter::RightOnly),
+    ];
+
+    /// The rows the panel lists for a session of kind `text`.
+    ///
+    /// The draft indexes [`FilterDraft::selected`] into this slice, so
+    /// every caller that addresses the row cursor has to use the row set
+    /// of the session the panel belongs to.
+    pub fn rows(text: bool) -> &'static [Self] {
+        if text {
+            &Self::TEXT_ROWS
+        } else {
+            &Self::DIR_ROWS
+        }
+    }
 
     /// The row's checkbox label, as in the design sketch.
     pub fn label(self) -> &'static str {
@@ -703,6 +738,11 @@ impl FilterRow {
             Self::Status(StatusFilter::Orphans) => "orphan",
             Self::Status(StatusFilter::LeftOnly) => "left-only",
             Self::Status(StatusFilter::RightOnly) => "right-only",
+            // Same wording as the View menu's chunk toggles.
+            Self::Chunk(ChunkFilter::Equal) => "identical lines",
+            Self::Chunk(ChunkFilter::Different) => "changed lines",
+            Self::Chunk(ChunkFilter::LeftOnly) => "left-only lines",
+            Self::Chunk(ChunkFilter::RightOnly) => "right-only lines",
         }
     }
 
@@ -1326,6 +1366,16 @@ impl TextDiffView {
         self.rebuild_display_rows();
     }
 
+    /// Replace the whole show-mask and rebuild the display list.
+    ///
+    /// The filter panel applies a draft mask in one step instead of
+    /// toggling single groups, so the result never depends on the order
+    /// the checkboxes were clicked in.
+    pub fn set_chunk_filters(&mut self, show_chunks: ChunkStatus) {
+        self.show_chunks = show_chunks;
+        self.rebuild_display_rows();
+    }
+
     /// Re-run the diff from the retained [`Self::source`] contents with
     /// the current rules, keeping [`Self::merged_rows`] in sync.
     pub fn recompare_with_rules(&mut self) {
@@ -1597,6 +1647,12 @@ impl SessionView {
     /// [`Self::toggle_chunk_filter`] for the cursor handling).
     pub fn show_all_chunk_filters(&mut self) {
         self.apply_chunk_filter(TextDiffView::show_all_chunk_filters);
+    }
+
+    /// Apply a chunk show-mask to the active text session (see
+    /// [`Self::toggle_chunk_filter`] for the cursor handling).
+    pub fn set_chunk_filters(&mut self, show_chunks: ChunkStatus) {
+        self.apply_chunk_filter(|text| text.set_chunk_filters(show_chunks));
     }
 
     /// Change the chunk show-mask and snap the text cursor back onto the
@@ -2680,7 +2736,10 @@ mod tests {
     fn filter_draft_rows_toggle_the_draft_consistently() {
         let mut draft = FilterDraft::default();
         assert!(draft.row_shown(FilterRow::Hidden));
-        for row in FilterRow::ALL {
+        for row in FilterRow::DIR_ROWS {
+            assert!(draft.row_shown(row), "row {row:?} starts shown");
+        }
+        for row in FilterRow::TEXT_ROWS {
             assert!(draft.row_shown(row), "row {row:?} starts shown");
         }
 
@@ -2699,11 +2758,19 @@ mod tests {
         assert!(draft.row_shown(FilterRow::Status(StatusFilter::Orphans)));
         assert!(draft.row_shown(FilterRow::Status(StatusFilter::RightOnly)));
 
-        // The cursor wraps at both ends of the row list.
-        draft.move_cursor(-1);
-        assert_eq!(draft.selected, FilterRow::ALL.len() - 1);
-        draft.move_cursor(1);
+        // A chunk row toggles exactly its own chunk group.
+        draft.toggle_row(FilterRow::Chunk(ChunkFilter::Equal));
+        assert!(!draft.row_shown(FilterRow::Chunk(ChunkFilter::Equal)));
+        assert!(draft.row_shown(FilterRow::Chunk(ChunkFilter::Different)));
+
+        // The cursor wraps at both ends of the folder row list.
+        draft.move_cursor(-1, FilterRow::DIR_ROWS.len());
+        assert_eq!(draft.selected, FilterRow::DIR_ROWS.len() - 1);
+        draft.move_cursor(1, FilterRow::DIR_ROWS.len());
         assert_eq!(draft.selected, 0);
+        // … and at both ends of the shorter text row list.
+        draft.move_cursor(-1, FilterRow::TEXT_ROWS.len());
+        assert_eq!(draft.selected, FilterRow::TEXT_ROWS.len() - 1);
     }
 
     #[test]

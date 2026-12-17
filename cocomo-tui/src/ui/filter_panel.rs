@@ -9,22 +9,25 @@
 
 //! Filter panel modal: the `f` entry point for all view filters.
 //!
-//! The panel edits a [`FilterDraft`] held by the active session: a
-//! case-insensitive regex name pattern and the "Show items:" checkbox
-//! list (hidden, same/equal, different with its newer-side subs, orphan
-//! with its side subs). `Tab` cycles which section owns the keys; while
-//! the pattern has focus its label carries the `>` pointer, while the
-//! checkbox list has focus the pointer marks the selected row. `Space`
-//! toggles that checkbox, `j`/`k` move the row cursor (the panel's key
-//! handling lives in [`crate::keys`]). `Enter` applies the draft to the
-//! session and closes the panel; an invalid regex keeps it open and shows
-//! the compiler message instead.
+//! The panel edits a [`FilterDraft`] held by the active session. On a
+//! folder session that is a case-insensitive regex name pattern and the
+//! "Show items:" checkbox list (hidden, same/equal, different with its
+//! newer-side subs, orphan with its side subs); on a text session the
+//! pattern section is dropped — a name pattern has no meaning over diff
+//! rows — and the checkbox list becomes "Show chunks:" with one row per
+//! chunk group. `Tab` cycles which section owns the keys, which on a text
+//! session leaves the list focused; while the pattern has focus its label
+//! carries the `>` pointer, while the checkbox list has focus the pointer
+//! marks the selected row. `Space` toggles that checkbox, `j`/`k` move the
+//! row cursor (the panel's key handling lives in [`crate::keys`]). `Enter`
+//! applies the draft to the session and closes the panel; an invalid regex
+//! keeps it open and shows the compiler message instead.
 //!
 //! Like `TransferDialog` the component lives in the App shell and reads
-//! the active session, so one implementation serves every dir tab. It
-//! owns an exclusive input layer while open and registers its handler in
-//! that layer with `EventPriority::High`, so the panel sees its keys
-//! before the child widgets; the only child that needs keys is the
+//! the active session, so one implementation serves every tab of either
+//! session kind. It owns an exclusive input layer while open and registers
+//! its handler in that layer with `EventPriority::High`, so the panel sees
+//! its keys before the child widgets; the only child that needs keys is the
 //! pattern `Input` (rendering the buffer and cursor), and unowned keys
 //! are reported as unclaimed so it still gets them through the shared
 //! layer.
@@ -53,13 +56,18 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_component_theme::<CocomoTheme>();
 
     // Resolve the draft from the active session; cloning it keeps the read
-    // guard from living into the render below.
-    let draft: Option<FilterDraft> =
+    // guard from living into the render below. The session kind picks the
+    // panel variant: a text session edits the chunk show-mask over the
+    // `TEXT_ROWS` set, a folder session the name pattern and the status
+    // checkboxes.
+    let panel: Option<(FilterDraft, bool)> =
         app_handle.read().active().and_then(|s| match &s.ui.mode {
-            SessionMode::FilterPanel { draft } => Some(*draft.clone()),
+            SessionMode::FilterPanel { draft } => {
+                Some((*draft.clone(), s.content.is_text()))
+            }
             _ => None,
         });
-    let open = draft.is_some();
+    let open = panel.is_some();
 
     // All hooks must run on every frame, open or not, so the layer and the
     // handler are minted unconditionally.
@@ -86,7 +94,7 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         },
     );
 
-    let Some(draft) = draft else {
+    let Some((draft, text)) = panel else {
         // A childless `Fragment` has a transparent layout and falls back to
         // the default `Fill(1)` height, which would steal the main view's
         // rows in the App shell's vertical flex. A closed `Modal` is
@@ -94,7 +102,8 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         return element!(Modal(open: false)).into_any();
     };
 
-    // Flatten the draft into render values.
+    // Flatten the draft into render values. The text variant drops the
+    // pattern section: a name pattern has no meaning over diff rows.
     let pattern_label = focus_line(
         "Name pattern:",
         draft.focus == FilterFocus::Pattern,
@@ -102,8 +111,12 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     );
     let input =
         tui_input::Input::new(draft.pattern.clone()).with_cursor(draft.cursor);
-    let rows =
-        checkbox_rows(&draft, draft.focus == FilterFocus::Statuses, &theme);
+    let rows = checkbox_rows(
+        &draft,
+        text,
+        draft.focus == FilterFocus::Statuses,
+        &theme,
+    );
     let error_line = draft.error.as_ref().map(|e| {
         Line::from(Span::styled(
             e.clone(),
@@ -112,10 +125,24 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 .add_modifier(Modifier::BOLD),
         ))
     });
+    // Without a pattern section there is no second section to switch to,
+    // so the `Tab` hint would advertise a no-op.
+    let hints: Vec<(&'static str, &'static str)> = if text {
+        vec![("Space", "toggle"), ("Enter", "apply"), ("Esc", "cancel")]
+    } else {
+        vec![
+            ("Tab", "focus"),
+            ("Space", "toggle"),
+            ("Enter", "apply"),
+            ("Esc", "cancel"),
+        ]
+    };
     // Two border rows plus the padding, the pattern label, the input, a
-    // blank, the section header, a blank, and the nine checkbox rows
-    // (eight checkboxes and the separator after the hidden row).
-    let height = 18 + u16::from(error_line.is_some());
+    // blank, the section header and a blank (two rows less on a text
+    // session, which has no pattern), plus the checkbox rows.
+    let height = (if text { 6 } else { 9 })
+        + rows.len() as u16
+        + u16::from(error_line.is_some());
 
     element!(
         Modal(
@@ -132,24 +159,27 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 top_title: Line::from(" Filter ")
                     .style(theme.title)
                     .centered(),
-                bottom_title: hint_line(&[
-                    ("Tab", "focus"),
-                    ("Space", "toggle"),
-                    ("Enter", "apply"),
-                    ("Esc", "cancel"),
-                ])
-                .style(theme.dim)
-                .centered(),
+                bottom_title: hint_line(&hints)
+                    .style(theme.dim)
+                    .centered(),
                 padding: Padding::uniform(1),
             ) {
-                Text(text: pattern_label)
-                Input(
-                    input: input,
-                    placeholder: "regex, e.g. \\.rs$".to_string(),
-                    hide_cursor: draft.focus != FilterFocus::Pattern,
-                )
-                Text(text: Line::from(""))
-                Text(text: Line::from(Span::styled("Show items:", theme.dim)))
+                if !text {
+                    Text(text: pattern_label)
+                    Input(
+                        input: input,
+                        placeholder: "regex, e.g. \\.rs$".to_string(),
+                        hide_cursor: draft.focus != FilterFocus::Pattern,
+                    )
+                    // Blank between the pattern field and the checkbox
+                    // section; the text variant starts with the section,
+                    // so it needs none.
+                    Text(text: Line::from(""))
+                }
+                Text(text: Line::from(Span::styled(
+                    if text { "Show chunks:" } else { "Show items:" },
+                    theme.dim,
+                )))
                 Text(text: Line::from(""))
                 for (index, line) in rows.into_iter().enumerate() {
                     Text(key: index, text: line)
@@ -163,22 +193,24 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     .into_any()
 }
 
-/// The "Show items:" checkbox rows in display order.
+/// The panel's checkbox rows in display order.
 ///
-/// Blank separator rows separate the hidden toggle from the status groups.
-/// Checkbox rows lead with the focus pointer (only while the section has
-/// focus and the row is selected), sub-checkboxes are indented under their
-/// umbrella, and the `[x]`/`[ ]` box reads the draft directly — the draft
-/// is the single source of truth for the check state.
+/// `text` selects the row set: the folder statuses (with a blank separator
+/// after the hidden toggle) or the text view's chunk groups. Checkbox rows
+/// lead with the focus pointer (only while the section has focus and the
+/// row is selected), sub-checkboxes are indented under their umbrella, and
+/// the `[x]`/`[ ]` box reads the draft directly — the draft is the single
+/// source of truth for the check state.
 fn checkbox_rows(
     draft: &FilterDraft,
+    text: bool,
     active: bool,
     theme: &CocomoTheme,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    for row in FilterRow::ALL {
-        lines.push(checkbox_line(row, draft, active, theme));
-        if row == FilterRow::Hidden {
+    for row in FilterRow::rows(text) {
+        lines.push(checkbox_line(*row, draft, text, active, theme));
+        if *row == FilterRow::Hidden {
             // Separator between the hidden group and the status groups.
             lines.push(Line::from(""));
         }
@@ -190,10 +222,11 @@ fn checkbox_rows(
 fn checkbox_line(
     row: FilterRow,
     draft: &FilterDraft,
+    text: bool,
     active: bool,
     theme: &CocomoTheme,
 ) -> Line<'static> {
-    let selected = active && FilterRow::ALL[draft.selected] == row;
+    let selected = active && FilterRow::rows(text)[draft.selected] == row;
     let indent = if row.is_child() { "    " } else { "" };
     let checked = draft.row_shown(row);
     Line::from(vec![
@@ -231,12 +264,12 @@ fn focus_marker(focused: bool, theme: &CocomoTheme) -> Span<'static> {
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::{DirEntryStatus, Endpoint};
+    use cocomo_lib::{DirEntryStatus, Endpoint, Grammar, TextDiff};
     use ratatui_kit::{ratatui::buffer::Buffer, test_util::render_frames};
 
     use super::*;
     use crate::{
-        state::{AppState, SessionView},
+        state::{AppState, ChunkStatus, SessionView, TextSource},
         ui::theme::cocomo_palette,
     };
 
@@ -255,9 +288,35 @@ mod tests {
         app
     }
 
+    /// A text session whose only content is the given open filter panel.
+    fn app_with_text_draft(draft: FilterDraft) -> AppState {
+        let mut session = SessionView::new_text_compare(
+            Endpoint::local("/left"),
+            Endpoint::local("/right"),
+            TextDiff::default(),
+            Grammar::plain_text(),
+            TextSource::default(),
+        );
+        session.ui.mode = SessionMode::FilterPanel {
+            draft: Box::new(draft),
+        };
+        let mut app = AppState::new();
+        app.add_session(session);
+        app
+    }
+
     /// Render the open panel into a buffer sized to its fixed layout.
     fn render(draft: FilterDraft) -> Buffer {
-        APP_STATE.set(app_with_draft(draft));
+        render_in(app_with_draft(draft))
+    }
+
+    /// Render the text variant of the open panel.
+    fn render_text(draft: FilterDraft) -> Buffer {
+        render_in(app_with_text_draft(draft))
+    }
+
+    fn render_in(app: AppState) -> Buffer {
+        APP_STATE.set(app);
         render_frames(
             element!(PaletteProvider(palette: cocomo_palette()) {
                 FilterPanel()
@@ -315,5 +374,47 @@ mod tests {
         let hidden_y = Y0 + 5;
         assert_eq!(buf[(X, hidden_y)].symbol(), " ");
         assert_eq!(buf[(X, hidden_y + 3)].symbol(), " ");
+    }
+
+    #[test]
+    fn text_variant_lists_the_chunk_rows_without_a_pattern() {
+        let draft = FilterDraft {
+            focus: FilterFocus::Statuses,
+            chunks: ChunkStatus::ALL - ChunkStatus::EQUAL,
+            selected: 1,
+            ..FilterDraft::default()
+        };
+        let buf = render_text(draft);
+
+        // The modal is exactly as tall as its rows: four checkboxes plus
+        // the border, padding, header and blank, centred in the 20-row
+        // buffer.
+        let height = 6 + u16::try_from(FilterRow::TEXT_ROWS.len()).unwrap();
+        let top = (20 - height) / 2;
+        assert_eq!(buf[(0, top - 1)].symbol(), " ");
+        assert_ne!(buf[(0, top)].symbol(), " ");
+        assert_ne!(buf[(0, top + height - 1)].symbol(), " ");
+        assert_eq!(buf[(0, top + height)].symbol(), " ");
+
+        // The text variant drops the pattern label and field: the section
+        // header is the first content row.
+        let y0 = top + 2;
+        assert_eq!(buf[(X, y0)].symbol(), "S");
+        // Four chunk rows follow the header and its blank, starting with
+        // the unchecked "identical lines" group.
+        let chunks_y = y0 + 2;
+        assert_eq!(buf[(X + 2, chunks_y)].symbol(), "[");
+        assert_eq!(buf[(X + 3, chunks_y)].symbol(), " ");
+        assert_eq!(buf[(X + 3, chunks_y + 1)].symbol(), "x");
+        // The pointer marks the selected chunk row, here the second one.
+        assert_eq!(buf[(X, chunks_y)].symbol(), " ");
+        assert_eq!(buf[(X, chunks_y + 1)].symbol(), ">");
+        // The folder-only rows have no place in the text variant.
+        let text = (y0..chunks_y + 4)
+            .flat_map(|y| (X..X + 40).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect::<String>();
+        assert!(!text.contains("hidden"));
+        assert!(!text.contains("orphan"));
     }
 }

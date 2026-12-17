@@ -732,6 +732,15 @@ const KEYMAP: &[KeyBinding] = &[
         cmd: Cmd::OpenSessionInfo,
         help: Some(("I", "info")),
     },
+    // The filter panel opens on a text tab as well, listing the chunk
+    // groups instead of the folder statuses.
+    KeyBinding {
+        key: KeyCode::Char('f'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::OpenFilterPanel,
+        help: Some(("f", "filter")),
+    },
     // The chunk toggles mirror the dir scope's status digits: one digit per
     // row group of the text view, `F` restoring every group.
     KeyBinding {
@@ -1441,10 +1450,16 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             if let Some(dir) = session.dir() {
                 draft.statuses = dir.display.show_statuses;
                 draft.show_hidden = dir.display.show_hidden;
-            }
-            if let Some(filter) = &session.ui.name_filter {
-                draft.pattern = filter.pattern.clone();
-                draft.cursor = filter.pattern.chars().count();
+                if let Some(filter) = &session.ui.name_filter {
+                    draft.pattern = filter.pattern.clone();
+                    draft.cursor = filter.pattern.chars().count();
+                }
+            } else if let Some(text) = session.text() {
+                // The text variant has no name pattern — a pattern over
+                // diff rows has no meaning — so the checkbox list owns the
+                // keys from the start.
+                draft.chunks = text.show_chunks;
+                draft.focus = FilterFocus::Statuses;
             }
             session.ui.mode = SessionMode::FilterPanel {
                 draft: Box::new(draft),
@@ -1930,10 +1945,15 @@ pub fn dialog_choice(
 /// focus, and while the checkbox list has focus the panel itself owns
 /// `Space` (toggle the selected row) and `Up`/`Down`/`j`/`k` (move the row
 /// cursor).
+///
+/// On a text session the panel is the text variant: the checkbox list is
+/// the only section, so `Tab` keeps it focused and the row cursor walks the
+/// chunk rows ([`FilterRow::TEXT_ROWS`]).
 fn handle_filter_panel_key(
     session: &mut SessionView,
     key: KeyEvent,
 ) -> Option<SessionAction> {
+    let text = session.content.is_text();
     let focus = match &session.ui.mode {
         SessionMode::FilterPanel { draft } => draft.focus,
         _ => return None,
@@ -1948,7 +1968,7 @@ fn handle_filter_panel_key(
                 if let SessionMode::FilterPanel { draft } =
                     &mut session.ui.mode
                 {
-                    draft.focus = next_filter_focus(draft.focus);
+                    draft.focus = next_filter_focus(draft.focus, text);
                 }
                 SessionAction::None
             }
@@ -1959,7 +1979,7 @@ fn handle_filter_panel_key(
                     && let SessionMode::FilterPanel { draft } =
                         &mut session.ui.mode
                 {
-                    draft.toggle_row(FilterRow::ALL[draft.selected]);
+                    draft.toggle_row(FilterRow::rows(text)[draft.selected]);
                     draft.error = None;
                 }
                 SessionAction::None
@@ -1986,7 +2006,7 @@ fn handle_filter_panel_key(
     if focus == FilterFocus::Statuses
         && let SessionMode::FilterPanel { draft } = &mut session.ui.mode
     {
-        draft.move_cursor(delta);
+        draft.move_cursor(delta, FilterRow::rows(text).len());
         return Some(SessionAction::None);
     }
     None
@@ -2166,13 +2186,17 @@ fn handle_report_key(
 /// Apply the filter panel draft to the session and close the panel.
 ///
 /// An invalid regex keeps the panel open and surfaces the compiler
-/// message in the draft instead of silently dropping the filter.
+/// message in the draft instead of silently dropping the filter. On a text
+/// session the draft carries only the chunk mask: the pattern section is
+/// absent there, so nothing is compiled and the mask lands on the text
+/// view instead of the folder display filters.
 fn apply_filter_draft(session: &mut SessionView) -> SessionAction {
-    let (compiled, statuses, show_hidden) = match &session.ui.mode {
+    let text = session.content.is_text();
+    let (compiled, statuses, show_hidden, chunks) = match &session.ui.mode {
         SessionMode::FilterPanel { draft } => {
-            let compiled = (!draft.pattern.is_empty())
+            let compiled = (!text && !draft.pattern.is_empty())
                 .then(|| NamePattern::new(&draft.pattern));
-            (compiled, draft.statuses, draft.show_hidden)
+            (compiled, draft.statuses, draft.show_hidden, draft.chunks)
         }
         _ => return SessionAction::None,
     };
@@ -2186,12 +2210,17 @@ fn apply_filter_draft(session: &mut SessionView) -> SessionAction {
         }
         None => None,
     };
+    session.ui.mode = SessionMode::Normal;
+    if text {
+        // Snaps the text cursor back onto the new display list.
+        session.set_chunk_filters(chunks);
+        return SessionAction::None;
+    }
     session.ui.name_filter = name_filter;
     if let Some(dir) = session.dir_mut() {
         dir.display.show_statuses = statuses;
         dir.display.show_hidden = show_hidden;
     }
-    session.ui.mode = SessionMode::Normal;
     session.set_cursor(Some(0));
     SessionAction::None
 }
@@ -2281,7 +2310,13 @@ fn generate_report_action(session: &mut SessionView) -> SessionAction {
 }
 
 /// Move the filter panel focus to the next section.
-fn next_filter_focus(focus: FilterFocus) -> FilterFocus {
+///
+/// The text variant has no pattern section, so its checkbox list is the
+/// only section and keeps the focus.
+fn next_filter_focus(focus: FilterFocus, text: bool) -> FilterFocus {
+    if text {
+        return FilterFocus::Statuses;
+    }
     match focus {
         FilterFocus::Pattern => FilterFocus::Statuses,
         FilterFocus::Statuses => FilterFocus::Pattern,
@@ -3119,9 +3154,11 @@ mod tests {
         assert_eq!(press(&mut session, KeyCode::Char('e')), None);
         assert_eq!(press(&mut session, KeyCode::Char('m')), None);
         assert_eq!(press(&mut session, KeyCode::Char('M')), None);
-        // Dir-only keys are unbound in a text session.
+        // Dir-only keys are unbound in a text session (`1` toggles hidden
+        // entries, which a text view has none of; `f` opens the panel on
+        // both views).
         let mut session = text_session();
-        assert_eq!(press(&mut session, KeyCode::Char('f')), None);
+        assert_eq!(press(&mut session, KeyCode::Char('1')), None);
     }
 
     #[test]
@@ -3765,10 +3802,11 @@ mod tests {
         for label in ["j/k", "g/G", "n/N", "Ctrl+W", "Tab", "q"] {
             assert!(text.contains(label), "missing `{label}` in `{text}`");
         }
-        // Dir-only labels must not appear in the text help bar. (The
-        // global `Esc f` accel now reads "file menu", so no menu label
-        // mentions the dir-only filter or hidden commands either.)
-        assert!(!text.contains("filter"));
+        // The filter panel opens on both views, so its hint belongs in the
+        // text help bar too, while the dir-only hidden toggle stays out. (The
+        // global `Esc f` accel reads "file menu", so no menu label mentions
+        // the hidden command either.)
+        assert!(text.contains("filter"), "missing `filter` in `{text}`");
         assert!(!text.contains("hidden"));
     }
 
@@ -3959,6 +3997,53 @@ mod tests {
             DirEntryStatus::all() - DirEntryStatus::EQUAL
         );
         assert!(!session.dir().unwrap().shows_hidden());
+    }
+
+    #[test]
+    fn filter_panel_opens_on_a_text_session_with_the_chunk_rows() {
+        // `f` opens the panel on a text tab too.
+        assert_eq!(
+            lookup(KeyScope::TextNormal, key(KeyCode::Char('f'))),
+            Some(Cmd::OpenFilterPanel)
+        );
+        let mut session = text_session_with_every_chunk();
+        press(&mut session, KeyCode::Char('2'));
+        let model_rows = session.text().unwrap().merged_rows.len();
+
+        assert_eq!(
+            press(&mut session, KeyCode::Char('f')),
+            Some(SessionAction::None)
+        );
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            panic!("expected FilterPanel mode");
+        };
+        // The draft mirrors the session's chunk mask and starts out on the
+        // checkbox list: the text variant has no pattern section.
+        assert_eq!(draft.chunks, ChunkStatus::ALL - ChunkStatus::EQUAL);
+        assert_eq!(draft.focus, FilterFocus::Statuses);
+        assert!(draft.pattern.is_empty());
+
+        // `Tab` keeps the only section focused, `j` wraps over the four
+        // chunk rows.
+        press(&mut session, KeyCode::Tab);
+        assert_eq!(selected_row(&session), 0);
+        press(&mut session, KeyCode::Char('j'));
+        assert_eq!(selected_row(&session), 1);
+        press(&mut session, KeyCode::Char('j'));
+        press(&mut session, KeyCode::Char('j'));
+        press(&mut session, KeyCode::Char('j'));
+        assert_eq!(selected_row(&session), 0);
+
+        // `Space` toggles the "identical lines" row, `Enter` applies.
+        press(&mut session, KeyCode::Char(' '));
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+        assert_eq!(session.text().unwrap().show_chunks, ChunkStatus::ALL);
+        // Applying stays display-only: the model keeps every row.
+        assert_eq!(session.text().unwrap().merged_rows.len(), model_rows);
     }
 
     /// The selected checkbox row of the open filter panel draft.
