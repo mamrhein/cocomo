@@ -1456,7 +1456,7 @@ impl NodeFileSystem for SftpFs {
 
         let mut child_names = Vec::new();
         for (name, meta) in entries {
-            child_names.push(name.clone());
+            child_names.push(name.clone().into());
 
             let entry_path = dir_path.join(&name);
             let node = self

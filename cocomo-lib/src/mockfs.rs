@@ -971,8 +971,8 @@ impl NodeFileSystem for MockFs {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            child_names.push(name.clone());
             let name_os = OsString::from(&name);
+            child_names.push(name_os.clone());
             let child = match node {
                 MockNode::Dir => Node::directory(
                     name_os,

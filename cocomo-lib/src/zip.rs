@@ -688,7 +688,7 @@ impl NodeFileSystem for ZipFs {
             let Some(child_info) = self.tree.get(child_key) else {
                 continue;
             };
-            child_names.push(child_info.name.clone());
+            child_names.push(child_info.name.clone().into());
             let child_node =
                 Self::build_node(child_key, child_info, Some(*dir_id.get()));
             self.cache_node(child_node);

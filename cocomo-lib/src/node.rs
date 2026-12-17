@@ -113,7 +113,7 @@ pub enum NodeKind {
     Directory {
         /// Child entry names. `None` if not yet resolved.
         #[allow(dead_code)]
-        children: Option<Vec<String>>,
+        children: Option<Vec<OsString>>,
     },
     /// A regular file.
     File,
@@ -144,7 +144,7 @@ impl NodeKind {
 
     /// Return the child names if this is a resolved directory.
     #[allow(dead_code)]
-    pub fn children(&self) -> Option<&[String]> {
+    pub fn children(&self) -> Option<&[OsString]> {
         match self {
             NodeKind::Directory { children: Some(c) } => Some(c.as_slice()),
             _ => None,
@@ -320,7 +320,7 @@ impl Node {
 
     /// Set the child names for a directory node. Does nothing if this is not
     /// a directory.
-    pub(crate) fn set_children(&mut self, children: Vec<String>) {
+    pub(crate) fn set_children(&mut self, children: Vec<OsString>) {
         if let NodeKind::Directory { children: c } = &mut self.kind {
             *c = Some(children);
         }

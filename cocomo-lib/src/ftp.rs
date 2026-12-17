@@ -1027,7 +1027,7 @@ impl NodeFileSystem for FtpFs {
 
         let mut child_names = Vec::new();
         for (name, size, modified, is_dir) in entries {
-            child_names.push(name.clone());
+            child_names.push(name.clone().into());
 
             let entry_path = dir_path.join(&name);
             let node = self.build_node(

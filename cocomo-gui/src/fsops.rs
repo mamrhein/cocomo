@@ -18,7 +18,12 @@
 //! modification time, exchanging across providers) is rejected with a
 //! clear message rather than silently doing nothing.
 
-use std::{ffi::OsStr, fs::Metadata, path::Path, time::SystemTime};
+use std::{
+    ffi::{OsStr, OsString},
+    fs::Metadata,
+    path::Path,
+    time::SystemTime,
+};
 
 use cocomo_lib::{
     CopyOptions, DirId, Endpoint, FsError, NodeFileSystem, NodeId, NodeKind,
@@ -282,7 +287,7 @@ async fn pull_node(
     }
     let dir = DirId::new(*id.get());
     fs.read_dir_node(dir).await.map_err(|e| e.to_string())?;
-    let names: Vec<String> = fs
+    let names: Vec<OsString> = fs
         .get_node(id)
         .map_err(|e| e.to_string())?
         .kind()

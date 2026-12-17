@@ -12,10 +12,11 @@
 
 use std::{
     collections::HashMap,
+    env,
     ffi::{OsStr, OsString},
     fs, io,
     ops::Range,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
         Arc,
@@ -476,6 +477,26 @@ impl LocalFs {
         self.path_to_id.read().get(path).copied()
     }
 
+    /// Turn `path` into the cache key for it.
+    ///
+    /// A relative path is anchored at the working directory and `.` and
+    /// `..` components are collapsed, so that the same file addressed
+    /// relatively and absolutely maps to a single cache entry. Symlinks are
+    /// deliberately left unresolved: resolving them would turn a link into
+    /// its target and break symlink detection in [`Self::build_node`].
+    fn normalize_path(&self, path: &Path) -> Result<PathBuf> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            env::current_dir()
+                .map_err(|e| {
+                    wrap(e, FsOperation::Resolve, path.to_path_buf())
+                })?
+                .join(path)
+        };
+        Ok(lex_normalize(&abs))
+    }
+
     /// Resolve the parent directory ID for a node path, if a parent exists.
     fn resolve_parent_id(&self, path: &Path) -> Option<u64> {
         path.parent().and_then(|p| self.lookup_path(p))
@@ -530,6 +551,32 @@ impl LocalFs {
             permissions: UserPermissions::empty(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization
+// ---------------------------------------------------------------------------
+
+/// Collapse `.` and `..` components of an absolute path lexically.
+///
+/// Unlike `canonicalize`, this never touches the filesystem, so symbolic
+/// links survive and a not yet existing path can be normalized too. A
+/// `..` above the root has nothing to pop and is kept as-is.
+fn lex_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    // Nothing to pop above a root or a verbatim prefix.
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -896,22 +943,26 @@ impl NodeFileSystem for LocalFs {
     }
 
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
-        // Normalize the path to absolute without resolving symlinks.
-        // (canonicalize resolves symlinks, which breaks symlink detection.)
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            fs_err::canonicalize(path).map_err(|e| {
-                wrap(e, FsOperation::Resolve, path.to_path_buf())
-            })?
-        };
+        let abs = self.normalize_path(path)?;
 
-        // Check cache first.
+        // Check cache first. The cached entry is re-statted so a change
+        // made outside of this provider does not leave a stale size or
+        // mtime behind, and a path that has vanished is reported instead
+        // of resolving to a node that no longer exists.
         if let Some(id) = self.lookup_path(&abs) {
             let node = self.nodes.read().get(&id).cloned();
             return match node {
                 Some(n) if n.is_deleted() => Err(FsError::StaleNode),
-                Some(_) => Ok(NodeId::new(id)),
+                Some(_) => match fs_err::symlink_metadata(&abs) {
+                    Ok(meta) => {
+                        self.refresh_cached_metadata(id, &meta);
+                        Ok(NodeId::new(id))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        Err(FsError::not_found(abs))
+                    }
+                    Err(e) => Err(wrap(e, FsOperation::Resolve, abs.clone())),
+                },
                 None => Err(FsError::not_found(abs)),
             };
         }
@@ -1024,7 +1075,7 @@ impl NodeFileSystem for LocalFs {
                 continue;
             }
 
-            child_names.push(name.to_string_lossy().into_owned());
+            child_names.push(name.to_os_string());
 
             // Stat the entry.
             let meta = fs_err::symlink_metadata(&entry_path).map_err(|e| {
@@ -1254,14 +1305,30 @@ impl WritableFileSystem for LocalFs {
                 .map_err(|e| wrap(e, FsOperation::Remove, path.clone()))?;
         }
 
-        // Clean up cache entries for this path and its children.
+        // Clean up cache entries for this path and its descendants. The
+        // check is component-aware: `/a/foobar` merely shares a textual
+        // prefix with `/a/foo` and must survive its deletion. Affected node
+        // IDs are tombstoned, so a handle to a removed descendant reports
+        // `StaleNode` instead of resolving to whatever occupies its path.
         {
-            let mut ptid = self.path_to_id.write();
-            let prefix = path.to_string_lossy().to_string();
-            ptid.retain(|p, _| {
-                let pstr = p.to_string_lossy();
-                !pstr.starts_with(&prefix)
-            });
+            let victims: Vec<u64> = {
+                let ptid = self.path_to_id.read();
+                ptid.iter()
+                    .filter(|(p, _)| *p == &path || p.starts_with(&path))
+                    .map(|(_, &id)| id)
+                    .collect()
+            };
+            {
+                let mut nodes = self.nodes.write();
+                for victim in &victims {
+                    if let Some(arc) = nodes.get_mut(victim) {
+                        Arc::make_mut(arc).set_deleted();
+                    }
+                }
+            }
+            self.path_to_id
+                .write()
+                .retain(|p, _| !(p == &path || p.starts_with(&path)));
         }
 
         Ok(())
@@ -1694,6 +1761,29 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         env::temp_dir().join(format!("cocomo_test_{}", process::id()))
+    }
+
+    /// Express `target` relative to `base` using `..` components.
+    ///
+    /// Both paths must be absolute and already free of symlinks, as the
+    /// working directory and `env::temp_dir()` are on the platforms the
+    /// tests run on.
+    fn relative_to(base: &Path, target: &Path) -> PathBuf {
+        let base_parts: Vec<_> = base.components().collect();
+        let target_parts: Vec<_> = target.components().collect();
+        let common = base_parts
+            .iter()
+            .zip(target_parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in common..base_parts.len() {
+            rel.push("..");
+        }
+        for part in &target_parts[common..] {
+            rel.push(part.as_os_str());
+        }
+        rel
     }
 
     #[tokio::test]
@@ -2262,8 +2352,8 @@ mod tests {
         let node = fs.get_node(did).unwrap();
         let children = node.kind().children().unwrap();
         assert_eq!(children.len(), 2);
-        assert!(children.contains(&"a.txt".to_string()));
-        assert!(children.contains(&"b.txt".to_string()));
+        assert!(children.contains(&OsString::from("a.txt")));
+        assert!(children.contains(&OsString::from("b.txt")));
 
         // Children are also cached as individual nodes.
         let a_id = fs.resolve_path(&base.join("a.txt")).await.unwrap();
@@ -2801,6 +2891,138 @@ mod tests {
         // The old ID is stale, the new ID works.
         assert!(matches!(fs.get_node(id1), Err(FsError::StaleNode)));
         assert!(fs.get_node(id2).is_ok());
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn remove_all_keeps_sibling_with_shared_name_prefix() {
+        let base = temp_dir().join("node_remove_all_prefix");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(base.join("foo/bar")).unwrap();
+        fs_err::write(base.join("foo/bar/inner.txt"), "inner").unwrap();
+        fs_err::write(base.join("foobar.txt"), "sibling").unwrap();
+
+        let fs = LocalFs::new("node_test");
+        let victim_id = fs.resolve_path(&base.join("foo")).await.unwrap();
+        let inner_id = fs
+            .resolve_path(&base.join("foo/bar/inner.txt"))
+            .await
+            .unwrap();
+        let sibling_id =
+            fs.resolve_path(&base.join("foobar.txt")).await.unwrap();
+
+        fs.remove_all_node(victim_id).await.unwrap();
+
+        // The sibling shares a textual prefix but is not a descendant, so
+        // it must keep its node and its path mapping.
+        let sibling = fs.get_node(sibling_id).unwrap();
+        assert!(sibling.kind().is_file());
+        assert_eq!(
+            fs.resolve_path(&base.join("foobar.txt")).await.unwrap(),
+            sibling_id
+        );
+
+        // The victim and its descendants are gone from the cache.
+        assert!(matches!(fs.get_node(victim_id), Err(FsError::StaleNode)));
+        assert!(matches!(fs.get_node(inner_id), Err(FsError::StaleNode)));
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn relative_and_absolute_paths_resolve_to_same_node() {
+        // A path expressed relative to the working directory and the
+        // equivalent absolute path must describe one node, otherwise the
+        // very same file occupies two cache entries.
+        let base = temp_dir().join("node_rel_abs");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let file_path = base.join("same.txt");
+        fs_err::write(&file_path, "same").unwrap();
+
+        let fs = LocalFs::new("node_test");
+        let abs_id = fs.resolve_path(&file_path).await.unwrap();
+        let rel = relative_to(&env::current_dir().unwrap(), &file_path);
+        let rel_id = fs.resolve_path(&rel).await.unwrap();
+        assert_eq!(abs_id, rel_id);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_path_does_not_resolve_symlink_component() {
+        // Normalizing a relative path must not canonicalize it: the final
+        // component stays the link itself, so a link addressed relatively
+        // is classified the same as one addressed absolutely.
+        let base = temp_dir().join("node_rel_link");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let target = base.join("target.txt");
+        let link = base.join("link.txt");
+        fs_err::write(&target, "t").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let fs = LocalFs::new("node_test");
+        let rel = relative_to(&env::current_dir().unwrap(), &link);
+        let rel_id = fs.resolve_path(&rel).await.unwrap();
+        let abs_id = fs.resolve_path(&link).await.unwrap();
+        assert_eq!(rel_id, abs_id);
+        assert!(fs.get_node(rel_id).unwrap().kind().is_symlink());
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    // APFS rejects filenames that are not valid UTF-8, so the round-trip
+    // can only be exercised on platforms that allow raw bytes in names.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn non_utf8_child_name_round_trips() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = temp_dir().join("node_non_utf8");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        // A lone 0xFF byte is invalid UTF-8 but a legal Unix filename byte.
+        let raw_name = OsStr::from_bytes(b"bad\xffname.txt");
+        fs_err::write(base.join(raw_name), "data").unwrap();
+
+        let fs = LocalFs::new("node_test");
+        let did = fs.resolve_path(&base).await.unwrap();
+        fs.read_dir_node(DirId::new(*did.get())).await.unwrap();
+
+        let dir_node = fs.get_node(did).unwrap();
+        let children = dir_node.kind().children().unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(OsStr::new(&children[0]), raw_name);
+
+        // The listed name addresses the same node as the original path.
+        let child_id = fs.resolve_path(&base.join(raw_name)).await.unwrap();
+        let child = fs.get_node(child_id).unwrap();
+        assert_eq!(OsStr::new(child.name()), raw_name);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn resolve_path_refreshes_metadata_after_external_change() {
+        let base = temp_dir().join("node_external_change");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let file_path = base.join("grew.txt");
+        fs_err::write(&file_path, "a").unwrap();
+
+        let fs = LocalFs::new("node_test");
+        let id = fs.resolve_path(&file_path).await.unwrap();
+        assert_eq!(fs.node_metadata(id).unwrap().size, 1);
+
+        // A write that bypasses the provider must not leave a stale size
+        // and mtime in the cached node.
+        fs_err::write(&file_path, "0123456789").unwrap();
+        let id2 = fs.resolve_path(&file_path).await.unwrap();
+        assert_eq!(id, id2);
+        assert_eq!(fs.node_metadata(id2).unwrap().size, 10);
 
         fs_err::remove_dir_all(&base).ok();
     }
