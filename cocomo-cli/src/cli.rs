@@ -155,8 +155,8 @@ pub struct DirCompareArgs {
 ///
 /// The operation flags form a required, non-multiple argument group: an
 /// operation has to be named explicitly and two of them are a usage
-/// error. Neither case may fall back to a hard-coded default, since a
-/// mirror operation deletes files (issue #120).
+/// error. Neither case may fall back to a hard-coded default, since
+/// every operation deletes or overwrites files (issue #120).
 #[derive(Parser)]
 #[command(group(
     clap::ArgGroup::new("operation")
@@ -199,10 +199,11 @@ pub struct DirSyncArgs {
     /// Plan transfers without executing them.
     #[arg(short = 'n', long, default_value_t = false)]
     pub(crate) dry_run: bool,
-    /// Confirm a destructive operation (mirroring and orphan deletion).
+    /// Confirm the operation, which deletes or overwrites files.
     ///
-    /// Required unless `--dry-run` plans the operation instead of
-    /// executing it.
+    /// Without it the plan is printed and the terminal asked for
+    /// confirmation; a run without a terminal must pass `--yes` or
+    /// `--dry-run`.
     #[arg(short = 'y', long, default_value_t = false)]
     pub(crate) yes: bool,
     /// Compare file contents. If absent, uses size/mtime only.

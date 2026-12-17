@@ -187,9 +187,23 @@ mod dir_sync {
     }
 
     #[test]
-    fn destructive_operation_without_yes_fails() {
+    fn operation_without_yes_needs_a_terminal() {
+        // Without a terminal to ask on, an executing sync is refused
+        // rather than silently destructive.
+        let dir = tempfile::TempDir::with_prefix("cocomo_iface").unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("a.txt"), "a\n").unwrap();
         cmd()
-            .args(["dir", "sync", "--mirror-left", "/tmp/left", "/tmp/right"])
+            .args([
+                "dir",
+                "sync",
+                "--mirror-left",
+                left.to_str().unwrap(),
+                right.to_str().unwrap(),
+            ])
             .assert()
             .code(2)
             .stderr(predicate::str::contains("error:"))
@@ -197,7 +211,7 @@ mod dir_sync {
     }
 
     #[test]
-    fn destructive_operation_in_dry_run_needs_no_yes() {
+    fn operation_in_dry_run_needs_no_yes() {
         cmd()
             .args([
                 "dir",

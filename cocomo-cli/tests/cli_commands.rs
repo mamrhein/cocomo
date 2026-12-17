@@ -1063,6 +1063,36 @@ mod dir_sync {
     }
 
     #[test]
+    fn overwrite_operation_without_yes_changes_nothing() {
+        // Copy and update operations keep every entry but overwrite a
+        // differing file, so they need the confirmation as well.
+        for flag in [
+            "--update-newer",
+            "--update-both",
+            "--copy-left",
+            "--copy-right",
+            "--copy-newer",
+        ] {
+            let dir = create_test_dirs();
+            cmd()
+                .args(["dir", "sync", flag])
+                .args([
+                    dir.path().join("left").to_str().unwrap(),
+                    dir.path().join("right").to_str().unwrap(),
+                ])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("--yes"));
+            assert_eq!(
+                fs::read_to_string(dir.path().join("right").join("diff.txt"))
+                    .unwrap(),
+                "changed\n",
+                "{flag} overwrote the target without --yes"
+            );
+        }
+    }
+
+    #[test]
     fn destructive_operation_with_yes_executes() {
         let dir = create_test_dirs();
         cmd()

@@ -18,16 +18,21 @@ mod summary;
 #[cfg(test)]
 mod test_helpers;
 
+use std::{
+    io::{IsTerminal, Write},
+    path::Path,
+};
+
 use cocomo_lib::{
-    CopyOptions,
+    CopyOptions, WritableFileSystem,
     compare::{
         CompareConfig, compare_directories_node, compare_directories_pair_node,
     },
     error::{FsOperation, wrap},
     report::{ReportConfig, ReportFormat, generate_report},
     sync::{
-        SyncOperation, SyncRules, plan_sync, plan_sync_pair, sync_directories,
-        sync_directories_pair,
+        SyncOperation, SyncResult, SyncRules, plan_sync, plan_sync_pair,
+        sync_directories, sync_directories_pair,
     },
     transfer::FsPair,
 };
@@ -192,14 +197,72 @@ fn sync_operation(args: &DirSyncArgs) -> Result<SyncOperation, CliError> {
         })
 }
 
-/// Whether an operation irreversibly removes entries from either side.
-fn is_destructive(operation: SyncOperation) -> bool {
-    matches!(
-        operation,
-        SyncOperation::MirrorLeft
-            | SyncOperation::MirrorRight
-            | SyncOperation::DeleteOrphans
-    )
+/// Plan or execute a sync, depending on `rules.dry_run`.
+async fn run_sync<N>(
+    pair: &EndpointPair<N>,
+    left: &Path,
+    right: &Path,
+    rules: &SyncRules,
+) -> Result<SyncResult, CliError>
+where
+    N: WritableFileSystem<Nid = u64>,
+{
+    Ok(match pair {
+        EndpointPair::Shared(fs) => {
+            if rules.dry_run {
+                plan_sync(&**fs, left, right, rules)
+                    .await
+                    .map_err(fs_error_to_cli)?
+            } else {
+                sync_directories(&**fs, left, right, rules)
+                    .await
+                    .map_err(fs_error_to_cli)?
+            }
+        }
+        EndpointPair::Separate(left_fs, right_fs) => {
+            let fs_pair = FsPair::Separate(&**left_fs, &**right_fs);
+            if rules.dry_run {
+                plan_sync_pair(fs_pair, left, right, rules)
+                    .await
+                    .map_err(fs_error_to_cli)?
+            } else {
+                sync_directories_pair(fs_pair, left, right, rules)
+                    .await
+                    .map_err(fs_error_to_cli)?
+            }
+        }
+    })
+}
+
+/// Ask the user to confirm an executing sync on the terminal.
+///
+/// Scripts and piped runs have no terminal to answer on; they must opt
+/// in with `--yes` instead of silently approving whatever is on stdin.
+fn confirm(
+    operation: SyncOperation,
+    transfers: usize,
+) -> Result<bool, CliError> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(CliError::Usage(format!(
+            "`{}` deletes or overwrites files; confirm with --yes or preview \
+             with --dry-run (no terminal to ask on)",
+            operation.label()
+        )));
+    }
+    let plural = if transfers == 1 { "" } else { "s" };
+    print!("Proceed with {transfers} transfer{plural}? [y/N] ");
+    std::io::stdout().flush().map_err(|e| {
+        CliError::Usage(format!("cannot write to the terminal: {e}"))
+    })?;
+    let mut answer = String::new();
+    stdin.read_line(&mut answer).map_err(|e| {
+        CliError::Usage(format!("cannot read from the terminal: {e}"))
+    })?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 pub(crate) async fn dir_sync<R: EndpointResolver>(
@@ -207,15 +270,9 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
     resolver: &R,
 ) -> Result<DiffResult, CliError> {
     // Validate the operation before touching any endpoint: a missing or
-    // ambiguous operation, or an unconfirmed destructive one, is a usage
-    // error and must not even resolve the endpoints (issue #120).
+    // ambiguous operation is a usage error and must not even resolve the
+    // endpoints (issue #120).
     let operation = sync_operation(args)?;
-    if is_destructive(operation) && !args.dry_run && !args.yes {
-        return Err(CliError::Usage(format!(
-            "`{}` deletes files; confirm with --yes or preview with --dry-run",
-            operation.label()
-        )));
-    }
 
     let (pair, left, right) = resolve_endpoint_pair(
         resolver,
@@ -224,9 +281,14 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
         args.profile.as_deref(),
     )?;
 
-    let rules = SyncRules {
+    // Every operation destroys data on one side: the mirroring operations
+    // and `--delete-orphans` remove entries, the copy and update
+    // operations overwrite a differing or older file. Without `--yes` the
+    // plan is therefore computed first and shown for confirmation.
+    let needs_confirmation = !args.dry_run && !args.yes;
+    let mut rules = SyncRules {
         operation,
-        dry_run: args.dry_run,
+        dry_run: args.dry_run || needs_confirmation,
         compare_content: args.compare_files,
         // A CLI Follow links flag is out of scope; plan with links
         // preserved as before.
@@ -234,31 +296,7 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
         copy_options: CopyOptions::default(),
     };
 
-    let result = match pair {
-        EndpointPair::Shared(fs) => {
-            if args.dry_run {
-                plan_sync(&*fs, &left, &right, &rules)
-                    .await
-                    .map_err(fs_error_to_cli)?
-            } else {
-                sync_directories(&*fs, &left, &right, &rules)
-                    .await
-                    .map_err(fs_error_to_cli)?
-            }
-        }
-        EndpointPair::Separate(left_fs, right_fs) => {
-            let pair = FsPair::Separate(&*left_fs, &*right_fs);
-            if args.dry_run {
-                plan_sync_pair(pair, &left, &right, &rules)
-                    .await
-                    .map_err(fs_error_to_cli)?
-            } else {
-                sync_directories_pair(pair, &left, &right, &rules)
-                    .await
-                    .map_err(fs_error_to_cli)?
-            }
-        }
-    };
+    let mut result = run_sync(&pair, &left, &right, &rules).await?;
 
     // Surface non-fatal scan errors before reporting the plan, which may
     // be incomplete.
@@ -303,6 +341,23 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
 
     for item in &result.planned {
         println!("  {} {}", item.action.label(), item.rel_path);
+    }
+
+    if needs_confirmation {
+        if !confirm(operation, result.planned.len())? {
+            println!("Aborted. Nothing was changed.");
+            return Ok(DiffResult::HasDiffs);
+        }
+        // The plan above was only computed; execute it now that the user
+        // agreed. Re-scan so the transfer reflects the current trees.
+        rules.dry_run = false;
+        result = run_sync(&pair, &left, &right, &rules).await?;
+        if !result.errors.is_empty() {
+            for err in &result.errors {
+                eprintln!("error: {err}");
+            }
+            return Err(CliError::FsErrors(result.errors));
+        }
     }
 
     // Print transfer results if executed.
