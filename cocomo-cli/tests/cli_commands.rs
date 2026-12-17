@@ -1680,6 +1680,68 @@ mod snapshot_list {
             .success()
             .stdout(predicate::str::contains("No snapshots found"));
     }
+
+    #[test]
+    fn missing_directory_fails() {
+        cmd()
+            .args(["snapshot", "list", "/definitely/not/here"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("error:"));
+    }
+
+    #[test]
+    fn non_snapshot_files_are_ignored() {
+        let dir = TempDir::with_prefix("cocomo_list").unwrap();
+        // A file that is not a snapshot must not be reported as broken.
+        fs::write(dir.path().join("notes.txt"), "not a snapshot").unwrap();
+
+        cmd()
+            .args(["snapshot", "list", dir.path().to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No snapshots found"));
+    }
+
+    #[test]
+    fn unloadable_snapshot_is_reported() {
+        let dir = TempDir::with_prefix("cocomo_list").unwrap();
+        fs::write(dir.path().join("broken.snap"), "not a snapshot").unwrap();
+
+        // A `.snap` file that cannot be loaded used to be skipped silently,
+        // which made a corrupt snapshot store look empty.
+        cmd()
+            .args(["snapshot", "list", dir.path().to_str().unwrap()])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("broken.snap"));
+    }
+
+    #[test]
+    fn valid_snapshot_listed_beside_broken_one() {
+        let dir = TempDir::with_prefix("cocomo_list").unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.txt"), "a\n").unwrap();
+        cmd()
+            .args([
+                "snapshot",
+                "capture",
+                src.to_str().unwrap(),
+                dir.path().join("good.snap").to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        fs::write(dir.path().join("broken.snap"), "not a snapshot").unwrap();
+
+        // The loadable snapshot is still listed, the broken one is reported.
+        cmd()
+            .args(["snapshot", "list", dir.path().to_str().unwrap()])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("good.snap"))
+            .stderr(predicate::str::contains("broken.snap"));
+    }
 }
 
 // ---------------------------------------------------------------------------

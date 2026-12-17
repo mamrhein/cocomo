@@ -7,10 +7,10 @@
 // $Source$
 // $Revision$
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cocomo_lib::{
-    error::{FsOperation, wrap},
+    error::{FsError, FsOperation, wrap},
     snapshot::{
         Snapshot, SnapshotEntry, SnapshotEntryStatus, capture_snapshot_node,
     },
@@ -81,39 +81,95 @@ pub(crate) async fn snapshot_list(
         .await
         .map_err(|e| wrap(e, FsOperation::ReadDir, args.directory.clone()))?;
 
+    // Files that could not be listed or loaded are collected instead of
+    // skipped: a snapshot store with a corrupt file must not look empty,
+    // and an aborted walk must not look complete.
     let mut snapshots = Vec::new();
+    let mut errors: Vec<FsError> = Vec::new();
     let mut reader = entries;
-    while let Ok(Some(entry)) = reader.next_entry().await {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("snap")
-            && let Ok(snap) = Snapshot::load_from_file(&path).await
-        {
-            snapshots.push((path, snap));
+    loop {
+        match reader.next_entry().await {
+            Ok(Some(entry)) => {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("snap") {
+                    match Snapshot::load_from_file(&path).await {
+                        Ok(snap) => snapshots.push((path, snap)),
+                        Err(e) => {
+                            errors.push(snapshot_error(&e, &path));
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                // A failed `next_entry` repeats, so record it once and stop
+                // rather than spinning on the same error.
+                errors.push(wrap(
+                    e,
+                    FsOperation::ReadDir,
+                    args.directory.clone(),
+                ));
+                break;
+            }
         }
     }
 
     if snapshots.is_empty() {
         println!("No snapshots found in {}.", args.directory.display());
+    } else {
+        snapshots.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
+
+        println!("{:<40} {:>12}  {:>20}", "File", "Entries", "Created");
+        println!(
+            "{:<40} {:>12}  {:>20}",
+            "----------------------------------------",
+            "------------",
+            "--------------------",
+        );
+
+        for (path, snap) in &snapshots {
+            let file_name =
+                path.file_name().unwrap_or_default().to_string_lossy();
+            let created = snap.created_at.format("%Y-%m-%d %H:%M:%S");
+            println!(
+                "{:<40} {:>12}  {}",
+                file_name,
+                snap.entry_count(),
+                created,
+            );
+        }
+    }
+
+    if errors.is_empty() {
         return Ok(DiffResult::NoDiffs);
     }
 
-    snapshots.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
-
-    println!("{:<40} {:>12}  {:>20}", "File", "Entries", "Created");
-    println!(
-        "{:<40} {:>12}  {:>20}",
-        "----------------------------------------",
-        "------------",
-        "--------------------",
-    );
-
-    for (path, snap) in &snapshots {
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-        let created = snap.created_at.format("%Y-%m-%d %H:%M:%S");
-        println!("{:<40} {:>12}  {}", file_name, snap.entry_count(), created,);
+    // The list above is incomplete; report each failure and exit nonzero so
+    // a script cannot read the partial listing as the whole store.
+    for err in &errors {
+        eprintln!("error: {err}");
     }
+    Err(CliError::FsErrors(errors))
+}
 
-    Ok(DiffResult::NoDiffs)
+/// Attach `path` to a snapshot load error whose variant carries none, so
+/// the report names the file the user has to look at.
+///
+/// A parse failure is reported by the loader without a path; the file name
+/// is only known here, where the directory entry is being inspected.
+fn snapshot_error(err: &FsError, path: &Path) -> FsError {
+    match err {
+        FsError::Io {
+            operation,
+            path: err_path,
+            message,
+        } if err_path.as_os_str().is_empty() => FsError::Io {
+            operation: *operation,
+            path: path.to_path_buf(),
+            message: message.clone(),
+        },
+        other => other.clone(),
+    }
 }
 
 pub(crate) async fn snapshot_diff(

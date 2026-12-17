@@ -809,11 +809,18 @@ impl ProfileStore {
 
     /// Resolve all profiles into filesystem providers.
     ///
-    /// Returns a vector of (profile_id, provider) pairs. Profiles that
-    /// fail to resolve are skipped with their errors collected.
-    pub fn resolve_all(&self) -> ProfileResult<Vec<(String, Provider)>> {
+    /// Profiles that fail to resolve are not silently dropped: their errors
+    /// are returned alongside the resolved providers, so a frontend can
+    /// report which profiles were skipped and why.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProfileError`] if the store itself cannot be read or a
+    /// stored secret cannot be decrypted.
+    pub fn resolve_all(&self) -> ProfileResult<ResolvedProfiles> {
         let profiles = self.list_decrypted()?;
         let mut resolved = Vec::new();
+        let mut errors = Vec::new();
 
         for profile in profiles {
             match Provider::from_profile(&profile) {
@@ -821,14 +828,30 @@ impl ProfileStore {
                     resolved.push((profile.id.clone(), provider));
                 }
                 Err(e) => {
-                    // Skip profiles that can't be resolved.
-                    let _ = e;
+                    errors.push((profile.id.clone(), e));
                 }
             }
         }
 
-        Ok(resolved)
+        Ok(ResolvedProfiles {
+            providers: resolved,
+            errors,
+        })
     }
+}
+
+/// The outcome of [`ProfileStore::resolve_all`].
+///
+/// Partial success is the normal case: a store may legitimately hold
+/// profiles whose backend is not implemented yet. Splitting providers from
+/// errors keeps the skipped ones visible to the user instead of letting
+/// them disappear from a listing.
+#[derive(Debug)]
+pub struct ResolvedProfiles {
+    /// The profiles that resolved, as (profile_id, provider) pairs.
+    pub providers: Vec<(String, Provider)>,
+    /// The profiles that were skipped, with the reason for each.
+    pub errors: Vec<(String, ProviderError)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1777,7 +1800,10 @@ mod tests {
         store.add(local2).unwrap();
         store.add(ftp_profile).unwrap();
 
-        let resolved = store.resolve_all().unwrap();
+        let all = store.resolve_all().unwrap();
+        assert!(all.errors.is_empty());
+
+        let resolved = all.providers;
         assert_eq!(resolved.len(), 3);
 
         let ids: Vec<_> = resolved.iter().map(|(id, _)| id.as_str()).collect();
@@ -1789,11 +1815,42 @@ mod tests {
     }
 
     #[test]
+    fn resolve_all_reports_unresolvable_profiles() {
+        let (store, dir) = make_test_store();
+
+        store
+            .add(Profile::new("local-1", ProviderType::Local))
+            .unwrap();
+        // S3 has no backend yet, so the profile cannot resolve; it must be
+        // reported rather than dropped from the listing.
+        let mut s3 = Profile::new("my-s3", ProviderType::S3);
+        s3.set_setting("bucket".into(), "images".into());
+        store.add(s3).unwrap();
+
+        let all = store.resolve_all().unwrap();
+        let ids: Vec<_> =
+            all.providers.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["local-1"]);
+
+        assert_eq!(all.errors.len(), 1);
+        let (failed_id, error) = &all.errors[0];
+        assert_eq!(failed_id, "my-s3");
+        assert!(
+            matches!(error, ProviderError::Unimplemented { scheme } if scheme
+                == "s3"),
+            "unexpected error for a skipped profile: {error}"
+        );
+
+        cleanup(&dir);
+    }
+
+    #[test]
     fn resolve_all_empty_store() {
         let (store, dir) = make_test_store();
 
-        let resolved = store.resolve_all().unwrap();
-        assert!(resolved.is_empty());
+        let all = store.resolve_all().unwrap();
+        assert!(all.providers.is_empty());
+        assert!(all.errors.is_empty());
 
         cleanup(&dir);
     }
