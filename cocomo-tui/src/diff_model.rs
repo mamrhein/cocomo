@@ -16,17 +16,55 @@
 //! only bridge the session's `Option<TextDiff>` and its table selection to
 //! those methods, so the view layer never has to unwrap the diff itself.
 
-use cocomo_lib::{DirEntryStatus, TextDiff};
+use cocomo_lib::DirEntryStatus;
 
-use crate::state::{SessionContent, SessionView};
+use crate::state::{SessionContent, SessionView, TextDiffView};
+
+/// The difference groups a text session can navigate to, as display indices.
+///
+/// A group keeps its place in the sequence while at least one of its
+/// difference rows survives the chunk show-mask, and its target is that row's
+/// display index. A group whose difference rows are all hidden drops out:
+/// the trailing context rows it spans up to the next group start are not
+/// navigation targets of their own, so `n`/`N` never lands on a row that is
+/// not a difference.
+fn text_group_starts(text: &TextDiffView) -> Vec<usize> {
+    let Some(diff) = text.text_diff.as_ref() else {
+        return Vec::new();
+    };
+    let starts = diff.group_starts();
+    let model_end = |i: usize| {
+        starts.get(i + 1).copied().unwrap_or(text.merged_rows.len())
+    };
+    let list = text.display_list();
+    starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &start)| {
+            // The display list is in model order, so the group's visible
+            // rows form one contiguous slice of it.
+            let from = list.partition_point(|&model| model < start);
+            let end = model_end(i);
+            list[from..]
+                .iter()
+                .take_while(|&&model| model < end)
+                .position(|&model| {
+                    text.merged_rows[model].status.is_difference()
+                })
+                .map(|offset| from + offset)
+        })
+        .collect()
+}
 
 /// Return the first row index of each contiguous difference group.
 ///
-/// Each element is the row index (0-based into the merged view) where a
-/// difference group starts. These are the targets for n/N navigation.
+/// Each element is the row index (0-based into the table the cursor
+/// addresses) where a difference group starts. These are the targets for
+/// n/N navigation.
 ///
-/// Text sessions group their differing lines into blocks; directory
-/// sessions treat every entry whose status carries a non-equal bit
+/// Text sessions group their differing lines into blocks, mapped through the
+/// display list so the targets are rows the chunk mask actually shows;
+/// directory sessions treat every entry whose status carries a non-equal bit
 /// (anything outside `DirEntryStatus::EQUAL`) as its own group, so n/N
 /// step through the differing entries one by one.
 pub fn diff_group_starts(session: &SessionView) -> Vec<usize> {
@@ -45,10 +83,7 @@ pub fn diff_group_starts(session: &SessionView) -> Vec<usize> {
             })
             .map(|(i, _)| i)
             .collect(),
-        SessionContent::Text(_) => session
-            .text()
-            .and_then(|text| text.text_diff.as_ref())
-            .map_or_else(Vec::new, TextDiff::group_starts),
+        SessionContent::Text(text) => text_group_starts(text),
     }
 }
 
@@ -56,28 +91,42 @@ pub fn diff_group_starts(session: &SessionView) -> Vec<usize> {
 ///
 /// Returns `(current, total)` where `current` is 1-based, `(0, total)` if the
 /// cursor precedes the first group, and `(0, 0)` for a session with no text
-/// diff.
+/// diff. Both counts cover the groups the chunk mask shows, so the status
+/// bar's `Diff i/n` matches where `n`/`N` actually takes the cursor.
 pub fn current_diff_position(session: &SessionView) -> (usize, usize) {
-    match session.text().and_then(|text| text.text_diff.as_ref()) {
-        Some(diff) => {
-            let selected = session.ui.table_state.selected().unwrap_or(0);
-            diff.position_of(selected)
-        }
-        None => (0, 0),
+    let SessionContent::Text(text) = &session.content else {
+        return (0, 0);
+    };
+    let groups = text_group_starts(text);
+    let total = groups.len();
+    if total == 0 {
+        return (0, 0);
     }
+    // The cursor is a display index, just like the group targets, so the
+    // group it sits in is the last one starting at or before it.
+    let cursor = session.ui.table_state.selected().unwrap_or(0);
+    let current = groups
+        .iter()
+        .rposition(|&start| cursor >= start)
+        .map_or(0, |i| i + 1);
+    (current, total)
 }
 
 /// Return the memoization key of the text diff row model: the session
-/// identity plus the diff revision, which
+/// identity, the diff revision, which
 /// [`TextDiffView::set_text_diff`](crate::state::TextDiffView::set_text_diff)
-/// bumps on every replacement.
+/// bumps on every replacement, and the chunk show-mask.
 ///
 /// The revision subsumes the merged row count: the rows are only rebuilt
-/// together with the diff, and a fresh session gets a fresh id.
+/// together with the diff, and a fresh session gets a fresh id. The mask
+/// must be part of the key as well because toggling a chunk group changes
+/// the rendered rows while leaving both the diff and its revision alone.
 ///
 /// `None` for a directory session, which has no text row model to memoize.
-pub fn rows_memo_key(session: &SessionView) -> Option<(usize, u64)> {
-    session.text().map(|text| (session.core.id, text.revision))
+pub fn rows_memo_key(session: &SessionView) -> Option<(usize, u64, u8)> {
+    session
+        .text()
+        .map(|text| (session.core.id, text.revision, text.show_chunks.bits()))
 }
 
 #[cfg(test)]
@@ -87,7 +136,7 @@ mod tests {
     use cocomo_lib::{Endpoint, Grammar, TextCompareSettings, compare_texts};
 
     use super::*;
-    use crate::state::{TextRules, TextSource};
+    use crate::state::{ChunkFilter, ChunkStatus, TextRules, TextSource};
 
     /// Text session with 12 merged rows: line 3 differs, lines 4 and 5
     /// were added on the right, line 7 (left) differs against line 9
@@ -156,5 +205,44 @@ mod tests {
 
         assert_eq!(session.text().unwrap().merged_rows.len(), rows_before);
         assert_ne!(rows_memo_key(&session), key_before);
+    }
+
+    #[test]
+    fn rows_memo_key_changes_on_a_chunk_mask_toggle() {
+        let mut session = session();
+        let key_before = rows_memo_key(&session);
+        // The mask changes neither the revision nor the row count, so it has
+        // to show up in the key on its own.
+        session.toggle_chunk_filter(ChunkFilter::Equal);
+        let text = session.text().unwrap();
+        assert_eq!(text.revision, 0);
+        let key_after = rows_memo_key(&session);
+        assert_ne!(key_after, key_before);
+        assert_eq!(
+            key_after.map(|(id, revision, _)| (id, revision)),
+            key_before.map(|(id, revision, _)| (id, revision))
+        );
+    }
+
+    #[test]
+    fn hidden_groups_leave_the_navigation_targets() {
+        let mut session = session();
+        // Hiding the changed chunks leaves the first group reachable through
+        // its right-only rows and drops the second group, which consists of
+        // a single changed row.
+        session.toggle_chunk_filter(ChunkFilter::Different);
+        let groups = diff_group_starts(&session);
+        let text = session.text().unwrap();
+        assert_eq!(groups.len(), 1);
+        let model = text.model_row(groups[0]).unwrap();
+        assert_eq!(
+            ChunkStatus::from(text.merged_rows[model].status),
+            ChunkStatus::RIGHT_ONLY
+        );
+        // The status bar counts exactly the groups n/N can reach.
+        session.set_cursor(Some(0));
+        assert_eq!(current_diff_position(&session), (0, 1));
+        session.set_cursor(Some(groups[0]));
+        assert_eq!(current_diff_position(&session), (1, 1));
     }
 }

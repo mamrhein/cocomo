@@ -846,8 +846,8 @@ mod render_tests {
     use crate::{
         menu::{MenuEntry, MenuView},
         state::{
-            APP_STATE, AppState, NamePattern, NewSessionDraft, SessionMode,
-            SessionView, TextRules, TextSource, TransferOp,
+            APP_STATE, AppState, ChunkFilter, NamePattern, NewSessionDraft,
+            SessionMode, SessionView, TextRules, TextSource, TransferOp,
         },
         ui::{frame::SPINNER_FRAMES, theme::cocomo_palette},
     };
@@ -1508,8 +1508,9 @@ mod render_tests {
         assert!(screen.contains("Name filter: ^log"), "{screen}");
     }
 
-    #[test]
-    fn info_modal_lists_the_text_stats() {
+    /// Text session over a diff with one changed and one inserted line,
+    /// surrounded by identical context lines.
+    fn text_session_state() -> AppState {
         let mut app = AppState::new();
         let left = "alpha\nbeta\ngamma\ndelta".to_string();
         let right = "alpha\nBETA\ngamma\ndelta\nepsilon".to_string();
@@ -1526,6 +1527,50 @@ mod render_tests {
             Grammar::plain_text(),
             TextSource { left, right, rules },
         ));
+        app
+    }
+
+    #[test]
+    fn hidden_chunk_groups_leave_the_viewport() {
+        // Unfiltered, every chunk group reaches the rendered list.
+        let all = render(text_session_state());
+        for line in ["alpha", "BETA", "gamma", "epsilon"] {
+            assert!(all.contains(line), "{line} missing:\n{all}");
+        }
+
+        // Hiding the identical chunks drops their rows from the list while
+        // the differences stay put.
+        let mut app = text_session_state();
+        app.active_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Equal);
+        let screen = render(app);
+        assert!(!screen.contains("alpha"), "{screen}");
+        assert!(!screen.contains("gamma"), "{screen}");
+        assert!(
+            screen.contains("BETA") && screen.contains("epsilon"),
+            "{screen}"
+        );
+
+        // Hiding the changed chunks as well takes the changed line out and
+        // keeps the inserted one, whose own group is still shown. The row
+        // memo has to notice the mask change, otherwise the rows built for
+        // the previous mask would keep rendering.
+        let mut app = text_session_state();
+        app.active_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Equal);
+        app.active_mut()
+            .unwrap()
+            .toggle_chunk_filter(ChunkFilter::Different);
+        let screen = render(app);
+        assert!(!screen.contains("BETA"), "{screen}");
+        assert!(screen.contains("epsilon"), "{screen}");
+    }
+
+    #[test]
+    fn info_modal_lists_the_text_stats() {
+        let mut app = text_session_state();
         app.active_mut().unwrap().ui.mode = SessionMode::Info;
         let screen = render(app);
         assert!(screen.contains("Left lines:  4"), "{screen}");

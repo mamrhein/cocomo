@@ -1282,6 +1282,16 @@ impl TextDiffView {
         self.display_rows.len()
     }
 
+    /// The display list itself: display index → index into
+    /// [`Self::merged_rows`].
+    ///
+    /// The row view models read the merged rows through this map, so the
+    /// rendered list and the navigation share one source of truth for what
+    /// the mask shows.
+    pub fn display_list(&self) -> &[usize] {
+        &self.display_rows
+    }
+
     /// The model row behind display index `display`, `None` when the mask
     /// hides it or the index is out of range.
     pub fn model_row(&self, display: usize) -> Option<usize> {

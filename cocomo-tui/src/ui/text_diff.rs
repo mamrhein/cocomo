@@ -94,15 +94,20 @@ pub(super) fn TextCompareView(
     let session = app.active().filter(|s| s.content.is_text());
     let session_selected = session.and_then(|s| s.ui.table_state.selected());
 
-    // Memo key: the session identity plus the diff revision. Every diff
-    // replacement bumps the revision (`TextDiffView::set_text_diff` is
-    // the only replacement point), so the view re-renders even when a
-    // changed diff keeps the merged row count exactly.
+    // Memo key: the session identity plus the diff revision and the chunk
+    // show-mask. Every diff replacement bumps the revision
+    // (`TextDiffView::set_text_diff` is the only replacement point), so the
+    // view re-renders even when a changed diff keeps the merged row count
+    // exactly, and a mask toggle rebuilds the filtered rows too.
     let rows_key = session.and_then(rows_memo_key);
     let rows: Arc<Vec<TextDiffRow>> = hooks.use_memo(
         || match session {
             Some(s) => match s.text() {
-                Some(text) => text_diff_rows(&text.merged_rows, &theme),
+                Some(text) => text_diff_rows(
+                    &text.merged_rows,
+                    text.display_list(),
+                    &theme,
+                ),
                 None => Arc::new(Vec::new()),
             },
             None => Arc::new(Vec::new()),

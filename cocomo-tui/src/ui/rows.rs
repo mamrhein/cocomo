@@ -164,22 +164,24 @@ pub(super) struct TextDiffRow {
 
 /// Build the memoized text-diff rows from the aligned diff rows.
 ///
-/// Each merged row contributes one display row: its two (possibly absent)
-/// line halves are pre-styled, and the gutter status follows the row's
-/// alignment — `<` when the right side carries new or changed content
-/// (inserted or changed), `>` when only the left side does (deleted), and
-/// `=` for equal context.
+/// `display_rows` is the view's display list (display index → index into
+/// `merged`), so a hidden chunk simply never reaches the view model while
+/// every rendered row still reads its line numbers and gutter status from
+/// the model row behind it. With the full show-mask the list is the
+/// identity and every row renders.
 ///
 /// The result is `Arc`-wrapped so the component clones it in O(1) per
 /// frame; the rows themselves are only rebuilt when the underlying diff
-/// changes.
+/// or the show-mask changes.
 pub(super) fn text_diff_rows(
     merged: &[MergedDiffRow],
+    display_rows: &[usize],
     theme: &CocomoTheme,
 ) -> Arc<Vec<TextDiffRow>> {
     Arc::new(
-        merged
+        display_rows
             .iter()
+            .filter_map(|&model| merged.get(model))
             .map(|row| {
                 let gutter = match row.status {
                     MergedRowStatus::Same => DiffGutter::Equal,
@@ -401,11 +403,58 @@ mod tests {
             "a\nx\nc\n",
             &cocomo_lib::TextCompareSettings::new(),
         );
-        let rows =
-            text_diff_rows(&diff.merged_rows(), &CocomoTheme::default());
+        let merged = diff.merged_rows();
+        let rows = text_diff_rows(
+            &merged,
+            &identity_list(merged.len()),
+            &CocomoTheme::default(),
+        );
         let gutters: Vec<&str> =
             rows.iter().map(|r| r.gutter.symbol()).collect();
         assert_eq!(gutters, vec!["=", "<", "=", ">"]);
+    }
+
+    #[test]
+    fn text_diff_rows_skip_the_hidden_model_rows() {
+        let diff = cocomo_lib::compare_texts(
+            "a\nb\nc\nd\n",
+            "a\nx\nc\n",
+            &cocomo_lib::TextCompareSettings::new(),
+        );
+        let merged = diff.merged_rows();
+        // The display list of a mask that hides the identical rows: rows 0
+        // and 2 (the equal context) are gone.
+        let rows = text_diff_rows(&merged, &[1, 3], &CocomoTheme::default());
+        // Only the two difference rows reach the view model, so a hidden
+        // chunk never occupies a viewport line.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter().map(|r| r.gutter.symbol()).collect::<Vec<_>>(),
+            vec!["<", ">"]
+        );
+        // The surviving row keeps its model row's line number: display row 0
+        // is model row 1, left line 2.
+        assert!(rows[0].left.spans[0].content.contains('2'));
+    }
+
+    #[test]
+    fn text_diff_rows_survive_a_stale_display_list() {
+        let diff = cocomo_lib::compare_texts(
+            "a\n",
+            "a\nb\n",
+            &cocomo_lib::TextCompareSettings::new(),
+        );
+        let merged = diff.merged_rows();
+        // A list built for a longer model (a torn frame between a diff
+        // replacement and the rebuild) drops the out-of-range index instead
+        // of panicking.
+        let rows = text_diff_rows(&merged, &[0, 7], &CocomoTheme::default());
+        assert_eq!(rows.len(), 1);
+    }
+
+    /// The display list of the full show-mask: the identity map.
+    fn identity_list(len: usize) -> Vec<usize> {
+        (0..len).collect()
     }
 
     #[test]
@@ -415,8 +464,12 @@ mod tests {
             "a\nb\n",
             &cocomo_lib::TextCompareSettings::new(),
         );
-        let rows =
-            text_diff_rows(&diff.merged_rows(), &CocomoTheme::default());
+        let merged = diff.merged_rows();
+        let rows = text_diff_rows(
+            &merged,
+            &identity_list(merged.len()),
+            &CocomoTheme::default(),
+        );
         assert_eq!(rows.len(), 2);
         // The inserted row's left half is a blank placeholder: no diff
         // marker on the absent side, while the present side is marked.
