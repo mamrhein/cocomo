@@ -14,7 +14,11 @@
 //! instead of a panic, and remote endpoints without credentials fail
 //! rather than resolving anonymously (OQ3).
 
-use std::{env, fs, path::Path, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -393,6 +397,75 @@ mod file_endpoints {
             .code(0)
             .stdout(predicate::str::contains("Snapshot captured"));
         assert!(dir.path().join("src.snap").exists());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZIP endpoints: an argument addresses a location inside the archive
+// ---------------------------------------------------------------------------
+
+/// Write an archive named `name` into `dir`, holding `entries`, and return
+/// its path.
+fn write_zip(dir: &Path, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+    use std::io::Write;
+
+    let path = dir.join(name);
+    let mut zw = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default();
+    for (entry, content) in entries {
+        zw.start_file(*entry, opts).unwrap();
+        zw.write_all(content).unwrap();
+    }
+    zw.finish().unwrap();
+    path
+}
+
+mod zip_endpoints {
+    use super::*;
+
+    #[test]
+    fn text_compare_of_a_zip_entry_reads_the_entry() {
+        // The argument addresses `docs/file.txt` *inside* the archive; a
+        // resolver returning the archive path instead would compare the
+        // archive bytes and report a difference.
+        let dir = TempDir::with_prefix("cocomo_ep_zip").unwrap();
+        let archive =
+            write_zip(dir.path(), "a.zip", &[("docs/file.txt", b"hello\n")]);
+        fs::write(dir.path().join("file.txt"), "hello\n").unwrap();
+        cmd()
+            .current_dir(dir.path())
+            .args([
+                "text",
+                "compare",
+                &format!("zip://{}!/docs/file.txt", archive.display()),
+                "./file.txt",
+            ])
+            .assert()
+            .code(0)
+            .stdout(predicate::str::contains("Files are identical."));
+    }
+
+    #[test]
+    fn dir_compare_of_a_zip_archive_root_reads_the_archive_contents() {
+        // Without an `!/` suffix the argument addresses the archive root,
+        // which compares against the directory's contents rather than
+        // against the archive file itself.
+        let dir = TempDir::with_prefix("cocomo_ep_zip_root").unwrap();
+        let archive =
+            write_zip(dir.path(), "a.zip", &[("file.txt", b"hello\n")]);
+        let tree = dir.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("file.txt"), "hello\n").unwrap();
+        cmd()
+            .args([
+                "dir",
+                "compare",
+                &format!("zip://{}", archive.display()),
+                tree.to_str().unwrap(),
+            ])
+            .assert()
+            .code(0)
+            .stdout(predicate::str::contains("Summary:"));
     }
 }
 

@@ -104,6 +104,23 @@ pub fn endpoint_identity(url: &Url) -> EndpointIdentity {
 // Provider resolution
 // ---------------------------------------------------------------------------
 
+/// The path `url` addresses *within* its provider.
+///
+/// A ZIP URL stores the archive file in [`Url::path`] and the location
+/// inside the archive in [`Url::entry`], so the provider — which only knows
+/// the archive contents — is addressed by the entry; the archive root
+/// addresses `/`. Every other scheme addresses its provider by `Url::path`.
+///
+/// [`Endpoint::path`] is the same derivation for an endpoint handle; the
+/// free function exists so resolvers that only hold a [`Url`] (the CLI, the
+/// frontends) cannot diverge from it.
+pub fn provider_path(url: &Url) -> &Path {
+    if url.scheme == Url::ZIP_SCHEME {
+        return url.entry.as_deref().unwrap_or(Path::new("/"));
+    }
+    &url.path
+}
+
 /// Resolve the provider that services `url`, letting [`Provider::resolve`]
 /// consult the default profile store, the environment, and the
 /// password-safe. `prompter` supplies interactive credential entry where
@@ -145,6 +162,32 @@ pub enum EndpointPair<N> {
     Separate(Arc<N>, Arc<N>),
 }
 
+/// Resolve a pair of URLs into one or two filesystem instances, delegating
+/// the actual instantiation to `resolve`.
+///
+/// Equal endpoint identities yield [`EndpointPair::Shared`] so a single
+/// connection services both sides; different identities yield
+/// [`EndpointPair::Separate`]. Frontends with their own resolver (the CLI,
+/// which injects a mock in tests) go through this function instead of
+/// repeating the identity check, so the shared-or-separate decision cannot
+/// diverge from [`resolve_endpoint_pair`].
+pub fn endpoint_pair_with<N, E, F>(
+    left_url: &Url,
+    right_url: &Url,
+    mut resolve: F,
+) -> Result<EndpointPair<N>, E>
+where
+    F: FnMut(&Url) -> Result<Arc<N>, E>,
+{
+    if endpoint_identity(left_url) == endpoint_identity(right_url) {
+        return Ok(EndpointPair::Shared(resolve(left_url)?));
+    }
+    Ok(EndpointPair::Separate(
+        resolve(left_url)?,
+        resolve(right_url)?,
+    ))
+}
+
 /// Resolve one path-like argument into a filesystem instance and the path
 /// within it.
 pub fn resolve_endpoint(
@@ -154,7 +197,7 @@ pub fn resolve_endpoint(
 ) -> Result<(Arc<Provider>, PathBuf), ResolverError> {
     let url = Url::parse(arg)?;
     let fs = Arc::new(resolve_provider(&url, profile_id, prompter)?);
-    Ok((fs, url.path))
+    Ok((fs, provider_path(&url).to_path_buf()))
 }
 
 /// Resolve a pair of path-like arguments into the filesystem(s) that
@@ -172,18 +215,14 @@ pub fn resolve_endpoint_pair(
 ) -> Result<(EndpointPair<Provider>, PathBuf, PathBuf), ResolverError> {
     let left_url = Url::parse(left_arg)?;
     let right_url = Url::parse(right_arg)?;
-    let pair = if endpoint_identity(&left_url) == endpoint_identity(&right_url)
-    {
-        EndpointPair::Shared(Arc::new(resolve_provider(
-            &left_url, profile_id, prompter,
-        )?))
-    } else {
-        EndpointPair::Separate(
-            Arc::new(resolve_provider(&left_url, profile_id, prompter)?),
-            Arc::new(resolve_provider(&right_url, profile_id, prompter)?),
-        )
-    };
-    Ok((pair, left_url.path, right_url.path))
+    let pair = endpoint_pair_with(&left_url, &right_url, |url| {
+        resolve_provider(url, profile_id, prompter).map(Arc::new)
+    })?;
+    Ok((
+        pair,
+        provider_path(&left_url).to_path_buf(),
+        provider_path(&right_url).to_path_buf(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -276,10 +315,7 @@ impl Endpoint {
     /// archive file itself lives in [`Url::path`]); the archive root
     /// addresses `/`.
     pub fn path(&self) -> &Path {
-        if self.url.scheme == Url::ZIP_SCHEME {
-            return self.url.entry.as_deref().unwrap_or(Path::new("/"));
-        }
-        &self.url.path
+        provider_path(&self.url)
     }
 
     /// Whether this side is on the local filesystem.
@@ -556,6 +592,52 @@ mod tests {
         assert!(matches!(pair, EndpointPair::Shared(_)));
         assert_eq!(left, PathBuf::from("./a"));
         assert_eq!(right, PathBuf::from("./b"));
+    }
+
+    #[test]
+    fn a_zip_endpoint_resolves_to_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
+        let (fs, path) = resolve_endpoint(
+            &format!("zip://{}!/docs/file.txt", archive.display()),
+            None,
+            &NullPrompter,
+        )
+        .unwrap();
+        assert!(matches!(*fs, Provider::Zip(_)));
+        // The provider addresses the archive, so the returned path is the
+        // location inside it, never the archive file itself.
+        assert_eq!(path, PathBuf::from("docs/file.txt"));
+    }
+
+    #[test]
+    fn a_zip_archive_root_resolves_to_the_provider_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
+        let (fs, path) = resolve_endpoint(
+            &format!("zip://{}", archive.display()),
+            None,
+            &NullPrompter,
+        )
+        .unwrap();
+        assert!(matches!(*fs, Provider::Zip(_)));
+        assert_eq!(path, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn a_zip_pair_resolves_to_the_entries_of_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
+        let (pair, left, right) = resolve_endpoint_pair(
+            &format!("zip://{}!/docs/file.txt", archive.display()),
+            &format!("zip://{}!/docs", archive.display()),
+            None,
+            &NullPrompter,
+        )
+        .unwrap();
+        assert!(matches!(pair, EndpointPair::Shared(_)));
+        assert_eq!(left, PathBuf::from("docs/file.txt"));
+        assert_eq!(right, PathBuf::from("docs"));
     }
 
     #[test]

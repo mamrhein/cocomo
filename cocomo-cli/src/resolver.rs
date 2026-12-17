@@ -13,7 +13,7 @@ pub use cocomo_lib::resolver::EndpointPair;
 use cocomo_lib::{
     ProviderId, WritableFileSystem,
     provider::Provider,
-    resolver::{endpoint_identity, resolve_provider},
+    resolver::{endpoint_pair_with, provider_path, resolve_provider},
     secrets::TtyPrompter,
     url::Url,
 };
@@ -77,6 +77,10 @@ impl EndpointResolver for ProductionResolver {
 
 /// Resolve one path-like CLI argument into a filesystem instance and the
 /// path within it.
+///
+/// The in-provider path comes from the library's [`provider_path`], so a
+/// ZIP argument yields its location inside the archive rather than the
+/// archive file.
 pub(crate) fn resolve_endpoint<R: EndpointResolver>(
     resolver: &R,
     arg: &str,
@@ -84,7 +88,7 @@ pub(crate) fn resolve_endpoint<R: EndpointResolver>(
 ) -> Result<(Arc<R::Fs>, PathBuf), CliError> {
     let url = Url::parse(arg)?;
     let fs = resolver.resolve(&url, profile_id)?;
-    Ok((fs, url.path))
+    Ok((fs, provider_path(&url).to_path_buf()))
 }
 
 /// Resolve a pair of path-like CLI arguments into the filesystem(s) that
@@ -94,6 +98,10 @@ pub(crate) fn resolve_endpoint<R: EndpointResolver>(
 /// the shared `ContentCache` keys. Different identities resolve to one
 /// instance per side, so a mixed pair such as `ftp://host/pub` vs. `./src`
 /// is accepted and each side runs against its own backend.
+///
+/// Both the shared-or-separate decision and the in-provider paths come from
+/// the library (`endpoint_pair_with` and [`provider_path`]), so the CLI
+/// cannot drift from the behaviour of `Endpoint`.
 pub(crate) fn resolve_endpoint_pair<R: EndpointResolver>(
     resolver: &R,
     left_arg: &str,
@@ -102,14 +110,12 @@ pub(crate) fn resolve_endpoint_pair<R: EndpointResolver>(
 ) -> Result<(EndpointPair<R::Fs>, PathBuf, PathBuf), CliError> {
     let left_url = Url::parse(left_arg)?;
     let right_url = Url::parse(right_arg)?;
-    let pair = if endpoint_identity(&left_url) == endpoint_identity(&right_url)
-    {
-        let fs = resolver.resolve(&left_url, profile_id)?;
-        EndpointPair::Shared(fs)
-    } else {
-        let left = resolver.resolve(&left_url, profile_id)?;
-        let right = resolver.resolve(&right_url, profile_id)?;
-        EndpointPair::Separate(left, right)
-    };
-    Ok((pair, left_url.path, right_url.path))
+    let pair = endpoint_pair_with(&left_url, &right_url, |url| {
+        resolver.resolve(url, profile_id)
+    })?;
+    Ok((
+        pair,
+        provider_path(&left_url).to_path_buf(),
+        provider_path(&right_url).to_path_buf(),
+    ))
 }

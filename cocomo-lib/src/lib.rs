@@ -133,8 +133,8 @@ pub use profile::{
 pub use provider::{Credentials, Provider, ProviderError, ProviderRegistry};
 pub use resolver::{
     Endpoint, EndpointIdentity, EndpointPair, ResolverError,
-    endpoint_identity, resolve_endpoint, resolve_endpoint_pair,
-    resolve_provider,
+    endpoint_identity, endpoint_pair_with, provider_path, resolve_endpoint,
+    resolve_endpoint_pair, resolve_provider,
 };
 pub use scan::{
     ScanConfig, ScanEntry, ScanResult, resolve_final_target,
