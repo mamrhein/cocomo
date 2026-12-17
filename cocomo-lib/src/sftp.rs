@@ -205,6 +205,17 @@ impl HostKeyHandler {
         &self,
         key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, SshHandlerError> {
+        // A certificate is trusted through a `@cert-authority` entry, which
+        // we do not validate; matching its inner public key against
+        // known_hosts would accept any key a CA signed without checking
+        // principals or validity, so refuse it outright.
+        if key.certificate().is_some() {
+            return Err(SshHandlerError(format!(
+                "host {}:{} presented a certificate, which is not supported; \
+                 record its plain host key with `ssh` instead",
+                self.host, self.port
+            )));
+        }
         let pub_key = key.public_key();
         match check_known_hosts(&self.host, self.port, &pub_key) {
             Ok(true) => Ok(true),
@@ -260,7 +271,8 @@ fn check_known_hosts(
 ///
 /// Like OpenSSH (and unlike russh 0.65.1): any matching entry accepts the
 /// key, so a stale entry no longer masks a current one, and a changed-key
-/// error is only reported when no entry matches.
+/// error is only reported when no entry matches. `@revoked` entries win over
+/// any accepting entry, wherever they appear in the file.
 fn check_known_hosts_path(
     host: &str,
     port: u16,
@@ -283,6 +295,7 @@ fn check_known_hosts_path(
     } else {
         Cow::Owned(format!("[{host}]:{port}"))
     };
+    let mut match_line = None;
     let mut mismatch_line = None;
     for (idx, line) in contents.lines().enumerate() {
         let line_no = idx + 1;
@@ -291,15 +304,26 @@ fn check_known_hosts_path(
             continue;
         }
         let mut fields = trimmed.split_whitespace();
-        let (Some(hosts_field), Some(_key_type), Some(key_b64)) =
-            (fields.next(), fields.next(), fields.next())
+        let Some(first_field) = fields.next() else {
+            continue;
+        };
+        let (marker, hosts_field) = match first_field {
+            "@revoked" => (Some(Marker::Revoked), fields.next()),
+            "@cert-authority" => (Some(Marker::CertAuthority), fields.next()),
+            field if field.starts_with('@') => {
+                // An unknown marker is not a host key entry; OpenSSH rejects
+                // such a line, so we do not treat it as an accepting one.
+                continue;
+            }
+            field => (None, Some(field)),
+        };
+        let Some(hosts_field) = hosts_field else {
+            continue;
+        };
+        let (Some(_key_type), Some(key_b64)) = (fields.next(), fields.next())
         else {
             continue;
         };
-        // `@cert-authority` and `@revoked` markers are not supported.
-        if hosts_field.starts_with('@') {
-            continue;
-        }
         if !host_matches(hosts_field, &host_port) {
             continue;
         }
@@ -313,12 +337,37 @@ fn check_known_hosts_path(
             continue;
         }
         // Compare key material only; the comment is not part of the key.
-        if recorded.key_data() == pub_key.key_data() {
-            return Ok(true);
+        let matches = recorded.key_data() == pub_key.key_data();
+        match marker {
+            Some(Marker::Revoked) => {
+                if matches {
+                    return Err(SshHandlerError(format!(
+                        "key for {host_port} is revoked at line {line_no} of \
+                         {}",
+                        path.display()
+                    )));
+                }
+            }
+            Some(Marker::CertAuthority) => {
+                // The blob is a CA public key, not a host key: it can only
+                // vouch for a certificate, which `verify_key` rejects.
+                continue;
+            }
+            None => {
+                if matches {
+                    // Keep scanning: a `@revoked` entry further down the
+                    // file still has to refuse this key.
+                    if match_line.is_none() {
+                        match_line = Some(line_no);
+                    }
+                } else if mismatch_line.is_none() {
+                    mismatch_line = Some(line_no);
+                }
+            }
         }
-        if mismatch_line.is_none() {
-            mismatch_line = Some(line_no);
-        }
+    }
+    if match_line.is_some() {
+        return Ok(true);
     }
     match mismatch_line {
         Some(line_no) => Err(SshHandlerError(format!(
@@ -329,12 +378,99 @@ fn check_known_hosts_path(
     }
 }
 
+/// A known_hosts line marker, as defined by OpenSSH.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Marker {
+    /// `@revoked`: the key must never be accepted for these hosts.
+    Revoked,
+    /// `@cert-authority`: the key is a certification authority.
+    CertAuthority,
+}
+
 /// Check whether `host_port` matches a comma-separated known_hosts host
 /// pattern field, including hashed (`|1|salt|hash`) entries.
+///
+/// Patterns follow OpenSSH semantics: `*` and `?` are wildcards, a leading
+/// `!` negates a pattern, and a negated pattern wins over any match.
 fn host_matches(patterns: &str, host_port: &str) -> bool {
-    patterns.split(',').any(|pattern| {
-        pattern == host_port || matches_hashed_entry(pattern, host_port)
-    })
+    let mut matched = false;
+    for pattern in patterns.split(',') {
+        if pattern.is_empty() {
+            continue;
+        }
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if pattern_matches(negated, host_port) {
+                return false;
+            }
+        } else if pattern_matches(pattern, host_port) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Check a single host pattern, hashed entry or wildcard alike.
+fn pattern_matches(pattern: &str, host_port: &str) -> bool {
+    matches_hashed_entry(pattern, host_port)
+        || match_pattern(pattern, host_port)
+}
+
+/// Match `text` against a shell-style pattern with `*` and `?` wildcards and
+/// `\` escaping, as OpenSSH's `match_pattern` does.
+fn match_pattern(pattern: &str, text: &str) -> bool {
+    let pat = pattern.as_bytes();
+    let txt = text.as_bytes();
+    let mut p = 0usize;
+    let mut t = 0usize;
+    // Position of the most recent `*`, to backtrack and let it consume one
+    // more character on a mismatch.
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        if t == txt.len() && p == pat.len() {
+            return true;
+        }
+        let mut advanced = false;
+        if p < pat.len() {
+            match pat[p] {
+                b'*' => {
+                    star = Some((p + 1, t));
+                    p += 1;
+                    continue;
+                }
+                b'?' if t < txt.len() => {
+                    p += 1;
+                    t += 1;
+                    advanced = true;
+                }
+                b'\\' if p + 1 < pat.len() && t < txt.len() => {
+                    if pat[p + 1] == txt[t] {
+                        p += 2;
+                        t += 1;
+                        advanced = true;
+                    }
+                }
+                byte if t < txt.len() && txt[t] == byte => {
+                    p += 1;
+                    t += 1;
+                    advanced = true;
+                }
+                _ => {}
+            }
+        }
+        if advanced {
+            continue;
+        }
+        // Mismatch: give the last `*` one more character, if there is one.
+        match star {
+            Some((next_p, consumed)) if consumed < txt.len() => {
+                let consumed = consumed + 1;
+                star = Some((next_p, consumed));
+                p = next_p;
+                t = consumed;
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Check a `|1|<base64 salt>|<base64 HMAC-SHA1>` hashed hostname entry,
@@ -2067,6 +2203,22 @@ mod tests {
     const ED25519_KEY_2: &str =
         "AAAAC3NzaC1lZDI1NTE5AAAAIA6rWI3G2sz07DnfFlrouTcysQlj2P+jpNSOEWD9OJ3X";
 
+    /// An OpenSSH host certificate signed by a throwaway CA, produced with
+    /// `ssh-keygen -s`. Only its structure matters to the tests below.
+    const ED25519_CERT: &str = concat!(
+        "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIJuaV",
+        "uzgUgSgh5E7hWXJ3UhjpMWkn6yp1hcnhW/CPvmBAAAAIMmgHrmsaU/OzC",
+        "gpFUcyjlMW5pUnuBKChVpoEJIkOfG1AAAAAAAAAAAAAAABAAAABnRlc3R",
+        "pZAAAAA8AAAALZXhhbXBsZS5jb20AAAAAAAAAAP//////////AAAAAAAA",
+        "AIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtY",
+        "WdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZG",
+        "luZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmM",
+        "AAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgbPjNkfzmoyCFHIjJ",
+        "m2pHKQ39makJon7P+8LwWor/AakAAABTAAAAC3NzaC1lZDI1NTE5AAAAQ",
+        "IRlXJSiByRCpYTbjCTJ9aZInHlv0VuKCJTNl46Ex1LdNwQ0jAkSFRzp/R",
+        "F2FdVoWS0guVDZYa46Bv9vDyywKQU=",
+    );
+
     /// A blob labelled with the OpenSSH 10.x post-quantum host key type
     /// `ssh-mldsa44-ed25519`, which `ssh-key` cannot represent (its
     /// algorithm parser rejects bare names without `@domain`).
@@ -2241,5 +2393,183 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn known_hosts_revoked_key_refused_deside_matching_entry() {
+        let dir = write_known_hosts(&format!(
+            "example.com ssh-ed25519 {ED25519_KEY}\n@revoked example.com \
+             ssh-ed25519 {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        let err = check_known_hosts_path(
+            "example.com",
+            22,
+            &key(ED25519_KEY),
+            &path,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("revoked"));
+        assert!(err.to_string().contains("line 2"));
+    }
+
+    #[test]
+    fn known_hosts_revoked_wildcard_refuses_any_host() {
+        let dir = write_known_hosts(&format!(
+            "@revoked * ssh-ed25519 {ED25519_KEY}\nexample.com ssh-ed25519 \
+             {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        let err = check_known_hosts_path(
+            "anywhere.example.org",
+            22,
+            &key(ED25519_KEY),
+            &path,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("revoked"));
+    }
+
+    #[test]
+    fn known_hosts_revoked_other_key_still_accepts() {
+        let dir = write_known_hosts(&format!(
+            "@revoked example.com ssh-ed25519 {ED25519_KEY_2}\nexample.com \
+             ssh-ed25519 {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        assert!(
+            check_known_hosts_path(
+                "example.com",
+                22,
+                &key(ED25519_KEY),
+                &path
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn known_hosts_revoked_other_host_does_not_refuse() {
+        let dir = write_known_hosts(&format!(
+            "@revoked other.com ssh-ed25519 {ED25519_KEY}\nexample.com \
+             ssh-ed25519 {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        assert!(
+            check_known_hosts_path(
+                "example.com",
+                22,
+                &key(ED25519_KEY),
+                &path
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn known_hosts_matches_wildcard_pattern() {
+        let dir = write_known_hosts(&format!(
+            "*.example.com,!www.example.com ssh-ed25519 {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        assert!(
+            check_known_hosts_path(
+                "db.example.com",
+                22,
+                &key(ED25519_KEY),
+                &path
+            )
+            .unwrap()
+        );
+        // A negated pattern excludes the host even though the wildcard
+        // matches it.
+        assert!(
+            !check_known_hosts_path(
+                "www.example.com",
+                22,
+                &key(ED25519_KEY),
+                &path
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn known_hosts_wildcard_matches_port_and_single_label() {
+        let dir = write_known_hosts(&format!(
+            "[*.example.com]:2222 ssh-ed25519 {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        assert!(
+            check_known_hosts_path(
+                "db.example.com",
+                2222,
+                &key(ED25519_KEY),
+                &path
+            )
+            .unwrap()
+        );
+        assert!(
+            !check_known_hosts_path(
+                "db.example.com",
+                22,
+                &key(ED25519_KEY),
+                &path
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn match_pattern_wildcards_and_escapes() {
+        assert!(match_pattern("*", "example.com"));
+        assert!(match_pattern("ex*.com", "example.com"));
+        assert!(match_pattern("example.c?m", "example.com"));
+        assert!(match_pattern("a*b*c", "axxbxxc"));
+        // A backslash escapes a wildcard, matching it literally.
+        assert!(match_pattern("example\\.com", "example.com"));
+        assert!(!match_pattern("example\\.com", "exampleXcom"));
+        assert!(!match_pattern("*.com", "example.org"));
+        assert!(!match_pattern("example.com", "example.com.au"));
+        assert!(!match_pattern("a*b", "abx"));
+    }
+
+    #[test]
+    fn known_hosts_cert_authority_line_is_not_a_host_match() {
+        // A `@cert-authority` line holds a CA key, not a host key: it must
+        // never accept a presented key on its own.
+        let dir = write_known_hosts(&format!(
+            "@cert-authority *.example.com ssh-ed25519 {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        assert!(
+            !check_known_hosts_path(
+                "db.example.com",
+                22,
+                &key(ED25519_KEY),
+                &path
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn certificate_keys_are_refused() {
+        // A certificate is only trusted through a `@cert-authority` line,
+        // which we do not validate, so it must be refused rather than
+        // matched against its inner public key.
+        let handler = HostKeyHandler {
+            host: "example.com".to_string(),
+            port: 22,
+        };
+        let cert = russh::keys::Certificate::from_openssh(&format!(
+            "ssh-ed25519-cert-v01@openssh.com {}\n",
+            ED25519_CERT
+        ))
+        .unwrap();
+        let err = handler
+            .verify_key(&PublicKeyOrCertificate::Certificate(cert))
+            .unwrap_err();
+        assert!(err.to_string().contains("certificate"));
     }
 }
