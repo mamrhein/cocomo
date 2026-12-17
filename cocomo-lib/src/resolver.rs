@@ -392,8 +392,12 @@ impl Endpoint {
     }
 
     /// The same endpoint with `name` appended to its path.
+    ///
+    /// Appends to [`Endpoint::path`], the location within the provider, so
+    /// a zip endpoint grows its in-archive entry rather than the archive
+    /// file path.
     pub fn join(&self, name: &str) -> Self {
-        let mut path = self.url.path.clone();
+        let mut path = self.path().to_path_buf();
         path.push(name);
         self.with_path(path)
     }
@@ -732,6 +736,33 @@ mod tests {
         .unwrap();
         assert_eq!(endpoint.path(), Path::new("docs/readme.md"));
         assert_eq!(endpoint.provider_ref(), provider);
+    }
+
+    #[test]
+    fn joining_a_zip_entry_appends_to_the_entry_not_the_archive() {
+        let url = Url::parse("zip:///a/b.zip!/docs").unwrap();
+        let endpoint = Endpoint::new(Endpoint::local("/").fs_arc(), url);
+        let child = endpoint.join("readme.md");
+        assert!(endpoint.same_provider(&child));
+        assert_eq!(child.path(), Path::new("docs/readme.md"));
+        // The archive file must stay untouched by navigation.
+        assert_eq!(child.url().path, PathBuf::from("/a/b.zip"));
+        assert_eq!(child.provider_ref(), "zip:///a/b.zip");
+        assert_eq!(child.parent().unwrap(), endpoint);
+    }
+
+    #[test]
+    fn joining_a_zip_archive_root_yields_a_top_level_entry() {
+        let url = Url::parse("zip:///a/b.zip").unwrap();
+        let root = Endpoint::new(Endpoint::local("/").fs_arc(), url);
+        assert_eq!(root.path(), Path::new("/"));
+        let child = root.join("docs");
+        assert_eq!(child.path(), Path::new("docs"));
+        assert_eq!(
+            child.join("readme.md").path(),
+            Path::new("docs/readme.md")
+        );
+        assert_eq!(child.parent().unwrap(), root);
     }
 
     #[test]
