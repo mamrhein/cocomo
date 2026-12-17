@@ -501,8 +501,17 @@ fn collect_matching_entries<'a>(
     }
 }
 
+/// Escape a CSV field per RFC 4180 and neutralize spreadsheet formula
+/// injection.
+///
+/// Entry names are untrusted data; a cell whose first character is a
+/// formula marker (`=`, `+`, `-`, `@`) or whitespace (`tab`, CR) would be
+/// evaluated by spreadsheet applications on import. The documented policy
+/// is to prefix such cells with a single quote, which forces the cell to
+/// plain text. The quote is added outside any RFC 4180 quoting so the raw
+/// field content stays verbatim inside the quoted cell.
 fn escape_csv_field(field: &str) -> String {
-    if field.contains(',')
+    let escaped = if field.contains(',')
         || field.contains('"')
         || field.contains('\n')
         || field.contains('\r')
@@ -510,6 +519,10 @@ fn escape_csv_field(field: &str) -> String {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_string()
+    };
+    match field.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{escaped}"),
+        _ => escaped,
     }
 }
 
@@ -624,6 +637,30 @@ mod tests {
 
         let report = generate_report(&comparison, ReportFormat::Csv, &config);
         assert!(report.contains("\"file,with,commas.txt\""));
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_leading_names() {
+        // A name starting with a formula marker must not be evaluated by a
+        // spreadsheet (issue #136); the cell is prefixed with a quote.
+        let comparison = make_comparison(vec![make_entry(
+            "=1+1",
+            DirEntryStatus::Equal,
+            1,
+            Some(1),
+        )]);
+        let config = ReportConfig::all();
+
+        let report = generate_report(&comparison, ReportFormat::Csv, &config);
+        assert!(report.contains("'=1+1"));
+
+        for marker in ['+', '-', '@', '\t'] {
+            assert_eq!(
+                escape_csv_field(&format!("{marker}x")),
+                format!("'{marker}x"),
+                "marker {marker:?} not neutralized"
+            );
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::{
     cli::{
         GrammarArg, TextCommand, TextCompareArgs, TextDiffArgs, WhitespaceArg,
     },
+    dir::sanitize_name,
     error::{CliError, DiffResult},
     resolver::{EndpointResolver, resolve_endpoint},
 };
@@ -147,7 +148,13 @@ pub(super) async fn text_compare<R: EndpointResolver>(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| args.right.clone());
 
-    print_text_diff_table(&diff, &left_name, &right_name);
+    // File names from untrusted endpoints must not drive the terminal
+    // (issue #136).
+    print_text_diff_table(
+        &diff,
+        &sanitize_name(&left_name),
+        &sanitize_name(&right_name),
+    );
 
     println!(
         "\n{} differences found ({} lines left, {} lines right)",

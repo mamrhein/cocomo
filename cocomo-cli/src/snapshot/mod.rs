@@ -21,7 +21,7 @@ use crate::{
         SnapshotCaptureArgs, SnapshotCommand, SnapshotDiffArgs,
         SnapshotListArgs,
     },
-    dir::format_size,
+    dir::{format_size, sanitize_name},
     error::{CliError, DiffResult, fs_error_to_cli},
     resolver::{EndpointResolver, resolve_endpoint},
 };
@@ -133,7 +133,9 @@ pub(crate) async fn snapshot_list(
             let created = snap.created_at.format("%Y-%m-%d %H:%M:%S");
             println!(
                 "{:<40} {:>12}  {}",
-                file_name,
+                // File names come from the file system and may carry
+                // control sequences (issue #136).
+                sanitize_name(&file_name),
                 snap.entry_count(),
                 created,
             );
@@ -243,7 +245,8 @@ pub(crate) async fn snapshot_diff(
         println!(
             "{:<6} {:<40} {:>12} {:>12}",
             status,
-            path.display(),
+            // Paths loaded from snapshot files are untrusted (issue #136).
+            sanitize_name(&path.display().to_string()),
             left_size,
             right_size
         );

@@ -7,7 +7,7 @@
 // $Source$
 // $Revision$
 
-use std::io::IsTerminal;
+use std::{borrow::Cow, fmt::Write, io::IsTerminal};
 
 use chrono::DateTime;
 use cocomo_lib::compare::StatusColor;
@@ -17,6 +17,40 @@ use crate::cli::ColorMode;
 // ---------------------------------------------------------------------------
 // Display helpers
 // ---------------------------------------------------------------------------
+
+/// Neutralize terminal control sequences in untrusted names.
+///
+/// Names from local trees or remote FTP/SFTP servers are attacker
+/// controlled: an ESC or C1 byte can start an escape sequence that moves
+/// the cursor, sets the window title or injects a hyperlink, and a CR or
+/// LF overwrites or hides the rest of the line. Rendering every control
+/// character (C0, DEL and C1, per [`char::is_control`]) as a visible
+/// escape keeps the output at one line per entry and shows the byte
+/// instead of acting on it. Printable characters, including non-ASCII
+/// names, pass through unchanged.
+pub(crate) fn sanitize_name(name: &str) -> Cow<'_, str> {
+    if !name.chars().any(char::is_control) {
+        return Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            c if !c.is_control() => out.push(c),
+            '\0' => out.push_str("\\0"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1b}' => out.push_str("\\e"),
+            // C1 controls (U+0080..=U+009F) can start sequences on some
+            // terminals too; DEL is the 0x7f C0 neighbor.
+            c if (c as u32) < 0x100 => {
+                write!(out, "\\x{:02x}", c as u32).unwrap();
+            }
+            c => write!(out, "\\u{{{:x}}}", c as u32).unwrap(),
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// Conditionally render text with ANSI color escape codes based on the
 /// status color role. When colors are disabled, returns the text
@@ -113,10 +147,13 @@ pub(crate) use cocomo_lib::human::format_size;
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use cocomo_lib::compare::{DirEntryStatus, StatusColor};
 
     use super::{
-        Colorizer, color_code, format_modified, format_size, truncate_name,
+        Colorizer, color_code, format_modified, format_size, sanitize_name,
+        truncate_name,
     };
     use crate::cli::ColorMode;
 
@@ -189,6 +226,28 @@ mod tests {
         for (status, role) in cases {
             assert_eq!(status.symbol().1, role, "role mismatch: {status}");
         }
+    }
+
+    #[test]
+    fn sanitize_name_passes_plain_names_through() {
+        assert!(matches!(
+            sanitize_name("café-Foto.jpg"),
+            Cow::Borrowed("café-Foto.jpg")
+        ));
+    }
+
+    #[test]
+    fn sanitize_name_escapes_control_characters() {
+        assert_eq!(
+            sanitize_name("\u{1b}[31mRED\u{1b}[0m"),
+            "\\e[31mRED\\e[0m"
+        );
+        assert_eq!(sanitize_name("a\nb\r"), "a\\nb\\r");
+        assert_eq!(sanitize_name("tab\there"), "tab\\there");
+        assert_eq!(sanitize_name("nul\0end"), "nul\\0end");
+        assert_eq!(sanitize_name("del\x7f"), "del\\x7f");
+        // C1 control (CSI) is escaped as well.
+        assert_eq!(sanitize_name("\u{9b}0m"), "\\x9b0m");
     }
 
     #[test]

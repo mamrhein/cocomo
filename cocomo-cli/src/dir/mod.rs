@@ -36,7 +36,7 @@ use cocomo_lib::{
     },
     transfer::FsPair,
 };
-pub(crate) use display::format_size;
+pub(crate) use display::{format_size, sanitize_name};
 use filter::ViewOptions;
 use render::{
     print_comparison_csv, print_comparison_json, print_comparison_tree,
@@ -314,7 +314,9 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
     // Report entries that were excluded from the plan because a file
     // collides with a directory of the same name.
     for conflict in &result.conflicts {
-        println!("skipped: {conflict}");
+        // Conflict text embeds untrusted entry names; keep control
+        // sequences out of the terminal (issue #136).
+        println!("skipped: {}", sanitize_name(&conflict.to_string()));
     }
 
     // Report two-sided entries the directional copy operations left
@@ -344,7 +346,12 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
     );
 
     for item in &result.planned {
-        println!("  {} {}", item.action.label(), item.rel_path);
+        // Planned paths may contain names from untrusted endpoints.
+        println!(
+            "  {} {}",
+            item.action.label(),
+            sanitize_name(&item.rel_path)
+        );
     }
 
     if needs_confirmation {

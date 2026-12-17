@@ -13,7 +13,8 @@ use cocomo_lib::compare::DirEntry;
 
 use super::{
     display::{
-        Colorizer, format_modified, format_size, terminal_width, truncate_name,
+        Colorizer, format_modified, format_size, sanitize_name,
+        terminal_width, truncate_name,
     },
     filter::{ViewOptions, is_dir_entry},
     sort::sort_entry_refs,
@@ -84,10 +85,13 @@ pub(super) fn render_tree_entries(
         let is_dir = is_dir_entry(entry);
 
         // Build display name (directories are marked with a "/" suffix).
+        // Control characters in the untrusted name are escaped so that a
+        // crafted entry cannot drive the terminal (issue #136).
+        let sanitized = sanitize_name(&entry.name);
         let display_name = if is_dir {
-            format!("{}/", entry.name)
+            format!("{sanitized}/")
         } else {
-            entry.name.clone()
+            sanitized.into_owned()
         };
         let display_name = truncate_name(&display_name, name_field_width);
 
@@ -303,11 +307,22 @@ pub(super) fn print_comparison_csv(entries: &[DirEntry]) {
     }
 }
 
+/// Escape a CSV field per RFC 4180 and neutralize spreadsheet formula
+/// injection.
+///
+/// Mirrors the library report policy (see `cocomo_lib::report`): a cell
+/// whose first character is a formula marker or whitespace is prefixed
+/// with a single quote so spreadsheet applications do not evaluate it
+/// (issue #136).
 pub(super) fn escape_csv_field(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') {
+    let escaped = if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_string()
+    };
+    match field.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{escaped}"),
+        _ => escaped,
     }
 }
 
@@ -389,7 +404,7 @@ mod tests {
             filter::ViewOptions,
             test_helpers::{make_nested_comparison, make_test_comparison},
         },
-        entry_to_json, render_comparison_tree_to_vec,
+        entry_to_json, escape_csv_field, render_comparison_tree_to_vec,
         render_tree_entries_to_vec,
     };
     use crate::cli::{ColorMode, DirCompareArgs, SortField};
@@ -655,6 +670,70 @@ mod tests {
             names,
             vec!["diff.txt", "only_left.txt", "only_right.txt", "same.txt"]
         );
+    }
+
+    #[test]
+    fn tree_output_escapes_control_characters_in_names() {
+        // A crafted name from a remote server must not be able to emit raw
+        // escape sequences or extra lines (issue #136).
+        let info = |name: &str| EntryInfo {
+            name: name.to_string(),
+            path: name.to_string(),
+            size: 1,
+            modified: String::new(),
+            is_dir: false,
+            is_symlink: false,
+            hash: None,
+        };
+        let make = |name: &str| DirEntry {
+            name: name.to_string(),
+            status: DirEntryStatus::Equal,
+            left: Some(info(name)),
+            right: Some(info(name)),
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        };
+        let comp = DirComparison {
+            entries: vec![
+                make("evil\u{1b}[31mRED\u{1b}[0m.txt"),
+                make("two\nlines\rfile"),
+            ],
+            counts: HashMap::new(),
+            errors: vec![],
+        };
+        let mut buf = Vec::new();
+        render_tree_entries_to_vec(
+            &comp.entries,
+            "",
+            0,
+            &mut buf,
+            &Colorizer::new(ColorMode::Never),
+            &view(&test_args()),
+            40,
+        );
+        let output = String::from_utf8(buf).unwrap();
+        // No raw control characters reach the terminal.
+        assert!(!output.contains('\u{1b}'));
+        // Exactly one line per entry, no injected newlines.
+        assert_eq!(output.lines().count(), 2);
+        // The control characters are shown as visible escapes.
+        assert!(output.contains("\\e[31m"));
+        assert!(output.contains("two\\nlines\\rfile"));
+    }
+
+    #[test]
+    fn csv_field_escaping_neutralizes_formula_leading_cells() {
+        // A name starting with a formula marker must be prefixed so a
+        // spreadsheet does not evaluate it (issue #136).
+        assert_eq!(escape_csv_field("=SUM(A1)"), "'=SUM(A1)");
+        assert_eq!(escape_csv_field("+1"), "'+1");
+        assert_eq!(escape_csv_field("-1"), "'-1");
+        assert_eq!(escape_csv_field("@SUM"), "'@SUM");
+        assert_eq!(escape_csv_field("=a,b"), "'\"=a,b\"");
+        // Ordinary fields are untouched.
+        assert_eq!(escape_csv_field("plain.txt"), "plain.txt");
+        assert_eq!(escape_csv_field("a,b"), "\"a,b\"");
     }
 
     #[test]
