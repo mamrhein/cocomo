@@ -12,7 +12,7 @@
 
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
+use getrandom::{SysRng, rand_core::TryRng};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::codec::Decoder;
 
@@ -44,17 +45,220 @@ use crate::{
     node::{Node, NodeKind, SymlinkTarget, UserPermissions},
 };
 
-/// Counter for generating unique temporary file names.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// An atomic write in progress: an unguessable temporary file next to the
+/// target plus the attributes of the file it replaces.
+///
+/// The temp file is opened with `create_new` (`O_EXCL`) under a name that
+/// cannot be guessed, so neither a pre-created file nor a planted symlink
+/// at that name is ever truncated or followed. Its content lives under
+/// owner-read/write mode until [`TempTarget::commit`] renames it into
+/// place, so a concurrent reader never sees a partial file and never sees
+/// the new content under a looser mode than the target had.
+struct TempTarget {
+    /// Path of the temporary file, in the target's parent directory.
+    path: PathBuf,
+    /// Final destination of the rename.
+    target: PathBuf,
+    /// Attributes of the file being replaced, captured before the temp
+    /// file was created, or `None` when the target does not exist yet.
+    source: Option<fs::Metadata>,
+}
+
+impl TempTarget {
+    /// Create a fresh temporary file for an atomic write of `target`.
+    ///
+    /// Returns the temp file handle together with the bookkeeping needed
+    /// to publish or discard it.
+    fn create(target: &Path) -> Result<(Self, fs_err::File)> {
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        // The attributes of whatever the path currently holds. A symlink
+        // is described by its own metadata: the rename below replaces the
+        // link, it never writes through it.
+        let source = match fs_err::symlink_metadata(target) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(wrap(
+                    e,
+                    FsOperation::Resolve,
+                    target.to_path_buf(),
+                ));
+            }
+        };
+
+        let base_name =
+            target.file_name().unwrap_or_else(|| OsStr::new("cocomo"));
+        // A collision is practically impossible with a 128-bit random
+        // suffix, but `create_new` refuses to clobber instead of silently
+        // winning the race, so retry with a fresh name.
+        let mut last_err = None;
+        for _ in 0..4 {
+            let suffix = temp_file_name(base_name).map_err(|e| {
+                wrap(e, FsOperation::Write, target.to_path_buf())
+            })?;
+            let path = parent.join(suffix);
+            let mut opts = fs_err::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use fs_err::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(O_NOFOLLOW);
+            }
+            match opts.open(&path) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            target: target.to_path_buf(),
+                            source,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(wrap(
+                            e,
+                            FsOperation::Write,
+                            target.to_path_buf(),
+                        ));
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(wrap(
+            last_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "temporary file name collision",
+                )
+            }),
+            FsOperation::Write,
+            target.to_path_buf(),
+        ))
+    }
+
+    /// Rename the temporary file over the target, the atomic publication
+    /// point of the write.
+    fn commit(&self) -> Result<()> {
+        self.preserve_attributes();
+        match fs_err::rename(&self.path, &self.target) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // A rename that cannot happen (the target is a directory,
+                // say) must not leave the temp file for the next scan.
+                self.cleanup();
+                Err(wrap(e, FsOperation::Write, self.target.clone()))
+            }
+        }
+    }
+
+    /// Discard the temporary file after a failed write.
+    ///
+    /// Best-effort: the target was not touched, so a leftover temp file is
+    /// noise, never corruption.
+    fn cleanup(&self) {
+        let _ = fs_err::remove_file(&self.path);
+    }
+
+    /// Carry the replaced file's access attributes onto the temp file.
+    ///
+    /// A replacement keeps the mode, ACLs, and extended attributes the
+    /// target had; a new file stays owner-read/write only. Failures are
+    /// skipped: a filesystem without xattrs or permission bits must not
+    /// fail the write that is already complete.
+    fn preserve_attributes(&self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = self
+                .source
+                .as_ref()
+                .map(|m| m.permissions().mode() & 0o7777)
+                .unwrap_or(0o600);
+            // The mode passed to `open` is masked by the umask, so the
+            // intended bits are set explicitly here.
+            let _ = fs::set_permissions(
+                &self.path,
+                fs::Permissions::from_mode(mode),
+            );
+            if self.source.as_ref().is_some_and(|m| m.is_file()) {
+                copy_xattrs(&self.target, &self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        if let Some(meta) = &self.source {
+            // Only the read-only flag is representable on this platform.
+            let _ = fs_err::set_permissions(&self.path, meta.permissions());
+        }
+    }
+}
+
+/// Build an unguessable temporary file name for the node `base_name`.
+///
+/// The name stays hidden (leading dot) and keeps the target's name for
+/// debugging, but the random suffix is what keeps a shared directory safe:
+/// an attacker cannot pre-create the path we are about to open.
+fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
+    let mut random = [0u8; 16];
+    SysRng
+        .try_fill_bytes(&mut random)
+        .map_err(|e| io::Error::other(format!("no entropy available: {e}")))?;
+    let mut name = OsString::from(".cocomo-");
+    name.push(base_name);
+    name.push(".");
+    name.push(hex::encode(random));
+    Ok(name)
+}
+
+/// The `O_NOFOLLOW` flag of the platform, where it is known.
+///
+/// `O_EXCL` alone already refuses a path that exists, symlink included; the
+/// flag additionally pins the open to the last path component, so a path
+/// swap between the collision check and the open cannot redirect the write
+/// to a different inode.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NOFOLLOW: i32 = 0o200000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0o100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
 
 /// A file handle backed by a local `tokio::fs::File`.
 pub struct LocalFile {
     inner: tokio::fs::File,
     meta: Metadata,
-    /// If writing via a temp file, this is the temp path to rename on Drop.
-    temp_path: Option<PathBuf>,
-    /// If writing via a temp file, this is the final destination path.
-    target_path: Option<PathBuf>,
+    /// If writing via a temp file, the temp file to rename on Drop.
+    temp: Option<TempTarget>,
 }
 
 #[async_trait]
@@ -76,12 +280,12 @@ impl FsFile for LocalFile {
 
 impl Drop for LocalFile {
     fn drop(&mut self) {
-        // Commit the temp file to the target path if we have one.
-        // On Unix, renaming an open file works fine.
-        if let (Some(temp), Some(target)) =
-            (&self.temp_path, &self.target_path)
-        {
-            let _ = fs::rename(temp, target);
+        // Commit the temp file to the target path if we have one. `tokio`'s
+        // `File` writes straight to the descriptor, so the bytes are in the
+        // kernel by the time the rename publishes them; on Unix renaming an
+        // open file works fine.
+        if let Some(temp) = self.temp.take() {
+            let _ = temp.commit();
         }
     }
 }
@@ -277,34 +481,16 @@ impl LocalFs {
         path.parent().and_then(|p| self.lookup_path(p))
     }
 
-    /// Create a temporary file in the same directory as the target path.
+    /// Create a temp file in the target's directory for an atomic write,
+    /// and return it together with an async handle for its content.
     ///
-    /// Returns the temp file path and an open `tokio::fs::File` handle.
     /// The temp file is guaranteed to be on the same filesystem as the
-    /// target, so a subsequent `rename` is atomic.
+    /// target, so the later `rename` is atomic.
     async fn create_temp_file(
         target: &Path,
-    ) -> Result<(PathBuf, tokio::fs::File)> {
-        let parent = match target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(
-            ".cocomo_tmp_{}_{}_{:06}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-            counter,
-        ));
-
-        let file = tokio::fs::File::create(&temp_path).await.map_err(|e| {
-            wrap(e, crate::error::FsOperation::Write, target.to_path_buf())
-        })?;
-
-        Ok((temp_path, file))
+    ) -> Result<(TempTarget, tokio::fs::File)> {
+        let (temp, file) = TempTarget::create(target)?;
+        Ok((temp, tokio::fs::File::from_std(file.into_file())))
     }
 
     /// Build metadata from a `fs_err::DirEntry`.
@@ -462,7 +648,7 @@ impl LocalFs {
         path: &Path,
         mode: OpenMode,
     ) -> Result<Box<dyn FsFile>> {
-        let (file, temp_path, target_path) = match mode {
+        let (file, temp) = match mode {
             OpenMode::Read => {
                 let file = tokio::fs::File::open(path).await.map_err(|e| {
                     wrap(
@@ -471,12 +657,12 @@ impl LocalFs {
                         path.to_path_buf(),
                     )
                 })?;
-                (file, None, None)
+                (file, None)
             }
             OpenMode::Write => {
                 // Write to a temp file so that the final rename is atomic.
-                let (temp_path, file) = Self::create_temp_file(path).await?;
-                (file, Some(temp_path), Some(path.to_path_buf()))
+                let (temp, file) = Self::create_temp_file(path).await?;
+                (file, Some(temp))
             }
             OpenMode::Append => {
                 let file = tokio::fs::OpenOptions::new()
@@ -491,7 +677,7 @@ impl LocalFs {
                             path.to_path_buf(),
                         )
                     })?;
-                (file, None, None)
+                (file, None)
             }
         };
 
@@ -517,8 +703,7 @@ impl LocalFs {
         Ok(Box::new(LocalFile {
             inner: file,
             meta: metadata,
-            temp_path,
-            target_path,
+            temp,
         }))
     }
 
@@ -610,17 +795,26 @@ impl LocalFs {
     }
 
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
-        // Write to a temp file first, then atomically rename to the target.
-        let (temp_path, _file) = Self::create_temp_file(path).await?;
-        fs_err::tokio::write(&temp_path, &data).await.map_err(|e| {
-            wrap(e, crate::error::FsOperation::Write, temp_path.clone())
-        })?;
-        fs_err::rename(&temp_path, path).map_err(|e| {
-            // Best-effort cleanup of the temp file on rename failure.
-            let _ = fs::remove_file(&temp_path);
-            wrap(e, crate::error::FsOperation::Write, path.to_path_buf())
-        })?;
-        Ok(())
+        // Write to an exclusive, unguessable temp file first, then
+        // atomically rename it over the target.
+        let (temp, mut file) = TempTarget::create(path)?;
+        let written = (|| -> io::Result<()> {
+            use std::io::Write;
+            file.write_all(&data)?;
+            file.flush()?;
+            // The content must be on stable storage before the rename
+            // publishes it as the target.
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(e) = written {
+            // The target was never touched, so a failed write leaves it
+            // intact and no half-written temp file behind.
+            temp.cleanup();
+            return Err(wrap(e, FsOperation::Write, temp.path.clone()));
+        }
+        temp.commit()
     }
 
     #[allow(dead_code)]
@@ -862,16 +1056,16 @@ impl NodeFileSystem for LocalFs {
         let path = node.path();
 
         // Delegate to the path-based open, but capture metadata from cache.
-        let (file, temp_path, target_path) = match mode {
+        let (file, temp) = match mode {
             OpenMode::Read => {
                 let file = tokio::fs::File::open(path).await.map_err(|e| {
                     wrap(e, FsOperation::Open, path.to_path_buf())
                 })?;
-                (file, None, None)
+                (file, None)
             }
             OpenMode::Write => {
-                let (temp_path, file) = Self::create_temp_file(path).await?;
-                (file, Some(temp_path), Some(path.to_path_buf()))
+                let (temp, file) = Self::create_temp_file(path).await?;
+                (file, Some(temp))
             }
             OpenMode::Append => {
                 let file = tokio::fs::OpenOptions::new()
@@ -882,15 +1076,14 @@ impl NodeFileSystem for LocalFs {
                     .map_err(|e| {
                         wrap(e, FsOperation::Write, path.to_path_buf())
                     })?;
-                (file, None, None)
+                (file, None)
             }
         };
 
         Ok(Box::new(LocalFile {
             inner: file,
             meta: node.metadata().clone(),
-            temp_path,
-            target_path,
+            temp,
         }))
     }
 
@@ -1533,6 +1726,169 @@ mod tests {
 
         let content = fs.read(&path, None).await.unwrap();
         assert_eq!(content, data);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_preserves_existing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir().join("write_preserve_mode");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let path = base.join("private.txt");
+        fs.write(&path, Bytes::from_static(b"old")).await.unwrap();
+        // A 0600 file must stay 0600 across an atomic replace: the temp
+        // file carries the target's mode into the rename.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        fs.write(&path, Bytes::from_static(b"new")).await.unwrap();
+
+        assert_eq!(&*fs.read(&path, None).await.unwrap(), b"new");
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "replacing a file must keep its mode");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn temp_targets_are_unique_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir().join("temp_target_private");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let path = base.join("target.txt");
+
+        // Two concurrent writes to the same target get distinct names, so
+        // neither can observe or clobber the other's temp file, and both
+        // start out owner-read/write only.
+        let (t1, f1) = TempTarget::create(&path).unwrap();
+        let (t2, f2) = TempTarget::create(&path).unwrap();
+        assert_ne!(t1.path, t2.path);
+        for temp in [&t1, &t2] {
+            let mode = fs_err::symlink_metadata(&temp.path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "a fresh temp file must be private");
+        }
+        drop((f1, f2));
+        t1.cleanup();
+        t2.cleanup();
+        assert_eq!(fs_err::read_dir(&base).unwrap().count(), 0);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_write_preserves_existing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir().join("open_write_preserve_mode");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let path = base.join("executable.sh");
+        fs_err::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut handle = fs.open(&path, OpenMode::Write).await.unwrap();
+        handle.write_all(b"#!/bin/sh\necho hi\n").await.unwrap();
+        handle.flush().await.unwrap();
+        drop(handle);
+
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "a streamed write must keep its mode");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn write_leaves_no_temp_files_behind() {
+        let base = temp_dir().join("write_no_temp_leftovers");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let path = base.join("clean.txt");
+        fs.write(&path, Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        fs.write(&path, Bytes::from_static(b"payload2"))
+            .await
+            .unwrap();
+
+        let names: Vec<String> = fs_err::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["clean.txt".to_string()]);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_write_leaves_no_temp_file_behind() {
+        let base = temp_dir().join("failed_write_no_temp");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        // Renaming a file over a directory fails, so the write must clean
+        // up the temp file it already created.
+        let dir_target = base.join("blocked");
+        fs_err::create_dir(&dir_target).unwrap();
+
+        let result = fs.write(&dir_target, Bytes::from_static(b"x")).await;
+        assert!(result.is_err());
+
+        let names: Vec<String> = fs_err::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["blocked".to_string()]);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_does_not_follow_symlink_at_target() {
+        let base = temp_dir().join("write_symlink_target");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let victim = base.join("victim.txt");
+        fs_err::write(&victim, "do not touch").unwrap();
+        let link = base.join("link.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        fs.write(&link, Bytes::from_static(b"new content"))
+            .await
+            .unwrap();
+
+        // The rename replaces the symlink itself instead of writing through
+        // it, so the victim keeps its content.
+        assert_eq!(fs_err::read_to_string(&victim).unwrap(), "do not touch");
+        assert!(
+            !fs_err::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(&*fs.read(&link, None).await.unwrap(), b"new content");
 
         fs_err::remove_dir_all(&base).ok();
     }
