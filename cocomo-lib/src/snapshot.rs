@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use crate::{
     FsError, Result,
+    atomic::{self, FilePermissions},
     fs::NodeFileSystem,
     node::Node,
     scan::{ScanConfig, ScanEntry, ScanResult, scan_directory_node},
@@ -245,14 +246,22 @@ impl Snapshot {
     }
 
     /// Save this snapshot to a file.
+    ///
+    /// The write goes through a temp file and a rename, so an interrupted
+    /// save leaves the previous snapshot intact, and the file is written
+    /// owner-read/write only since it lists local paths.
     pub async fn save_to_file(&self, path: &Path) -> Result<()> {
         let content = self.to_toml()?;
-        fs_err::tokio::write(path, content).await.map_err(|e| {
-            crate::error::FsError::Io {
-                operation: crate::error::FsOperation::Write,
-                path: path.to_path_buf(),
-                message: format!("failed to write snapshot file: {e}"),
-            }
+        atomic::write_atomic_async(
+            path,
+            content.into_bytes(),
+            FilePermissions::Private,
+        )
+        .await
+        .map_err(|e| crate::error::FsError::Io {
+            operation: crate::error::FsOperation::Write,
+            path: path.to_path_buf(),
+            message: format!("failed to write snapshot file: {e}"),
         })
     }
 
@@ -746,5 +755,59 @@ mod tests {
             }
             other => panic!("expected Err(Incomplete), got {other:?}"),
         }
+    }
+
+    // -- Atomic write tests --
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_to_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.snap");
+        let snap = Snapshot::new(ProviderId::local(), PathBuf::from("/data"));
+
+        snap.save_to_file(&path).await.unwrap();
+
+        // A saved snapshot exposes local paths, so it must not be readable
+        // by anyone else, regardless of the process umask.
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_to_file_failure_leaves_previous_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.snap");
+        let snap = Snapshot::new(ProviderId::local(), PathBuf::from("/data"));
+        snap.save_to_file(&path).await.unwrap();
+        let before = fs_err::read_to_string(&path).unwrap();
+
+        // No temp file can be created in a directory that cannot be written
+        // to, so the save fails before the target is touched.
+        fs_err::set_permissions(
+            dir.path(),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        let result = snap.save_to_file(&path).await;
+        fs_err::set_permissions(
+            dir.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), before);
+        let leftovers: Vec<_> = fs_err::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != std::ffi::OsStr::new("snap.snap"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
     }
 }

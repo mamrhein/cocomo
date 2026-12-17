@@ -13,7 +13,7 @@
 use std::{
     collections::HashMap,
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs, io,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -30,11 +30,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
-use getrandom::{SysRng, rand_core::TryRng};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::codec::Decoder;
 
 use crate::{
+    atomic::{self, FilePermissions, TempTarget},
     error::{FsError, FsOperation, Result, wrap},
     file::FsFile,
     fs::{
@@ -45,214 +45,6 @@ use crate::{
     meta::Metadata,
     node::{Node, NodeKind, SymlinkTarget, UserPermissions},
 };
-
-/// An atomic write in progress: an unguessable temporary file next to the
-/// target plus the attributes of the file it replaces.
-///
-/// The temp file is opened with `create_new` (`O_EXCL`) under a name that
-/// cannot be guessed, so neither a pre-created file nor a planted symlink
-/// at that name is ever truncated or followed. Its content lives under
-/// owner-read/write mode until [`TempTarget::commit`] renames it into
-/// place, so a concurrent reader never sees a partial file and never sees
-/// the new content under a looser mode than the target had.
-struct TempTarget {
-    /// Path of the temporary file, in the target's parent directory.
-    path: PathBuf,
-    /// Final destination of the rename.
-    target: PathBuf,
-    /// Attributes of the file being replaced, captured before the temp
-    /// file was created, or `None` when the target does not exist yet.
-    source: Option<fs::Metadata>,
-}
-
-impl TempTarget {
-    /// Create a fresh temporary file for an atomic write of `target`.
-    ///
-    /// Returns the temp file handle together with the bookkeeping needed
-    /// to publish or discard it.
-    fn create(target: &Path) -> Result<(Self, fs_err::File)> {
-        let parent = match target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        // The attributes of whatever the path currently holds. A symlink
-        // is described by its own metadata: the rename below replaces the
-        // link, it never writes through it.
-        let source = match fs_err::symlink_metadata(target) {
-            Ok(meta) => Some(meta),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(wrap(
-                    e,
-                    FsOperation::Resolve,
-                    target.to_path_buf(),
-                ));
-            }
-        };
-
-        let base_name =
-            target.file_name().unwrap_or_else(|| OsStr::new("cocomo"));
-        // A collision is practically impossible with a 128-bit random
-        // suffix, but `create_new` refuses to clobber instead of silently
-        // winning the race, so retry with a fresh name.
-        let mut last_err = None;
-        for _ in 0..4 {
-            let suffix = temp_file_name(base_name).map_err(|e| {
-                wrap(e, FsOperation::Write, target.to_path_buf())
-            })?;
-            let path = parent.join(suffix);
-            let mut opts = fs_err::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use fs_err::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600).custom_flags(O_NOFOLLOW);
-            }
-            match opts.open(&path) {
-                Ok(file) => {
-                    return Ok((
-                        Self {
-                            path,
-                            target: target.to_path_buf(),
-                            source,
-                        },
-                        file,
-                    ));
-                }
-                Err(e) => {
-                    if e.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(wrap(
-                            e,
-                            FsOperation::Write,
-                            target.to_path_buf(),
-                        ));
-                    }
-                    last_err = Some(e);
-                }
-            }
-        }
-        Err(wrap(
-            last_err.unwrap_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "temporary file name collision",
-                )
-            }),
-            FsOperation::Write,
-            target.to_path_buf(),
-        ))
-    }
-
-    /// Rename the temporary file over the target, the atomic publication
-    /// point of the write.
-    fn commit(&self) -> Result<()> {
-        self.preserve_attributes();
-        match fs_err::rename(&self.path, &self.target) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // A rename that cannot happen (the target is a directory,
-                // say) must not leave the temp file for the next scan.
-                self.cleanup();
-                Err(wrap(e, FsOperation::Write, self.target.clone()))
-            }
-        }
-    }
-
-    /// Discard the temporary file after a failed write.
-    ///
-    /// Best-effort: the target was not touched, so a leftover temp file is
-    /// noise, never corruption.
-    fn cleanup(&self) {
-        let _ = fs_err::remove_file(&self.path);
-    }
-
-    /// Carry the replaced file's access attributes onto the temp file.
-    ///
-    /// A replacement keeps the mode, ACLs, and extended attributes the
-    /// target had; a new file stays owner-read/write only. Failures are
-    /// skipped: a filesystem without xattrs or permission bits must not
-    /// fail the write that is already complete.
-    fn preserve_attributes(&self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = self
-                .source
-                .as_ref()
-                .map(|m| m.permissions().mode() & 0o7777)
-                .unwrap_or(0o600);
-            // The mode passed to `open` is masked by the umask, so the
-            // intended bits are set explicitly here.
-            let _ = fs::set_permissions(
-                &self.path,
-                fs::Permissions::from_mode(mode),
-            );
-            if self.source.as_ref().is_some_and(|m| m.is_file()) {
-                copy_xattrs(&self.target, &self.path);
-            }
-        }
-        #[cfg(not(unix))]
-        if let Some(meta) = &self.source {
-            // Only the read-only flag is representable on this platform.
-            let _ = fs_err::set_permissions(&self.path, meta.permissions());
-        }
-    }
-}
-
-/// Build an unguessable temporary file name for the node `base_name`.
-///
-/// The name stays hidden (leading dot) and keeps the target's name for
-/// debugging, but the random suffix is what keeps a shared directory safe:
-/// an attacker cannot pre-create the path we are about to open.
-fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
-    let mut random = [0u8; 16];
-    SysRng
-        .try_fill_bytes(&mut random)
-        .map_err(|e| io::Error::other(format!("no entropy available: {e}")))?;
-    let mut name = OsString::from(".cocomo-");
-    name.push(base_name);
-    name.push(".");
-    name.push(hex::encode(random));
-    Ok(name)
-}
-
-/// The `O_NOFOLLOW` flag of the platform, where it is known.
-///
-/// `O_EXCL` alone already refuses a path that exists, symlink included; the
-/// flag additionally pins the open to the last path component, so a path
-/// swap between the collision check and the open cannot redirect the write
-/// to a different inode.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NOFOLLOW: i32 = 0o200000;
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0o100;
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0;
 
 /// A file handle backed by a local `tokio::fs::File`.
 pub struct LocalFile {
@@ -510,7 +302,10 @@ impl LocalFs {
     async fn create_temp_file(
         target: &Path,
     ) -> Result<(TempTarget, tokio::fs::File)> {
-        let (temp, file) = TempTarget::create(target)?;
+        let (temp, file) =
+            TempTarget::create(target, FilePermissions::Preserve).map_err(
+                |e| wrap(e, FsOperation::Write, target.to_path_buf()),
+            )?;
         Ok((temp, tokio::fs::File::from_std(file.into_file())))
     }
 
@@ -844,24 +639,8 @@ impl LocalFs {
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
         // Write to an exclusive, unguessable temp file first, then
         // atomically rename it over the target.
-        let (temp, mut file) = TempTarget::create(path)?;
-        let written = (|| -> io::Result<()> {
-            use std::io::Write;
-            file.write_all(&data)?;
-            file.flush()?;
-            // The content must be on stable storage before the rename
-            // publishes it as the target.
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(file);
-        if let Err(e) = written {
-            // The target was never touched, so a failed write leaves it
-            // intact and no half-written temp file behind.
-            temp.cleanup();
-            return Err(wrap(e, FsOperation::Write, temp.path.clone()));
-        }
-        temp.commit()
+        atomic::write_atomic(path, &data, FilePermissions::Preserve)
+            .map_err(|e| wrap(e, FsOperation::Write, path.to_path_buf()))
     }
 
     #[allow(dead_code)]
@@ -1654,6 +1433,9 @@ async fn copy_dir_all(
     .await
 }
 
+#[cfg(unix)]
+use crate::atomic::copy_xattrs;
+
 /// Best-effort copy of `src`'s access attributes to `dst`.
 ///
 /// Failures are skipped, never fatal: mode bits the kernel rejects and
@@ -1663,29 +1445,6 @@ fn preserve_mode(src: &Path, dst: &Path, meta: &fs::Metadata) {
     let _ = fs_err::set_permissions(dst, meta.permissions());
     #[cfg(unix)]
     copy_xattrs(src, dst);
-}
-
-/// Copy user extended attributes and POSIX ACLs from `src` to `dst`.
-///
-/// ACLs ride along as their `system.posix_acl_*` xattrs (Linux); the
-/// remaining `system.*` entries are not settable through the xattr
-/// interface and `security.*` needs privileges, so both are skipped.
-#[cfg(unix)]
-fn copy_xattrs(src: &Path, dst: &Path) {
-    const ACL_XATTRS: [&str; 2] =
-        ["system.posix_acl_access", "system.posix_acl_default"];
-    let Ok(names) = xattr::list(src) else { return };
-    for name in names {
-        let name_str = name.to_string_lossy();
-        let copyable = name_str.starts_with("user.")
-            || ACL_XATTRS.contains(&name_str.as_ref());
-        if !copyable {
-            continue;
-        }
-        if let Ok(Some(value)) = xattr::get(src, &name) {
-            let _ = xattr::set(dst, &name, &value);
-        }
-    }
 }
 
 /// Best-effort restore of the timestamps `meta` describes onto `dst`.
@@ -1859,11 +1618,13 @@ mod tests {
         // Two concurrent writes to the same target get distinct names, so
         // neither can observe or clobber the other's temp file, and both
         // start out owner-read/write only.
-        let (t1, f1) = TempTarget::create(&path).unwrap();
-        let (t2, f2) = TempTarget::create(&path).unwrap();
-        assert_ne!(t1.path, t2.path);
+        let (t1, f1) =
+            TempTarget::create(&path, FilePermissions::Preserve).unwrap();
+        let (t2, f2) =
+            TempTarget::create(&path, FilePermissions::Preserve).unwrap();
+        assert_ne!(t1.path(), t2.path());
         for temp in [&t1, &t2] {
-            let mode = fs_err::symlink_metadata(&temp.path)
+            let mode = fs_err::symlink_metadata(temp.path())
                 .unwrap()
                 .permissions()
                 .mode()

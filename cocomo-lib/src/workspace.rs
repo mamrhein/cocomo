@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Result, SessionConfig,
+    atomic::{self, FilePermissions},
     error::{self, FsError, FsOperation},
 };
 
@@ -135,7 +136,10 @@ pub fn save_workspace_to(workspace: &Workspace, path: &Path) -> Result<()> {
             message: format!("failed to serialize the workspace: {e}"),
         }
     })?;
-    fs_err::write(path, text)
+    // Through a temp file and a rename, so an interrupted save leaves the
+    // previous workspace intact, and owner-read/write only since the file
+    // lists local paths.
+    atomic::write_atomic(path, text.as_bytes(), FilePermissions::Private)
         .map_err(|e| error::wrap(e, FsOperation::Write, path.to_path_buf()))
 }
 
@@ -238,5 +242,68 @@ mod tests {
         fs_err::write(&path, serde_json::to_string(&workspace).unwrap())
             .unwrap();
         assert!(load_workspace_from(&path).is_none());
+    }
+
+    // -- Atomic write tests --
+
+    /// A workspace with a single tab, enough to be worth persisting.
+    fn workspace_named(name: &str) -> Workspace {
+        let mut workspace = Workspace::new();
+        workspace
+            .windows
+            .push(WindowWorkspace::new(vec![config_named(name)], 0));
+        workspace
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_workspace_to_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+
+        save_workspace_to(&workspace_named("alpha"), &path).unwrap();
+
+        // A saved workspace exposes local paths, so it must not be readable
+        // by anyone else, regardless of the process umask.
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_workspace_to_failure_leaves_previous_content() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        save_workspace_to(&workspace_named("alpha"), &path).unwrap();
+        let before = fs_err::read_to_string(&path).unwrap();
+
+        // No temp file can be created in a directory that cannot be written
+        // to, so the save fails before the target is touched.
+        fs_err::set_permissions(
+            dir.path(),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        let result = save_workspace_to(&workspace_named("beta"), &path);
+        fs_err::set_permissions(
+            dir.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), before);
+        let leftovers: Vec<_> = fs_err::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name() != std::ffi::OsStr::new("workspace.json")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
     }
 }

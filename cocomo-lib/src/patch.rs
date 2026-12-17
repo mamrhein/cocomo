@@ -28,7 +28,10 @@ use fs_err::tokio as tokio_fs;
 use similar::{DiffOp, DiffTag, capture_diff_slices};
 use thiserror::Error;
 
-use crate::text::{TextCompareSettings, compare_texts, diff_algorithm};
+use crate::{
+    atomic::{self, FilePermissions},
+    text::{TextCompareSettings, compare_texts, diff_algorithm},
+};
 
 // ---------------------------------------------------------------------------
 // Patch errors
@@ -659,11 +662,17 @@ pub async fn apply_patch(
         output.push('\n');
     }
 
-    tokio_fs::write(target_path, &output).await.map_err(|e| {
-        PatchError::Io {
-            path: target_path.to_path_buf(),
-            source: e,
-        }
+    // Through a temp file and a rename, so a failed or interrupted write
+    // leaves the previous content intact instead of a half-patched file.
+    atomic::write_atomic_async(
+        target_path,
+        output.into_bytes(),
+        FilePermissions::Preserve,
+    )
+    .await
+    .map_err(|e| PatchError::Io {
+        path: target_path.to_path_buf(),
+        source: e,
     })?;
 
     if !fuzzed.is_empty() {
@@ -775,6 +784,8 @@ fn match_hunk(target: &[String], hunk: &PatchHunk, start: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{ffi::OsStr, fs};
+
     use super::*;
     use crate::text::TextCompareSettings;
 
@@ -1170,6 +1181,95 @@ index abc1234..def5678 100644
         assert!(
             diff.contains("-b\n-b"),
             "orphan block must stay contiguous: {diff}"
+        );
+    }
+
+    // -- Atomic write tests --
+
+    /// A patch that replaces the single line of the target file.
+    fn replace_line_patch(old: &str, new: &str) -> String {
+        format!("--- a/f.txt\n+++ b/f.txt\n@@ -1,1 +1,1 @@\n-{old}\n+{new}\n")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_patch_replaces_read_only_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        fs_err::write(&path, "old\n").unwrap();
+        // A direct write to the target would fail with `EACCES`; writing to
+        // a temp file and renaming replaces the file regardless.
+        fs_err::set_permissions(&path, fs::Permissions::from_mode(0o444))
+            .unwrap();
+
+        let result =
+            apply_patch(&path, &replace_line_patch("old", "new")).await;
+
+        assert!(matches!(result, Ok(PatchResult::Applied)), "{result:?}");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "new\n");
+        // The replacement keeps the mode the target had.
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_patch_preserves_existing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        fs_err::write(&path, "old\n").unwrap();
+        fs_err::set_permissions(&path, fs::Permissions::from_mode(0o640))
+            .unwrap();
+
+        apply_patch(&path, &replace_line_patch("old", "new"))
+            .await
+            .unwrap();
+
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_patch_failure_leaves_target_intact() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        fs_err::write(&path, "old\n").unwrap();
+        fs_err::set_permissions(&path, fs::Permissions::from_mode(0o644))
+            .unwrap();
+        // No temp file can be created in a directory that cannot be written
+        // to, so the write fails before the target is touched.
+        fs_err::set_permissions(dir.path(), fs::Permissions::from_mode(0o500))
+            .unwrap();
+
+        let result =
+            apply_patch(&path, &replace_line_patch("old", "new")).await;
+
+        // Restore the mode so `tempdir` can clean the directory up.
+        fs_err::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .unwrap();
+
+        assert!(matches!(result, Err(PatchError::Io { .. })), "{result:?}");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "old\n");
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let leftovers: Vec<_> = fs_err::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != OsStr::new("f.txt"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
         );
     }
 }

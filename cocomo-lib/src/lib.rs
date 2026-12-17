@@ -62,6 +62,7 @@
 
 #![forbid(unsafe_code)]
 
+mod atomic;
 pub mod compare;
 pub mod error;
 pub mod file;

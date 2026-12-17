@@ -40,10 +40,7 @@
 
 use std::{
     collections::BTreeMap,
-    env,
-    ffi::OsStr,
-    fmt, fs, io,
-    io::Write as _,
+    env, fmt, io,
     path::{Path, PathBuf},
 };
 
@@ -62,6 +59,7 @@ use thiserror::Error;
 
 use crate::{
     CompareConfig,
+    atomic::{self, FilePermissions, create_private_dir},
     fs::CopyOptions,
     provider::{Provider, ProviderError},
 };
@@ -863,153 +861,21 @@ pub struct ResolvedProfiles {
 /// The key should be a hex-encoded 32-byte value (64 hex characters).
 pub const MASTER_KEY_ENV: &str = "COCOMO_MASTER_KEY";
 
-/// Create a directory (and its parents) with owner-only permissions.
-///
-/// The state directory holds the profile store and the master key, so it
-/// must not be readable by anyone else, not even momentarily while a file
-/// is being created. On Windows this falls back to the default ACL, which
-/// already restricts `%APPDATA%` to the current user.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-
-        // `DirBuilder` has no stable recursive mode, and `fs::create_dir_all`
-        // would apply the process umask to every directory it creates.
-        let mut created = PathBuf::new();
-        for component in dir.components() {
-            created.push(component);
-            if created.is_dir() {
-                continue;
-            }
-            // `fs_err` has no `DirBuilder`, hence the plain `std` one.
-            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&created)
-            {
-                // Tolerate a concurrent creator, but not a plain file that
-                // happens to sit where the state directory belongs.
-                if !created.is_dir() {
-                    return Err(e);
-                }
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
-}
-
-/// Restrict a path to owner-read/write only (0o600).
-///
-/// Unix only; on other platforms the platform ACL applies.
-#[cfg(unix)]
-fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-/// Verify that a secret-bearing file ended up private.
-///
-/// A filesystem that silently ignores permission bits (a FAT volume, some
-/// network mounts) would expose the master key, so the write is reported as
-/// failed rather than trusted. On Windows the default ACL cannot be checked
-/// this way and is assumed to be sufficient.
-#[cfg(unix)]
-fn verify_owner_only_permissions(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is {:04o}, not owner-read/write only (0600); its \
-                 filesystem does not support POSIX permissions",
-                path.display(),
-                mode
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Write `content` to `path` atomically, restricting it to the owner.
 ///
-/// The file is created as a same-directory temporary file with `create_new`
-/// (`O_EXCL`, which also refuses a pre-existing symlink) and mode 0600, so
-/// the content is never world-readable, not even for the moment between
-/// creation and the permission fix-up. After an `fsync` the temporary file
-/// is renamed over the target, which replaces an existing file atomically:
-/// a crash or a full disk leaves either the previous or the new content,
+/// The store and the config file hold encrypted secrets and the master key,
+/// so they are created owner-read/write only and replaced atomically: a
+/// crash or a full disk leaves either the previous or the new content,
 /// never a truncated file.
-///
-/// On non-Unix platforms the mode bits are unavailable and the platform
-/// default ACL applies; atomicity is unaffected.
 fn write_private_file(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        // The state directory must not be readable by anyone else, not
+        // even momentarily while the file is being created.
         create_private_dir(parent)?;
     }
-
-    let tmp = private_temp_path(path);
-    let mut opts = fs_err::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use fs_err::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-
-    let write = (|| -> io::Result<()> {
-        file.write_all(content.as_bytes())?;
-        file.flush()?;
-        // The key must be on stable storage before the rename makes it the
-        // file the next run reads.
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(e) = write {
-        // Never leave a half-written secret behind for the next run to trip
-        // over; the target file was not touched, so it is still intact.
-        let _ = fs_err::remove_file(&tmp);
-        return Err(e);
-    }
-
-    // The mode passed to `open` is masked by the umask: set it explicitly,
-    // so neither a permissive nor a restrictive umask wins.
-    #[cfg(unix)]
-    set_owner_only_permissions(&tmp)?;
-    // The rename is the atomic publication point: readers either see the old
-    // file or the new one, never a partial write.
-    if let Err(e) = fs_err::rename(&tmp, path) {
-        let _ = fs_err::remove_file(&tmp);
-        return Err(e);
-    }
-
-    #[cfg(unix)]
-    verify_owner_only_permissions(path)?;
-    Ok(())
-}
-
-/// Path of a unique temporary file next to `path`.
-///
-/// Same directory is a requirement: `rename` is only atomic within one
-/// filesystem. The name combines the process id and a counter so concurrent
-/// writers pick distinct temporaries.
-fn private_temp_path(path: &Path) -> PathBuf {
-    static COUNTER: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .unwrap_or_else(|| OsStr::new("cocomo"))
-        .to_os_string();
-    let mut tmp = name;
-    tmp.push(format!(".tmp-{}-{}", std::process::id(), seq));
-    path.with_file_name(tmp)
+    atomic::write_atomic(path, content.as_bytes(), FilePermissions::Private)
 }
 
 /// Return the default profile store path.
@@ -1321,7 +1187,7 @@ fn write_compare_defaults(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{fs, path::Path};
 
     use tempfile::tempdir;
 
