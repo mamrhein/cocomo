@@ -31,7 +31,10 @@
 
 use std::{
     collections::BTreeMap,
-    env, fmt, fs, io,
+    env,
+    ffi::OsStr,
+    fmt, fs, io,
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -392,19 +395,16 @@ impl ProfileStore {
             ))
         })?;
 
-        fs_err::create_dir_all(dir).map_err(ProfileError::Io)?;
+        // The store holds encrypted secrets: create it and its files private
+        // from the start, and replace them atomically.
+        create_private_dir(dir).map_err(ProfileError::Io)?;
 
         let collection = ProfileCollection::new(profiles.to_vec());
         let content = toml::to_string_pretty(&collection)
             .map_err(|e| ProfileError::Toml(e.to_string()))?;
 
-        fs_err::write(&self.store_path, content).map_err(ProfileError::Io)?;
-
-        // Restrict the store file to owner-read/write only.
-        set_owner_only_permissions(&self.store_path)
-            .map_err(ProfileError::Io)?;
-
-        Ok(())
+        write_private_file(&self.store_path, &content)
+            .map_err(ProfileError::Io)
     }
 
     // ── CRUD operations ──
@@ -660,21 +660,153 @@ impl ProfileStore {
 /// The key should be a hex-encoded 32-byte value (64 hex characters).
 pub const MASTER_KEY_ENV: &str = "COCOMO_MASTER_KEY";
 
-/// Restrict file permissions to owner-read/write only (0o600).
+/// Create a directory (and its parents) with owner-only permissions.
 ///
-/// On Unix this prevents other users from reading the profile store.
-/// On Windows this is a no-op since the default ACL is already sufficient.
-fn set_owner_only_permissions(path: &std::path::Path) -> io::Result<()> {
+/// The state directory holds the profile store and the master key, so it
+/// must not be readable by anyone else, not even momentarily while a file
+/// is being created. On Windows this falls back to the default ACL, which
+/// already restricts `%APPDATA%` to the current user.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        use std::os::unix::fs::DirBuilderExt;
+
+        // `DirBuilder` has no stable recursive mode, and `fs::create_dir_all`
+        // would apply the process umask to every directory it creates.
+        let mut created = PathBuf::new();
+        for component in dir.components() {
+            created.push(component);
+            if created.is_dir() {
+                continue;
+            }
+            // `fs_err` has no `DirBuilder`, hence the plain `std` one.
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&created)
+            {
+                // Tolerate a concurrent creator, but not a plain file that
+                // happens to sit where the state directory belongs.
+                if !created.is_dir() {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        Ok(())
+        fs::create_dir_all(dir)
     }
+}
+
+/// Restrict a path to owner-read/write only (0o600).
+///
+/// Unix only; on other platforms the platform ACL applies.
+#[cfg(unix)]
+fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+/// Verify that a secret-bearing file ended up private.
+///
+/// A filesystem that silently ignores permission bits (a FAT volume, some
+/// network mounts) would expose the master key, so the write is reported as
+/// failed rather than trusted. On Windows the default ACL cannot be checked
+/// this way and is assumed to be sufficient.
+#[cfg(unix)]
+fn verify_owner_only_permissions(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is {:04o}, not owner-read/write only (0600); its \
+                 filesystem does not support POSIX permissions",
+                path.display(),
+                mode
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Write `content` to `path` atomically, restricting it to the owner.
+///
+/// The file is created as a same-directory temporary file with `create_new`
+/// (`O_EXCL`, which also refuses a pre-existing symlink) and mode 0600, so
+/// the content is never world-readable, not even for the moment between
+/// creation and the permission fix-up. After an `fsync` the temporary file
+/// is renamed over the target, which replaces an existing file atomically:
+/// a crash or a full disk leaves either the previous or the new content,
+/// never a truncated file.
+///
+/// On non-Unix platforms the mode bits are unavailable and the platform
+/// default ACL applies; atomicity is unaffected.
+fn write_private_file(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_dir(parent)?;
+    }
+
+    let tmp = private_temp_path(path);
+    let mut opts = fs_err::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+
+    let write = (|| -> io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        // The key must be on stable storage before the rename makes it the
+        // file the next run reads.
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write {
+        // Never leave a half-written secret behind for the next run to trip
+        // over; the target file was not touched, so it is still intact.
+        let _ = fs_err::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // The mode passed to `open` is masked by the umask: set it explicitly,
+    // so neither a permissive nor a restrictive umask wins.
+    #[cfg(unix)]
+    set_owner_only_permissions(&tmp)?;
+    // The rename is the atomic publication point: readers either see the old
+    // file or the new one, never a partial write.
+    if let Err(e) = fs_err::rename(&tmp, path) {
+        let _ = fs_err::remove_file(&tmp);
+        return Err(e);
+    }
+
+    #[cfg(unix)]
+    verify_owner_only_permissions(path)?;
+    Ok(())
+}
+
+/// Path of a unique temporary file next to `path`.
+///
+/// Same directory is a requirement: `rename` is only atomic within one
+/// filesystem. The name combines the process id and a counter so concurrent
+/// writers pick distinct temporaries.
+fn private_temp_path(path: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("cocomo"))
+        .to_os_string();
+    let mut tmp = name;
+    tmp.push(format!(".tmp-{}-{}", std::process::id(), seq));
+    path.with_file_name(tmp)
 }
 
 /// Return the default profile store path.
@@ -838,9 +970,9 @@ pub fn default_master_key() -> ProfileResult<Vec<u8>> {
 /// Read the master key from one specific config file.
 ///
 /// Falls back to a freshly generated key when neither the environment
-/// nor the file provides one. A failure to persist that fresh key (e.g.
-/// a read-only config directory) is not fatal: the store still works,
-/// its secrets just do not survive this process.
+/// nor the file provides one. Failing to persist that fresh key is an
+/// error: secrets encrypted with an ephemeral key could not be decrypted
+/// on the next run, so the user has to learn about it now.
 fn read_master_key(config_path: &Path) -> ProfileResult<Vec<u8>> {
     if let Ok(hex_key) = env::var(MASTER_KEY_ENV)
         && let Ok(bytes) = hex::decode(&hex_key)
@@ -863,7 +995,9 @@ fn read_master_key(config_path: &Path) -> ProfileResult<Vec<u8>> {
             reason: e.to_string(),
         }
     })?;
-    let _ = write_master_key(config_path, &key);
+    // Propagate: silently swallowing this would encrypt the next secrets
+    // with a key that dies with the process.
+    write_master_key(config_path, &key)?;
     Ok(key)
 }
 
@@ -885,18 +1019,12 @@ fn read_config(config_path: &Path) -> ProfileResult<ConfigFile> {
 /// The file may hold the master key, so it is written with owner-only
 /// permissions.
 fn write_config(config_path: &Path, config: &ConfigFile) -> ProfileResult<()> {
-    if let Some(parent) = config_path.parent() {
-        fs_err::create_dir_all(parent).map_err(ProfileError::Io)?;
-    }
-
     let content = toml::to_string_pretty(config)
         .map_err(|e| ProfileError::Toml(e.to_string()))?;
-    fs_err::write(config_path, content).map_err(ProfileError::Io)?;
 
-    // The master key protects the encrypted secrets: keep it owner-only.
-    set_owner_only_permissions(config_path).map_err(ProfileError::Io)?;
-
-    Ok(())
+    // The master key protects the encrypted secrets: keep it owner-only and
+    // never leave a partially written config behind.
+    write_private_file(config_path, &content).map_err(ProfileError::Io)
 }
 
 /// Persist a freshly generated master key to `config.toml`.
@@ -1777,6 +1905,125 @@ mod tests {
             "permissions should remain owner-read/write only after update"
         );
         cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_directory_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        // A nested store path: the whole chain must end up private, since it
+        // is about to receive the master key and the encrypted secrets.
+        let store_path = dir.path().join("state").join("profiles.toml");
+        let store = ProfileStore::new(store_path.clone(), vec![0xAB; 32]);
+        store
+            .add(Profile::new("dir-perm", ProviderType::Local))
+            .unwrap();
+
+        let mode = fs_err::metadata(store_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "state directory should be owner-only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_file_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_master_key(&path, &[0x42u8; 32]).unwrap();
+
+        let mode =
+            fs_err::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config file should be owner-read/write only");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn master_key_persistence_failure_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        // A read-only directory makes it impossible to persist a fresh key;
+        // the caller must learn about it, otherwise secrets written with the
+        // ephemeral key would be undecryptable on the next run.
+        let locked = dir.path().join("locked");
+        fs_err::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let key_path = locked.join("config.toml");
+        temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            let err = read_master_key(&key_path).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::Io(_)),
+                "expected an I/O error, got {err:?}"
+            );
+        });
+        // Restore write access so the temp directory can be removed.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_store_write_keeps_previous_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("profiles.toml");
+        let store = ProfileStore::new(store_path.clone(), vec![0xAB; 32]);
+        store
+            .add(Profile::new("keep-me", ProviderType::Local))
+            .unwrap();
+        let before = fs_err::read_to_string(&store_path).unwrap();
+
+        // Make the directory read-only: the atomic write must fail before it
+        // touches the existing file, not halfway through replacing it.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let err = store.add(Profile::new("lost", ProviderType::Local));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert!(err.is_err(), "write into a read-only directory should fail");
+
+        assert_eq!(fs_err::read_to_string(&store_path).unwrap(), before);
+        assert_eq!(
+            store.get("keep-me").unwrap().map(|p| p.id),
+            Some("keep-me".into())
+        );
+    }
+
+    #[test]
+    fn write_private_file_replaces_content_without_temporaries() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_private_file(&path, "master_key = \"old\"\n").unwrap();
+        write_private_file(&path, "master_key = \"new\"\n").unwrap();
+
+        assert_eq!(
+            fs_err::read_to_string(&path).unwrap(),
+            "master_key = \"new\"\n"
+        );
+        // A crashed or interrupted write must not leave stray files behind.
+        let leftovers: Vec<_> = fs_err::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy() != "config.toml")
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
+    }
+
+    #[test]
+    fn write_private_file_creates_missing_parent() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested").join("deeper").join("store.toml");
+        write_private_file(&path, "[profile]\n").unwrap();
+        assert!(path.exists());
     }
 
     #[test]
