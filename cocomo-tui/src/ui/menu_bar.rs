@@ -37,7 +37,7 @@ use super::{
 use crate::{
     keys::key_hint,
     menu::{MenuDef, MenuEntry, MenuState, MenuView, item_label},
-    state::TransferMenuState,
+    state::{ChunkStatus, TransferMenuState},
 };
 
 /// Width of the `" | "` divider between menu items.
@@ -74,10 +74,11 @@ pub(super) fn menu_title(menu: &MenuDef) -> Line<'static> {
 fn entry_label(
     entry: &MenuEntry,
     display: Option<&DisplayFilters>,
+    chunks: Option<ChunkStatus>,
     copy: &CopyOptions,
 ) -> Option<String> {
     match entry {
-        MenuEntry::Item(item) => Some(item_label(item, display, copy)),
+        MenuEntry::Item(item) => Some(item_label(item, display, chunks, copy)),
         MenuEntry::SubMenu { label, .. } => Some(format!("{label} \u{25b8}")),
         MenuEntry::Separator => None,
     }
@@ -94,12 +95,13 @@ fn entry_label(
 fn content_widths(
     entries: &[MenuEntry],
     display: Option<&DisplayFilters>,
+    chunks: Option<ChunkStatus>,
     copy: &CopyOptions,
 ) -> (u16, u16) {
     let mut label_width = 0u16;
     let mut hint_width = 0u16;
     for entry in entries {
-        if let Some(label) = entry_label(entry, display, copy) {
+        if let Some(label) = entry_label(entry, display, chunks, copy) {
             label_width = label_width.max(label.chars().count() as u16);
         }
         if let Some(hint) = entry.cmd().and_then(key_hint) {
@@ -130,9 +132,11 @@ pub(super) fn dropdown_rect(
     bar_pos: usize,
     bar_origin: Position,
     display: Option<&DisplayFilters>,
+    chunks: Option<ChunkStatus>,
     copy: &CopyOptions,
 ) -> Rect {
-    let (label_width, hint_width) = content_widths(def.entries, display, copy);
+    let (label_width, hint_width) =
+        content_widths(def.entries, display, chunks, copy);
     // The row itself is `▸ label… hint `, the box adds two border columns.
     Rect {
         x: bar_origin.x
@@ -154,9 +158,11 @@ pub(super) fn flyout_rect(
     parent_row: usize,
     dropdown: Rect,
     display: Option<&DisplayFilters>,
+    chunks: Option<ChunkStatus>,
     copy: &CopyOptions,
 ) -> Rect {
-    let (label_width, hint_width) = content_widths(children, display, copy);
+    let (label_width, hint_width) =
+        content_widths(children, display, chunks, copy);
     Rect {
         x: dropdown.x + dropdown.width - 1,
         y: dropdown.y + parent_row as u16,
@@ -263,6 +269,10 @@ pub(super) struct MenuDropdownProps {
     /// state-dependent `show`/`hide` labels (`None` without a directory
     /// session).
     pub(super) display: Option<DisplayFilters>,
+    /// The active text session's chunk show-mask, used to resolve the
+    /// state-dependent `show`/`hide` labels of the chunk toggles (`None`
+    /// without a text session).
+    pub(super) chunks: Option<ChunkStatus>,
     /// The effective copy options, used to resolve the state-dependent
     /// copy toggle labels.
     pub(super) copy: CopyOptions,
@@ -296,8 +306,12 @@ pub(super) fn MenuDropdown(
     let Some(def) = menu.menu() else {
         return element!(Modal(open: false)).into_any();
     };
-    let (label_width, hint_width) =
-        content_widths(def.entries, props.display.as_ref(), &props.copy);
+    let (label_width, hint_width) = content_widths(
+        def.entries,
+        props.display.as_ref(),
+        props.chunks,
+        &props.copy,
+    );
     let rect = props.rect;
     element!(
         Positioned(
@@ -322,6 +336,7 @@ pub(super) fn MenuDropdown(
                             props.view,
                             &props.transfers,
                             props.display.as_ref(),
+                            props.chunks,
                             &props.copy,
                             theme,
                         ),
@@ -345,6 +360,8 @@ pub(super) struct MenuFlyoutProps {
     pub(super) view: Option<MenuView>,
     /// The active session's display filters.
     pub(super) display: Option<DisplayFilters>,
+    /// The active text session's chunk show-mask.
+    pub(super) chunks: Option<ChunkStatus>,
     /// The effective copy options, used to resolve the state-dependent
     /// copy toggle labels.
     pub(super) copy: CopyOptions,
@@ -374,8 +391,12 @@ pub(super) fn MenuFlyout(
     let Some(children) = menu.sub_entries() else {
         return element!(Modal(open: false)).into_any();
     };
-    let (label_width, hint_width) =
-        content_widths(children, props.display.as_ref(), &props.copy);
+    let (label_width, hint_width) = content_widths(
+        children,
+        props.display.as_ref(),
+        props.chunks,
+        &props.copy,
+    );
     let rect = props.rect;
     element!(
         Positioned(
@@ -400,6 +421,7 @@ pub(super) fn MenuFlyout(
                             props.view,
                             &props.transfers,
                             props.display.as_ref(),
+                            props.chunks,
                             &props.copy,
                             theme,
                         ),
@@ -431,6 +453,7 @@ fn dropdown_row(
     view: Option<MenuView>,
     transfers: &TransferMenuState,
     display: Option<&DisplayFilters>,
+    chunks: Option<ChunkStatus>,
     copy: &CopyOptions,
     theme: CocomoTheme,
 ) -> Line<'static> {
@@ -442,7 +465,7 @@ fn dropdown_row(
         return Line::from("\u{2500}".repeat(width as usize))
             .style(theme.border);
     }
-    let label = entry_label(entry, display, copy).unwrap_or_default();
+    let label = entry_label(entry, display, chunks, copy).unwrap_or_default();
     let label_pad = " ".repeat(
         label_width.saturating_sub(label.chars().count() as u16) as usize,
     );
@@ -577,8 +600,15 @@ mod tests {
     fn dropdown_rect_anchors_under_its_title() {
         let items = titles();
         for (index, def) in MENUS.iter().enumerate() {
-            let rect =
-                dropdown_rect(&items, def, index, BAR_ORIGIN, None, &copy());
+            let rect = dropdown_rect(
+                &items,
+                def,
+                index,
+                BAR_ORIGIN,
+                None,
+                None,
+                &copy(),
+            );
             let title_x =
                 tabs_item_x(&items, index, DIVIDER_WIDTH).unwrap() + 1;
             assert_eq!(rect.x, title_x, "menu {}", def.title);
@@ -644,6 +674,7 @@ mod tests {
             def,
             menu.bar_index,
             BAR_ORIGIN,
+            None,
             None,
             &copy(),
         );
@@ -718,6 +749,7 @@ mod tests {
             None,
             &TransferMenuState::default(),
             None,
+            None,
             &copy(),
             theme,
         );
@@ -744,6 +776,7 @@ mod tests {
             None,
             &TransferMenuState::default(),
             None,
+            None,
             &copy(),
             theme,
         );
@@ -766,6 +799,7 @@ mod tests {
             0,
             None,
             &TransferMenuState::default(),
+            None,
             None,
             &copy(),
             theme,
@@ -790,6 +824,7 @@ mod tests {
                 0,
                 view,
                 &TransferMenuState::default(),
+                None,
                 None,
                 &copy(),
                 theme,
@@ -819,6 +854,7 @@ mod tests {
                 0,
                 Some(MenuView::Dir),
                 transfers,
+                None,
                 None,
                 &copy(),
                 theme,
@@ -880,7 +916,7 @@ mod tests {
             width: 20,
             height: 8,
         };
-        let rect = flyout_rect(&children, 3, dropdown, None, &copy());
+        let rect = flyout_rect(&children, 3, dropdown, None, None, &copy());
         // The flyout shares the dropdown's right border column and aligns
         // its top border with the parent row.
         assert_eq!(rect.x, dropdown.x + dropdown.width - 1);

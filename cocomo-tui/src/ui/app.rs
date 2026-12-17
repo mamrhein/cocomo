@@ -267,13 +267,16 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // While a dropdown is open its input layer blocks every handler below
     // (keys and mouse), exactly like a modal blocks the shell. Read the
     // state the layer and its handler need before registering them.
-    let (open_menu, menu_view, display, copy, transfers) = {
+    let (open_menu, menu_view, display, chunks, copy, transfers) = {
         let app = app_state.read();
         let dir = app.active().and_then(|s| s.dir());
         (
             app.menu,
             app.menu_view(),
             dir.map(|d| d.display.clone()),
+            // The text view's chunk toggles read their state the same way
+            // the folder toggles read the display filters.
+            app.active().and_then(|s| s.text()).map(|t| t.show_chunks),
             // The menu's copy toggles show the session's effective
             // options: its overrides resolved against the global defaults.
             dir.map_or(app.copy_options, |d| {
@@ -307,6 +310,7 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             bar_pos,
             BAR_ORIGIN,
             display.as_ref(),
+            chunks,
             &copy,
         );
         let flyout = menu
@@ -319,6 +323,7 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         menu.item,
                         rect,
                         display.as_ref(),
+                        chunks,
                         &copy,
                     )
                 })
@@ -650,6 +655,7 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     rect: rect,
                     view: menu_view,
                     display: display.clone(),
+                    chunks: chunks,
                     copy: copy,
                     transfers: transfers,
                 )
@@ -661,6 +667,7 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         rect: flyout,
                         view: menu_view,
                         display: display.clone(),
+                        chunks: chunks,
                         copy: copy,
                         transfers: transfers,
                     )
@@ -1158,11 +1165,18 @@ mod render_tests {
             bar_pos,
             BAR_ORIGIN,
             None,
+            None,
             &CopyOptions::default(),
         );
         let children = def.entries[item].children().expect("submenu children");
-        let fly =
-            flyout_rect(children, item, rect, None, &CopyOptions::default());
+        let fly = flyout_rect(
+            children,
+            item,
+            rect,
+            None,
+            None,
+            &CopyOptions::default(),
+        );
         (app, fly)
     }
 
@@ -1245,10 +1259,17 @@ mod render_tests {
             bar_pos,
             BAR_ORIGIN,
             None,
+            None,
             &CopyOptions::default(),
         );
-        let fly =
-            flyout_rect(children, item, rect, None, &CopyOptions::default());
+        let fly = flyout_rect(
+            children,
+            item,
+            rect,
+            None,
+            None,
+            &CopyOptions::default(),
+        );
         let buf = render_buf(app);
         let dimmed = |x: u16, y: u16| {
             assert_eq!(
@@ -1640,6 +1661,7 @@ mod menu_mouse_tests {
             menu.bar_index,
             BAR_ORIGIN,
             None,
+            None,
             &CopyOptions::default(),
         );
         let dropdown = Some((menu, rect, None));
@@ -1668,6 +1690,7 @@ mod menu_mouse_tests {
             &MENUS[menu.bar_index],
             menu.bar_index,
             BAR_ORIGIN,
+            None,
             None,
             &CopyOptions::default(),
         );
@@ -1710,6 +1733,7 @@ mod menu_mouse_tests {
             &MENUS[menu.bar_index],
             menu.bar_index,
             BAR_ORIGIN,
+            None,
             None,
             &CopyOptions::default(),
         );

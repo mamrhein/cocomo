@@ -30,8 +30,8 @@ use cocomo_lib::{CopyOptions, filter::DisplayFilters};
 use crate::{
     keys::Cmd,
     state::{
-        SessionContent, StatusFilter, TextSide, TransferChoice,
-        TransferMenuState, TransferOp,
+        ChunkFilter, ChunkStatus, SessionContent, StatusFilter, TextSide,
+        TransferChoice, TransferMenuState, TransferOp,
     },
 };
 
@@ -460,7 +460,9 @@ pub const MENUS: &[MenuDef] = &[
     MenuDef {
         title: "View",
         accel: 'v',
-        views: MenuViews::DIR,
+        // Both session views carry the menu: the folder view its expand and
+        // status group, the text view the chunk group below.
+        views: MenuViews::SESSION,
         entries: &[
             item("Expand directory", Cmd::ExpandDir, MenuViews::DIR),
             item("Collapse directory", Cmd::CollapseDir, MenuViews::DIR),
@@ -505,7 +507,29 @@ pub const MENUS: &[MenuDef] = &[
                 MenuViews::DIR,
             ),
             MenuEntry::Separator,
-            item("Show all", Cmd::ShowAllFilters, MenuViews::DIR),
+            // The text view's chunk group: the same toggles the `2`–`5`
+            // keys run, with the dir group above dimmed there.
+            item(
+                "identical lines",
+                Cmd::ToggleChunkFilter(ChunkFilter::Equal),
+                MenuViews::TEXT,
+            ),
+            item(
+                "changed lines",
+                Cmd::ToggleChunkFilter(ChunkFilter::Different),
+                MenuViews::TEXT,
+            ),
+            item(
+                "left-only lines",
+                Cmd::ToggleChunkFilter(ChunkFilter::LeftOnly),
+                MenuViews::TEXT,
+            ),
+            item(
+                "right-only lines",
+                Cmd::ToggleChunkFilter(ChunkFilter::RightOnly),
+                MenuViews::TEXT,
+            ),
+            item("Show all", Cmd::ShowAllFilters, MenuViews::SESSION),
         ],
     },
     MenuDef {
@@ -567,7 +591,8 @@ fn bar_indices_in(menus: &[MenuDef], view: Option<MenuView>) -> Vec<usize> {
 }
 
 /// The dropdown label of `item`, resolved against the active session's
-/// display filters and the app's global copy defaults.
+/// display filters, its text chunk show-mask and the app's global copy
+/// defaults.
 ///
 /// Visibility toggle items read `Show …` while their group is filtered
 /// out and `Hide …` while it is shown (a partial umbrella — one sub-bit
@@ -575,11 +600,13 @@ fn bar_indices_in(menus: &[MenuDef], view: Option<MenuView>) -> Vec<usize> {
 /// toggles follow the same "label names the action" rule: they read
 /// `Don't preserve …` while the global default preserves and `Preserve …`
 /// while it does not. Every other item renders its static label. Without
-/// a directory session (`display` is `None`) the visibility toggles
-/// advertise `Show …`, matching their dimmed no-op state.
+/// the state a toggle reads (`display` / `chunks` is `None` on a view that
+/// has none) the toggles advertise `Show …`, matching their dimmed no-op
+/// state.
 pub fn item_label(
     item: &MenuItemDef,
     display: Option<&DisplayFilters>,
+    chunks: Option<ChunkStatus>,
     copy: &CopyOptions,
 ) -> String {
     let preserved = match item.cmd {
@@ -600,6 +627,9 @@ pub fn item_label(
         Cmd::ToggleHidden => display.is_some_and(|d| d.show_hidden),
         Cmd::ToggleStatusFilter(filter) => {
             display.is_some_and(|d| filter.is_shown(d.show_statuses))
+        }
+        Cmd::ToggleChunkFilter(filter) => {
+            chunks.is_some_and(|c| filter.is_shown(c))
         }
         _ => return item.label.to_string(),
     };
@@ -1299,6 +1329,63 @@ mod tests {
     }
 
     #[test]
+    fn view_menu_carries_the_chunk_group_for_the_text_view() {
+        let view = MENUS
+            .iter()
+            .find(|m| m.title == "View")
+            .expect("no View menu");
+        // The View menu itself shows on both session views so the chunk
+        // toggles are reachable on a text tab.
+        assert!(view.shows_in(Some(MenuView::Text)));
+        let none = TransferMenuState::default();
+        for filter in ChunkFilter::ALL {
+            let item = leaf(view.entries, Cmd::ToggleChunkFilter(filter));
+            assert!(item.available(Some(MenuView::Text), &none));
+            // The chunk group is text-only, like the folder group is
+            // folder-only.
+            assert!(!item.available(Some(MenuView::Dir), &none));
+        }
+        // The folder group dims out on a text tab, while Show all works on
+        // both views.
+        let expand = leaf(view.entries, Cmd::ExpandDir);
+        assert!(!expand.available(Some(MenuView::Text), &none));
+        let show_all = leaf(view.entries, Cmd::ShowAllFilters);
+        assert!(show_all.available(Some(MenuView::Text), &none));
+        assert!(show_all.available(Some(MenuView::Dir), &none));
+    }
+
+    #[test]
+    fn chunk_items_switch_between_show_and_hide() {
+        let view = MENUS
+            .iter()
+            .find(|m| m.title == "View")
+            .expect("no View menu");
+        let identical =
+            leaf(view.entries, Cmd::ToggleChunkFilter(ChunkFilter::Equal));
+        let copy = CopyOptions::default();
+        assert_eq!(
+            item_label(&identical, None, Some(ChunkStatus::ALL), &copy),
+            "Hide identical lines"
+        );
+        let no_equal = ChunkStatus::ALL - ChunkStatus::EQUAL;
+        assert_eq!(
+            item_label(&identical, None, Some(no_equal), &copy),
+            "Show identical lines"
+        );
+        // A folder session has no mask, so the item advertises showing.
+        assert_eq!(
+            item_label(&identical, None, None, &copy),
+            "Show identical lines"
+        );
+        // The folder toggles are unaffected by the chunk mask.
+        let hidden = leaf(view.entries, Cmd::ToggleHidden);
+        assert_eq!(
+            item_label(&hidden, None, Some(ChunkStatus::ALL), &copy),
+            "Show hidden items"
+        );
+    }
+
+    #[test]
     fn view_items_switch_between_show_and_hide() {
         let view = MENUS
             .iter()
@@ -1314,11 +1401,11 @@ mod tests {
         let all = DisplayFilters::all();
         let copy = CopyOptions::default();
         assert_eq!(
-            item_label(&hidden, Some(&all), &copy),
+            item_label(&hidden, Some(&all), None, &copy),
             "Hide hidden items"
         );
         assert_eq!(
-            item_label(&different, Some(&all), &copy),
+            item_label(&different, Some(&all), None, &copy),
             "Hide different items"
         );
         let off = DisplayFilters {
@@ -1327,7 +1414,7 @@ mod tests {
             suppress_content_filters: false,
         };
         assert_eq!(
-            item_label(&hidden, Some(&off), &copy),
+            item_label(&hidden, Some(&off), None, &copy),
             "Show hidden items"
         );
 
@@ -1338,15 +1425,21 @@ mod tests {
             suppress_content_filters: false,
         };
         assert_eq!(
-            item_label(&different, Some(&partial), &copy),
+            item_label(&different, Some(&partial), None, &copy),
             "Show different items"
         );
 
         // Static items keep their label; without a session the toggles
         // advertise "Show".
         let open = leaf(view.entries, Cmd::OpenFilterPanel);
-        assert_eq!(item_label(&open, None, &copy), "Filter panel\u{2026}");
-        assert_eq!(item_label(&hidden, None, &copy), "Show hidden items");
+        assert_eq!(
+            item_label(&open, None, None, &copy),
+            "Filter panel\u{2026}"
+        );
+        assert_eq!(
+            item_label(&hidden, None, None, &copy),
+            "Show hidden items"
+        );
     }
 
     #[test]
@@ -1367,10 +1460,13 @@ mod tests {
             preserve_mode: false,
             preserve_timestamps: true,
         };
-        assert_eq!(item_label(&links, None, &on), "Don't preserve links");
-        assert_eq!(item_label(&mode, None, &on), "Preserve mode");
         assert_eq!(
-            item_label(&timestamps, None, &on),
+            item_label(&links, None, None, &on),
+            "Don't preserve links"
+        );
+        assert_eq!(item_label(&mode, None, None, &on), "Preserve mode");
+        assert_eq!(
+            item_label(&timestamps, None, None, &on),
             "Don't preserve timestamps"
         );
         let off = CopyOptions {
@@ -1378,9 +1474,12 @@ mod tests {
             preserve_mode: true,
             preserve_timestamps: false,
         };
-        assert_eq!(item_label(&links, None, &off), "Preserve links");
-        assert_eq!(item_label(&mode, None, &off), "Don't preserve mode");
-        assert_eq!(item_label(&timestamps, None, &off), "Preserve timestamps");
+        assert_eq!(item_label(&links, None, None, &off), "Preserve links");
+        assert_eq!(item_label(&mode, None, None, &off), "Don't preserve mode");
+        assert_eq!(
+            item_label(&timestamps, None, None, &off),
+            "Preserve timestamps"
+        );
     }
 
     #[test]
@@ -1527,15 +1626,17 @@ mod tests {
         assert_eq!(bar_indices_in(TEST_MENUS, Some(MenuView::Text)), vec![0]);
         // The welcome screen shows the full bar.
         assert_eq!(bar_indices_in(TEST_MENUS, None), vec![0, 1]);
-        // The real table: Sync, View, and Options are dir-only menus
-        // and Edit is a text-only menu, so both tabs show a reduced bar.
+        // The real table: Sync and Options are dir-only menus and Edit is
+        // a text-only menu, so both tabs show a reduced bar. View carries
+        // both views — its chunk group only exists on a text tab, so the
+        // menu has to appear there.
         let full: Vec<usize> = (0..MENUS.len()).collect();
         assert_eq!(bar_indices(None), full);
         assert_eq!(
             bar_indices(Some(MenuView::Dir)),
             vec![0, 1, 3, 4, 5, 6, 7]
         );
-        assert_eq!(bar_indices(Some(MenuView::Text)), vec![0, 1, 2, 4, 7]);
+        assert_eq!(bar_indices(Some(MenuView::Text)), vec![0, 1, 2, 4, 5, 7]);
     }
 
     #[test]
