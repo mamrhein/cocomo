@@ -50,6 +50,31 @@ fn create_test_dirs() -> TempDir {
     dir
 }
 
+/// Create a temp directory whose two sides hold a file of equal size and
+/// mtime but differing content, to test metadata-only comparison.
+fn create_same_meta_diff_content_dirs() -> TempDir {
+    let dir = TempDir::with_prefix("cocomo_meta_only").unwrap();
+
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+
+    // Same length ("aaaa" vs. "bbbb"), pinned to the same mtime so that a
+    // size/mtime comparison cannot tell the files apart.
+    let mtime = std::time::SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_secs(1_700_000_000);
+    for (side, content) in [(&left, "aaaa\n"), (&right, "bbbb\n")] {
+        let path = side.join("pair.txt");
+        fs::write(&path, content).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+    }
+
+    dir
+}
+
 /// Create a temp directory with nested subdirectories for tree-view tests.
 fn create_nested_test_dirs() -> TempDir {
     let dir = TempDir::with_prefix("cocomo_nested").unwrap();
@@ -1090,6 +1115,41 @@ mod dir_sync {
                 "{flag} overwrote the target without --yes"
             );
         }
+    }
+
+    #[test]
+    fn content_diff_ignored_without_compare_files() {
+        // Same size and mtime, different content: a metadata-only
+        // comparison sees the files as equal, so no transfer is planned
+        // (issue #130).
+        let dir = create_same_meta_diff_content_dirs();
+        cmd()
+            .args(["dir", "sync", "--copy-left", "--dry-run"])
+            .args([
+                dir.path().join("left").to_str().unwrap(),
+                dir.path().join("right").to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("already in sync"))
+            .stdout(predicate::str::contains("Planned").not());
+    }
+
+    #[test]
+    fn content_diff_detected_with_compare_files() {
+        // The same trees as above, but with `-c` the differing content
+        // is hashed and a copy is planned.
+        let dir = create_same_meta_diff_content_dirs();
+        cmd()
+            .args(["dir", "sync", "--copy-left", "--dry-run", "-c"])
+            .args([
+                dir.path().join("left").to_str().unwrap(),
+                dir.path().join("right").to_str().unwrap(),
+            ])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("Planned 1 transfer"))
+            .stdout(predicate::str::contains("pair.txt"));
     }
 
     #[test]

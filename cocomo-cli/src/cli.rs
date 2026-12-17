@@ -207,7 +207,7 @@ pub struct DirSyncArgs {
     #[arg(short = 'y', long, default_value_t = false)]
     pub(crate) yes: bool,
     /// Compare file contents. If absent, uses size/mtime only.
-    #[arg(short = 'c', long, default_value_t = true)]
+    #[arg(short = 'c', long, default_value_t = false)]
     pub(crate) compare_files: bool,
     /// Profile id to authenticate the addressed provider(s) with.
     #[arg(short = 'P', long)]
