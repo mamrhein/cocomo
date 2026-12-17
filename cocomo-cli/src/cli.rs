@@ -14,6 +14,8 @@ use cocomo_lib::{
     grammar::Grammar, report::ReportFormat, text::WhitespaceMode,
 };
 
+use crate::text::DEFAULT_MAX_TEXT_SIZE;
+
 // ---------------------------------------------------------------------------
 // CLI definitions
 // ---------------------------------------------------------------------------
@@ -235,6 +237,10 @@ pub struct TextCompareArgs {
     /// Grammar for syntax-aware classification.
     #[arg(short = 'g', long)]
     pub(crate) grammar: Option<GrammarArg>,
+    /// Maximum size in bytes of each input file; larger files are rejected
+    /// instead of loaded into memory.
+    #[arg(long, default_value_t = DEFAULT_MAX_TEXT_SIZE)]
+    pub(crate) max_size: u64,
     /// Profile id to authenticate the addressed provider(s) with.
     #[arg(short = 'P', long)]
     pub(crate) profile: Option<String>,
@@ -261,6 +267,10 @@ pub struct TextDiffArgs {
     /// Grammar for syntax-aware classification.
     #[arg(short = 'g', long)]
     pub(crate) grammar: Option<GrammarArg>,
+    /// Maximum size in bytes of each input file; larger files are rejected
+    /// instead of loaded into memory.
+    #[arg(long, default_value_t = DEFAULT_MAX_TEXT_SIZE)]
+    pub(crate) max_size: u64,
     /// Profile id to authenticate the addressed provider(s) with.
     #[arg(short = 'P', long)]
     pub(crate) profile: Option<String>,

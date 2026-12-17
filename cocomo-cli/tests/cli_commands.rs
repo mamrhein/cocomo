@@ -1227,6 +1227,60 @@ mod text_compare {
     }
 
     #[test]
+    fn invalid_utf8_reports_error() {
+        let dir = TempDir::with_prefix("cocomo_bin").unwrap();
+
+        // Two distinct invalid byte sequences both decode lossily to a single
+        // U+FFFD, so a lossy read would report the files as identical.
+        fs::write(dir.path().join("a.txt"), b"ok\n\xff\n").unwrap();
+        fs::write(dir.path().join("b.txt"), b"ok\n\xfe\n").unwrap();
+
+        cmd()
+            .args(["text", "compare"])
+            .args([
+                dir.path().join("a.txt").to_str().unwrap(),
+                dir.path().join("b.txt").to_str().unwrap(),
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn oversized_file_reports_error() {
+        let dir = TempDir::with_prefix("cocomo_big").unwrap();
+        fs::write(dir.path().join("a.txt"), "aaaa\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "aaaa\n").unwrap();
+
+        cmd()
+            .args(["text", "compare", "--max-size", "4"])
+            .args([
+                dir.path().join("a.txt").to_str().unwrap(),
+                dir.path().join("b.txt").to_str().unwrap(),
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("exceeds the maximum text size"));
+    }
+
+    #[test]
+    fn empty_files_exit_zero() {
+        let dir = TempDir::with_prefix("cocomo_empty").unwrap();
+        fs::write(dir.path().join("a.txt"), b"").unwrap();
+        fs::write(dir.path().join("b.txt"), b"").unwrap();
+
+        cmd()
+            .args(["text", "compare"])
+            .args([
+                dir.path().join("a.txt").to_str().unwrap(),
+                dir.path().join("b.txt").to_str().unwrap(),
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("identical"));
+    }
+
+    #[test]
     fn ignore_case_flag() {
         let dir = TempDir::with_prefix("cocomo_case").unwrap();
         fs::write(dir.path().join("a.txt"), "Hello\n").unwrap();
@@ -1445,6 +1499,39 @@ mod text_diff {
         assert!(stdout.contains("@@"), "should have hunk header");
         assert!(stdout.contains("-"), "should have removed lines");
         assert!(stdout.contains("+"), "should have added lines");
+    }
+
+    #[test]
+    fn invalid_utf8_reports_error() {
+        let dir = TempDir::with_prefix("cocomo_diff_bin").unwrap();
+        fs::write(dir.path().join("a.txt"), b"ok\n\xff\n").unwrap();
+        fs::write(dir.path().join("b.txt"), b"ok\nok\n").unwrap();
+
+        cmd()
+            .args(["text", "diff"])
+            .args([
+                dir.path().join("a.txt").to_str().unwrap(),
+                dir.path().join("b.txt").to_str().unwrap(),
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn multibyte_utf8_is_accepted() {
+        let dir = TempDir::with_prefix("cocomo_diff_utf8").unwrap();
+        fs::write(dir.path().join("a.txt"), "grüße ✅\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "grüße ❌\n").unwrap();
+
+        cmd()
+            .args(["text", "diff"])
+            .args([
+                dir.path().join("a.txt").to_str().unwrap(),
+                dir.path().join("b.txt").to_str().unwrap(),
+            ])
+            .assert()
+            .code(1);
     }
 }
 

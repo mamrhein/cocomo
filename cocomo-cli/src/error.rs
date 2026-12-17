@@ -49,6 +49,21 @@ pub enum CliError {
     /// stderr before this variant is returned.
     #[error("operation incomplete due to transfer errors")]
     TransferErrors(Vec<TransferFailure>),
+    /// A file addressed by a text command is not valid UTF-8, so its bytes
+    /// would silently turn into replacement characters in a line-oriented
+    /// comparison. `offset` is the offset of the first invalid byte.
+    #[error(
+        "`{path}` is not valid UTF-8 (invalid byte at offset {offset}); \
+         binary content cannot be compared as text"
+    )]
+    NotUtf8 { path: String, offset: usize },
+    /// A file addressed by a text command exceeds the maximum accepted text
+    /// size, the bound on the memory a single comparison may use.
+    #[error(
+        "`{path}` is {size} bytes, which exceeds the maximum text size of \
+         {max} bytes (raise it with --max-size)"
+    )]
+    FileTooLarge { path: String, size: u64, max: u64 },
 }
 
 /// Map a shared [`ResolverError`] onto the corresponding [`CliError`]

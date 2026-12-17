@@ -29,6 +29,11 @@ use crate::{
 // Text commands
 // ---------------------------------------------------------------------------
 
+/// Default bound on the size of a single text input, in bytes. The text
+/// commands hold both inputs in memory to diff them, so an unbounded read
+/// of a huge file would exhaust memory; `--max-size` overrides it.
+pub(crate) const DEFAULT_MAX_TEXT_SIZE: u64 = 4 * 1024 * 1024;
+
 pub(crate) async fn run_text<R: EndpointResolver>(
     cmd: &TextCommand,
     resolver: &R,
@@ -57,6 +62,53 @@ pub(super) fn build_text_settings(
     settings
 }
 
+/// Read `path` through `fs` as text, rejecting input that is larger than
+/// `max_size` bytes or not valid UTF-8.
+///
+/// A lossy decode would turn distinct invalid byte sequences into the same
+/// replacement character, so two different binary files could compare equal
+/// and a diff of them would be misleading. `endpoint` is the argument as
+/// typed by the user, used in error messages.
+async fn read_text<F: NodeFileSystem + ?Sized>(
+    fs: &F,
+    path: &Path,
+    endpoint: &str,
+    max_size: u64,
+) -> Result<String, CliError> {
+    // The metadata check avoids transferring a file that is certainly too
+    // large. It is best effort: providers may report no usable size, which
+    // is why the bounded read below remains the actual guarantee.
+    if let Some(meta) = fs.metadata_path(path).await.ok()
+        && meta.size > max_size
+    {
+        return Err(CliError::FileTooLarge {
+            path: endpoint.to_string(),
+            size: meta.size,
+            max: max_size,
+        });
+    }
+
+    // Read one byte more than allowed, so a file whose metadata understated
+    // its size is still rejected without loading it whole.
+    let bytes = fs
+        .read_path(path, Some(0..max_size.saturating_add(1)))
+        .await?;
+    if bytes.len() as u64 > max_size {
+        return Err(CliError::FileTooLarge {
+            path: endpoint.to_string(),
+            size: bytes.len() as u64,
+            max: max_size,
+        });
+    }
+
+    std::str::from_utf8(&bytes)
+        .map(str::to_string)
+        .map_err(|e| CliError::NotUtf8 {
+            path: endpoint.to_string(),
+            offset: e.valid_up_to(),
+        })
+}
+
 pub(super) async fn text_compare<R: EndpointResolver>(
     args: &TextCompareArgs,
     resolver: &R,
@@ -65,10 +117,10 @@ pub(super) async fn text_compare<R: EndpointResolver>(
         resolve_endpoint(resolver, &args.left, args.profile.as_deref())?;
     let (right_fs, right_path) =
         resolve_endpoint(resolver, &args.right, args.profile.as_deref())?;
-    let left_bytes = left_fs.read_path(&left_path, None).await?;
-    let right_bytes = right_fs.read_path(&right_path, None).await?;
-    let left_content = String::from_utf8_lossy(&left_bytes);
-    let right_content = String::from_utf8_lossy(&right_bytes);
+    let left_content =
+        read_text(&*left_fs, &left_path, &args.left, args.max_size).await?;
+    let right_content =
+        read_text(&*right_fs, &right_path, &args.right, args.max_size).await?;
 
     let settings = build_text_settings(
         args.ignore_case,
@@ -124,10 +176,10 @@ pub(super) async fn text_diff<R: EndpointResolver>(
         resolve_endpoint(resolver, &args.left, args.profile.as_deref())?;
     let (right_fs, right_path) =
         resolve_endpoint(resolver, &args.right, args.profile.as_deref())?;
-    let left_bytes = left_fs.read_path(&left_path, None).await?;
-    let right_bytes = right_fs.read_path(&right_path, None).await?;
-    let left_content = String::from_utf8_lossy(&left_bytes);
-    let right_content = String::from_utf8_lossy(&right_bytes);
+    let left_content =
+        read_text(&*left_fs, &left_path, &args.left, args.max_size).await?;
+    let right_content =
+        read_text(&*right_fs, &right_path, &args.right, args.max_size).await?;
 
     let settings = build_text_settings(
         args.ignore_case,
