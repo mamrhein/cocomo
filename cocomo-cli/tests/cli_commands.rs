@@ -943,7 +943,7 @@ mod dir_sync {
     fn dry_run_exits_cleanly() {
         let dir = create_test_dirs();
         cmd()
-            .args(["dir", "sync", "--dry-run"])
+            .args(["dir", "sync", "--update-both", "--dry-run"])
             .args([
                 dir.path().join("left").to_str().unwrap(),
                 dir.path().join("right").to_str().unwrap(),
@@ -972,7 +972,7 @@ mod dir_sync {
         let dir = create_test_dirs();
         // Compare a dir with itself — should be in sync.
         cmd()
-            .args(["dir", "sync", "--dry-run"])
+            .args(["dir", "sync", "--mirror-left", "--dry-run"])
             .args([
                 dir.path().join("left").to_str().unwrap(),
                 dir.path().join("left").to_str().unwrap(),
@@ -1008,6 +1008,73 @@ mod dir_sync {
             .assert()
             .code(1)
             .stdout(predicate::str::contains("delete orphans"));
+    }
+
+    #[test]
+    fn missing_operation_changes_nothing() {
+        let dir = create_test_dirs();
+        let right_entries =
+            fs::read_dir(dir.path().join("right")).unwrap().count();
+        cmd()
+            .args(["dir", "sync"])
+            .args([
+                dir.path().join("left").to_str().unwrap(),
+                dir.path().join("right").to_str().unwrap(),
+            ])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::contains("Planned").not());
+        // The implicit MirrorLeft default used to mirror the left tree
+        // over the right one; nothing may be written (issue #120).
+        assert_eq!(
+            fs::read_dir(dir.path().join("right")).unwrap().count(),
+            right_entries
+        );
+    }
+
+    #[test]
+    fn conflicting_operations_fail() {
+        let dir = create_test_dirs();
+        cmd()
+            .args(["dir", "sync", "--mirror-left", "--update-both"])
+            .args([
+                dir.path().join("left").to_str().unwrap(),
+                dir.path().join("right").to_str().unwrap(),
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+
+    #[test]
+    fn destructive_operation_without_yes_changes_nothing() {
+        let dir = create_test_dirs();
+        cmd()
+            .args(["dir", "sync", "--mirror-left"])
+            .args([
+                dir.path().join("left").to_str().unwrap(),
+                dir.path().join("right").to_str().unwrap(),
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("--yes"));
+        // `only_right.txt` would be deleted by an unconfirmed mirror.
+        assert!(dir.path().join("right").join("only_right.txt").exists());
+    }
+
+    #[test]
+    fn destructive_operation_with_yes_executes() {
+        let dir = create_test_dirs();
+        cmd()
+            .args(["dir", "sync", "--mirror-left", "--yes"])
+            .args([
+                dir.path().join("left").to_str().unwrap(),
+                dir.path().join("right").to_str().unwrap(),
+            ])
+            .assert()
+            .code(1);
+        assert!(dir.path().join("right").join("only_left.txt").exists());
+        assert!(!dir.path().join("right").join("only_right.txt").exists());
     }
 }
 

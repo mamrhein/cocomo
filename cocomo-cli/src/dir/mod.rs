@@ -162,37 +162,67 @@ pub(super) fn build_report_config(args: &DirCompareArgs) -> ReportConfig {
     }
 }
 
+/// Resolve the sync operation from the CLI operation flags.
+///
+/// The flags are group members declared `required` and `multiple =
+/// false`, so a parsed argument set selects exactly one operation. The
+/// `None` case is unreachable through the CLI and reported as a usage
+/// error instead of falling back to a default.
+fn sync_operation(args: &DirSyncArgs) -> Result<SyncOperation, CliError> {
+    let selected = [
+        (args.mirror_left, SyncOperation::MirrorLeft),
+        (args.mirror_right, SyncOperation::MirrorRight),
+        (args.update_newer, SyncOperation::UpdateNewer),
+        (args.update_both, SyncOperation::UpdateBoth),
+        (args.copy_left, SyncOperation::CopyLeft),
+        (args.copy_right, SyncOperation::CopyRight),
+        (args.copy_newer, SyncOperation::CopyNewer),
+        (args.delete_orphans, SyncOperation::DeleteOrphans),
+    ];
+    selected
+        .into_iter()
+        .find_map(|(is_set, operation)| is_set.then_some(operation))
+        .ok_or_else(|| {
+            CliError::Usage(
+                "no sync operation given; pass one of --mirror-left, \
+                 --mirror-right, --update-newer, --update-both, --copy-left, \
+                 --copy-right, --copy-newer or --delete-orphans"
+                    .into(),
+            )
+        })
+}
+
+/// Whether an operation irreversibly removes entries from either side.
+fn is_destructive(operation: SyncOperation) -> bool {
+    matches!(
+        operation,
+        SyncOperation::MirrorLeft
+            | SyncOperation::MirrorRight
+            | SyncOperation::DeleteOrphans
+    )
+}
+
 pub(crate) async fn dir_sync<R: EndpointResolver>(
     args: &DirSyncArgs,
     resolver: &R,
 ) -> Result<DiffResult, CliError> {
+    // Validate the operation before touching any endpoint: a missing or
+    // ambiguous operation, or an unconfirmed destructive one, is a usage
+    // error and must not even resolve the endpoints (issue #120).
+    let operation = sync_operation(args)?;
+    if is_destructive(operation) && !args.dry_run && !args.yes {
+        return Err(CliError::Usage(format!(
+            "`{}` deletes files; confirm with --yes or preview with --dry-run",
+            operation.label()
+        )));
+    }
+
     let (pair, left, right) = resolve_endpoint_pair(
         resolver,
         &args.left,
         &args.right,
         args.profile.as_deref(),
     )?;
-
-    // Determine sync operation from flags. Default to MirrorLeft.
-    let operation = if args.mirror_left {
-        SyncOperation::MirrorLeft
-    } else if args.mirror_right {
-        SyncOperation::MirrorRight
-    } else if args.update_newer {
-        SyncOperation::UpdateNewer
-    } else if args.update_both {
-        SyncOperation::UpdateBoth
-    } else if args.copy_left {
-        SyncOperation::CopyLeft
-    } else if args.copy_right {
-        SyncOperation::CopyRight
-    } else if args.copy_newer {
-        SyncOperation::CopyNewer
-    } else if args.delete_orphans {
-        SyncOperation::DeleteOrphans
-    } else {
-        SyncOperation::MirrorLeft
-    };
 
     let rules = SyncRules {
         operation,

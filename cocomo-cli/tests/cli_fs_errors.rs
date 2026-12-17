@@ -192,7 +192,15 @@ async fn dir_sync_surfaces_mid_walk_error() {
 
     let result = run_with_mock(
         mock,
-        &["cocomo", "dir", "sync", "/left", "/right", "--dry-run"],
+        &[
+            "cocomo",
+            "dir",
+            "sync",
+            "--mirror-left",
+            "/left",
+            "/right",
+            "--dry-run",
+        ],
     )
     .await;
 
@@ -211,7 +219,15 @@ async fn dir_sync_missing_root_returns_fs_error() {
 
     let result = run_with_mock(
         mock,
-        &["cocomo", "dir", "sync", "/left", "/right", "--dry-run"],
+        &[
+            "cocomo",
+            "dir",
+            "sync",
+            "--mirror-left",
+            "/left",
+            "/right",
+            "--dry-run",
+        ],
     )
     .await;
 
@@ -240,9 +256,19 @@ async fn dir_sync_non_dry_run_aborts_on_mid_walk_error() {
         )
         .with_dir("/right");
 
-    let result =
-        run_with_mock(mock, &["cocomo", "dir", "sync", "/left", "/right"])
-            .await;
+    let result = run_with_mock(
+        mock,
+        &[
+            "cocomo",
+            "dir",
+            "sync",
+            "--mirror-left",
+            "--yes",
+            "/left",
+            "/right",
+        ],
+    )
+    .await;
 
     match result {
         Err(CliError::FsErrors(errors)) => {
@@ -270,9 +296,19 @@ async fn dir_sync_failed_transfer_returns_fs_errors() {
             ),
         );
 
-    let result =
-        run_with_mock(mock, &["cocomo", "dir", "sync", "/left", "/right"])
-            .await;
+    let result = run_with_mock(
+        mock,
+        &[
+            "cocomo",
+            "dir",
+            "sync",
+            "--mirror-left",
+            "--yes",
+            "/left",
+            "/right",
+        ],
+    )
+    .await;
 
     match result {
         Err(CliError::TransferErrors(failures)) => {
@@ -303,9 +339,19 @@ async fn dir_sync_clean_transfer_succeeds() {
         .with_file("/left/a.txt", "alpha")
         .with_dir("/right");
 
-    let result =
-        run_with_mock(mock, &["cocomo", "dir", "sync", "/left", "/right"])
-            .await;
+    let result = run_with_mock(
+        mock,
+        &[
+            "cocomo",
+            "dir",
+            "sync",
+            "--mirror-left",
+            "--yes",
+            "/left",
+            "/right",
+        ],
+    )
+    .await;
 
     match result {
         Ok(DiffResult::HasDiffs) => {}

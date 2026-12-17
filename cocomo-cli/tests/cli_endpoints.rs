@@ -105,6 +105,9 @@ mod cross_provider_pairs {
                 "ftps://ftp.invalid/pub/mirror",
                 "./mirror",
                 "--mirror-right",
+                // Mirror operations need an explicit confirmation; without
+                // it the usage gate would fire before endpoint resolution.
+                "--yes",
             ])
             .assert()
             .code(2)
@@ -256,6 +259,7 @@ mod gated_schemes {
             .args([
                 "dir",
                 "sync",
+                "--copy-right",
                 "--dry-run",
                 "webdavs://host.invalid/pub",
                 "webdavs://host.invalid/pub",

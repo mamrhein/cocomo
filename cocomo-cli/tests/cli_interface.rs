@@ -156,6 +156,63 @@ mod dir_sync {
             .failure()
             .stderr(predicate::str::contains("error:"));
     }
+
+    #[test]
+    fn missing_operation_fails() {
+        // Without an operation flag the command must not silently fall
+        // back to a destructive default (issue #120).
+        cmd()
+            .args(["dir", "sync", "/tmp/left", "/tmp/right"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("error:"))
+            .stderr(predicate::str::contains("--mirror-left"));
+    }
+
+    #[test]
+    fn conflicting_operations_fail() {
+        cmd()
+            .args([
+                "dir",
+                "sync",
+                "--mirror-left",
+                "--copy-left",
+                "/tmp/left",
+                "/tmp/right",
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("error:"))
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+
+    #[test]
+    fn destructive_operation_without_yes_fails() {
+        cmd()
+            .args(["dir", "sync", "--mirror-left", "/tmp/left", "/tmp/right"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("error:"))
+            .stderr(predicate::str::contains("--yes"));
+    }
+
+    #[test]
+    fn destructive_operation_in_dry_run_needs_no_yes() {
+        cmd()
+            .args([
+                "dir",
+                "sync",
+                "--mirror-left",
+                "--dry-run",
+                "/no/such/left",
+                "/no/such/right",
+            ])
+            .assert()
+            .code(2)
+            // The confirmation gate must not trigger; the failure comes
+            // from the missing directories instead.
+            .stderr(predicate::str::contains("--yes").not());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -494,7 +551,7 @@ mod abbreviations {
         let left = "/etc/hostname";
         let right = "/etc/hostname";
         cmd()
-            .args(["dir", "sync", "-n", left, right])
+            .args(["dir", "sync", "--copy-right", "-n", left, right])
             .assert()
             .success();
     }

@@ -151,7 +151,18 @@ pub struct DirCompareArgs {
     pub(crate) filter: Option<String>,
 }
 
+/// Arguments of `dir sync`.
+///
+/// The operation flags form a required, non-multiple argument group: an
+/// operation has to be named explicitly and two of them are a usage
+/// error. Neither case may fall back to a hard-coded default, since a
+/// mirror operation deletes files (issue #120).
 #[derive(Parser)]
+#[command(group(
+    clap::ArgGroup::new("operation")
+        .required(true)
+        .multiple(false)
+))]
 pub struct DirSyncArgs {
     /// Left directory path or URL (e.g. `ftp://host/pub/mirror`).
     pub(crate) left: String,
@@ -159,35 +170,41 @@ pub struct DirSyncArgs {
     pub(crate) right: String,
     /// Make right match left (copy left-only/different to right, delete
     /// right-only).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, group = "operation", default_value_t = false)]
     pub(crate) mirror_left: bool,
     /// Make left match right (copy right-only/different to left, delete
     /// left-only).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, group = "operation", default_value_t = false)]
     pub(crate) mirror_right: bool,
     /// Update newer files only.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, group = "operation", default_value_t = false)]
     pub(crate) update_newer: bool,
     /// Update newer and orphan files in both directions.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, group = "operation", default_value_t = false)]
     pub(crate) update_both: bool,
     /// Copy right-only and different files to left, never overwriting
     /// newer left files (no deletions).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, group = "operation", default_value_t = false)]
     pub(crate) copy_left: bool,
     /// Copy left-only and different files to right, never overwriting
     /// newer right files (no deletions).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, group = "operation", default_value_t = false)]
     pub(crate) copy_right: bool,
     /// Copy only newer files.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, group = "operation", default_value_t = false)]
     pub(crate) copy_newer: bool,
     /// Delete orphan files that exist on only one side.
-    #[arg(short = 'd', long, default_value_t = false)]
+    #[arg(short = 'd', long, group = "operation", default_value_t = false)]
     pub(crate) delete_orphans: bool,
     /// Plan transfers without executing them.
     #[arg(short = 'n', long, default_value_t = false)]
     pub(crate) dry_run: bool,
+    /// Confirm a destructive operation (mirroring and orphan deletion).
+    ///
+    /// Required unless `--dry-run` plans the operation instead of
+    /// executing it.
+    #[arg(short = 'y', long, default_value_t = false)]
+    pub(crate) yes: bool,
     /// Compare file contents. If absent, uses size/mtime only.
     #[arg(short = 'c', long, default_value_t = true)]
     pub(crate) compare_files: bool,

@@ -35,6 +35,10 @@ pub enum CliError {
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Profile(#[from] ProfileError),
+    /// Invalid argument combination that clap could not reject while
+    /// parsing, reported like a clap usage error (exit code 2).
+    #[error("{0}")]
+    Usage(String),
     /// Non-fatal filesystem errors collected while walking the trees. The
     /// result may be incomplete; each error is printed to stderr before
     /// this variant is returned.
