@@ -2987,7 +2987,7 @@ mod tests {
             set_app_menus(cx);
             let menus = gpui::component::GlobalState::global(cx).app_menus();
             assert!(
-                menus.iter().any(|menu| menu.name == "Sessions"),
+                menus.iter().any(|menu| menu.name == "Session"),
                 "the component layer must hold the rebuilt menu bar"
             );
             let view = menus.iter().find(|menu| menu.name == "View").unwrap();

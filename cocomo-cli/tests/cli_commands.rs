@@ -10,7 +10,7 @@
 //! Integration tests for the COCOMO CLI commands run against file
 //! structures.
 
-use std::fs;
+use std::{fs, path::Path};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -73,6 +73,16 @@ fn create_same_meta_diff_content_dirs() -> TempDir {
     }
 
     dir
+}
+
+/// Set a file's modification time, so a test does not depend on the order
+/// in which the writes happened.
+fn pin_modified(path: &Path, since_epoch: std::time::Duration) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(
+        fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + since_epoch),
+    )
+    .unwrap();
 }
 
 /// Create a temp directory with nested subdirectories for tree-view tests.
@@ -1116,6 +1126,18 @@ mod dir_sync {
             "--copy-newer",
         ] {
             let dir = create_test_dirs();
+            // Pin the differing file's mtimes apart: the kernel stamps
+            // writes with a coarse clock, so the fixture's back-to-back
+            // writes would otherwise share a timestamp and the `--*newer`
+            // modes would find nothing to do.
+            pin_modified(
+                &dir.path().join("left").join("diff.txt"),
+                std::time::Duration::from_secs(1_700_000_000),
+            );
+            pin_modified(
+                &dir.path().join("right").join("diff.txt"),
+                std::time::Duration::from_secs(1_700_003_600),
+            );
             cmd()
                 .args(["dir", "sync", flag])
                 .args([
