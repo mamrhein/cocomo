@@ -336,8 +336,14 @@ fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
 /// flag additionally pins the open to the last path component, so a path
 /// swap between the collision check and the open cannot redirect the write
 /// to a different inode.
+///
+/// The values are the platform headers', octal as they are spelled there
+/// (`asm-generic/fcntl.h` on Linux and Android, `fcntl.h` on the BSDs and
+/// Apple platforms): an unknown bit is not ignored by `open`, it fails the
+/// whole call with `EINVAL`, so a mistyped constant turns every atomic write
+/// into an error.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NOFOLLOW: i32 = 0o200000;
+const O_NOFOLLOW: i32 = 0o400000;
 
 #[cfg(any(
     target_os = "macos",
