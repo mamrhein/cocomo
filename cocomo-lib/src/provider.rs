@@ -354,33 +354,15 @@ impl Provider {
         // unencrypted.
         let mut user = None;
         let mut secret = None;
-        let mut tls = url.uses_tls_by_default();
         if let Some(profile) = &profile {
-            if let Some(tls_key) = profile.setting("tls") {
-                if url.uses_tls_by_default()
-                    && !tls_key.eq_ignore_ascii_case("true")
-                {
-                    return Err(ProviderError::TlsDowngrade {
-                        profile: profile.id.clone(),
-                        endpoint,
-                    });
-                }
-                tls = tls_key.eq_ignore_ascii_case("true");
-            }
             user = profile.setting("username").map(str::to_owned);
             secret = profile.secrets.get("password").map(str::to_owned);
         }
-        // Without TLS the credentials would cross the wire unencrypted, so
-        // plaintext endpoints are refused unless the matching profile
-        // explicitly opts in.
-        if !tls
-            && !profile.as_ref().is_some_and(|p| {
-                p.setting("allow_insecure")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-            })
-        {
-            return Err(ProviderError::PlaintextRefused { endpoint });
-        }
+        let tls = Self::ftp_transport_policy(
+            profile.as_ref(),
+            &url.scheme,
+            &endpoint,
+        )?;
         if profile.is_none() {
             // Step 3: environment/keychain fallback, then a one-time TTY
             // prompt. Without a secret there is no authentication to
@@ -521,6 +503,58 @@ impl Provider {
         }
     }
 
+    /// Resolve the TLS flag for an FTP endpoint from a profile's settings,
+    /// applying the transport policy that keeps credentials off the wire.
+    ///
+    /// A profile may only raise security, never lower it: a TLS scheme
+    /// (`ftps`) cannot be downgraded ([`ProviderError::TlsDowngrade`]) and a
+    /// plaintext endpoint is refused unless the profile opts in with
+    /// `allow_insecure = true` ([`ProviderError::PlaintextRefused`]).
+    /// Booleans are compared case-insensitively, so `tls = "True"` enables
+    /// TLS.
+    ///
+    /// `profile` is `None` when the endpoint is reached without a profile,
+    /// `url_scheme` is the scheme the endpoint is addressed with, and
+    /// `endpoint` only names the target in the resulting error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] if the profile's settings would leave the
+    /// connection unprotected.
+    fn ftp_transport_policy(
+        profile: Option<&PlainProfile>,
+        url_scheme: &str,
+        endpoint: &str,
+    ) -> std::result::Result<bool, ProviderError> {
+        let is_true = |value: &str| value.eq_ignore_ascii_case("true");
+        // A TLS scheme brings protection that a profile may not remove.
+        let mut tls = url_scheme == "ftps";
+        if let Some(profile) = profile
+            && let Some(tls_key) = profile.setting("tls")
+        {
+            if tls && !is_true(tls_key) {
+                return Err(ProviderError::TlsDowngrade {
+                    profile: profile.id.clone(),
+                    endpoint: endpoint.to_owned(),
+                });
+            }
+            tls = is_true(tls_key);
+        }
+        // Without TLS the credentials would cross the wire unencrypted, so
+        // plaintext endpoints are refused unless a profile explicitly opts
+        // in.
+        if !tls
+            && !profile.is_some_and(|p| {
+                p.setting("allow_insecure").is_some_and(is_true)
+            })
+        {
+            return Err(ProviderError::PlaintextRefused {
+                endpoint: endpoint.to_owned(),
+            });
+        }
+        Ok(tls)
+    }
+
     /// Construct a provider for `url` with the given credentials and TLS
     /// flag; `label` identifies the provider instance.
     fn build(
@@ -586,8 +620,10 @@ impl Provider {
     ///
     /// # Errors
     ///
-    /// Returns an error if required settings are missing or invalid, or if
-    /// the profile's provider type has no implementation yet.
+    /// Returns an error if required settings are missing or invalid, if the
+    /// transport policy refuses an FTP profile that would connect in
+    /// plaintext, or if the profile's provider type has no implementation
+    /// yet.
     pub fn from_profile(
         profile: &PlainProfile,
     ) -> std::result::Result<Self, ProviderError> {
@@ -612,10 +648,15 @@ impl Provider {
                     profile.setting("username").unwrap_or("").to_string();
                 let password =
                     profile.secrets.get("password").unwrap_or("").to_string();
-                let tls = profile
-                    .setting("tls")
-                    .map(|s| s == "true")
-                    .unwrap_or(false);
+                // A profile must not be able to bypass the transport policy
+                // that `resolve` applies, so the TLS flag comes from the
+                // shared helper rather than from a plain setting lookup.
+                let endpoint = format!("ftp://{host}:{port}");
+                let tls = Self::ftp_transport_policy(
+                    Some(profile),
+                    profile.provider_type.scheme(),
+                    &endpoint,
+                )?;
                 let root_path =
                     profile.setting("root_path").map(PathBuf::from);
 
@@ -1139,6 +1180,14 @@ mod tests {
         profile
     }
 
+    /// An FTP profile that satisfies the transport policy, for tests about
+    /// something other than the transport itself.
+    fn secure_ftp_profile() -> PlainProfile {
+        let mut profile = ftp_profile();
+        profile.set_setting("tls".into(), "true".into());
+        profile
+    }
+
     fn sftp_profile() -> PlainProfile {
         let mut profile = Profile::new("test-sftp", ProviderType::Sftp);
         profile.set_setting("host".into(), "sftp.example.com".into());
@@ -1223,7 +1272,7 @@ mod tests {
 
     #[test]
     fn provider_id_from_profile_carries_profile_id() {
-        let ftp = Provider::from_profile(&ftp_profile()).unwrap();
+        let ftp = Provider::from_profile(&secure_ftp_profile()).unwrap();
         assert_eq!(
             ftp.provider_id(),
             ProviderId::new("ftp", Some("test-ftp".to_owned()))
@@ -1246,10 +1295,58 @@ mod tests {
 
     #[test]
     fn from_profile_ftp() {
-        let profile = ftp_profile();
+        let profile = secure_ftp_profile();
         let provider = Provider::from_profile(&profile).unwrap();
         assert_eq!(provider.provider_type(), ProviderType::Ftp);
         assert_eq!(provider.label(), "test-ftp");
+    }
+
+    /// A profile without any transport opt-in must not yield a plaintext FTP
+    /// provider through `from_profile` either: the credentials would cross
+    /// the wire unencrypted (same policy as `resolve_ftp`).
+    #[test]
+    fn from_profile_ftp_refuses_plaintext_without_opt_in() {
+        let error = Provider::from_profile(&ftp_profile()).unwrap_err();
+        assert!(
+            matches!(error, ProviderError::PlaintextRefused { .. }),
+            "expected a plaintext refusal, got {error}"
+        );
+    }
+
+    /// An explicit `tls = false` is a plaintext connection, so it needs the
+    /// opt-in just like an absent `tls` key.
+    #[test]
+    fn from_profile_ftp_refuses_tls_false_without_opt_in() {
+        let mut profile = ftp_profile();
+        profile.set_setting("tls".into(), "false".into());
+        let error = Provider::from_profile(&profile).unwrap_err();
+        assert!(
+            matches!(error, ProviderError::PlaintextRefused { .. }),
+            "expected a plaintext refusal, got {error}"
+        );
+    }
+
+    /// The `tls` key is parsed case-insensitively, so `"True"` enables TLS
+    /// instead of silently falling back to plaintext.
+    #[test]
+    fn from_profile_ftp_parses_tls_case_insensitively() {
+        let mut profile = ftp_profile();
+        profile.set_setting("tls".into(), "True".into());
+        let provider = Provider::from_profile(&profile).unwrap();
+        assert!(
+            ftp_config(&provider).tls,
+            "`tls = \"True\"` must enable TLS"
+        );
+    }
+
+    /// An explicit opt-in keeps the plaintext profile usable, mirroring
+    /// `resolve_ftp`.
+    #[test]
+    fn from_profile_ftp_allows_plaintext_with_opt_in() {
+        let mut profile = ftp_profile();
+        profile.set_setting("allow_insecure".into(), "true".into());
+        let provider = Provider::from_profile(&profile).unwrap();
+        assert!(!ftp_config(&provider).tls);
     }
 
     #[test]
@@ -1542,8 +1639,8 @@ mod tests {
 
     #[test]
     fn provider_from_profile_ftp_id_deterministic() {
-        let p1 = Provider::from_profile(&ftp_profile()).unwrap();
-        let p2 = Provider::from_profile(&ftp_profile()).unwrap();
+        let p1 = Provider::from_profile(&secure_ftp_profile()).unwrap();
+        let p2 = Provider::from_profile(&secure_ftp_profile()).unwrap();
         assert_eq!(p1.id(), p2.id());
     }
 

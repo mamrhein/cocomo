@@ -97,7 +97,10 @@ fn fields_for(kind: ProviderType) -> &'static [FieldSpec] {
             FieldSpec {
                 key: "tls",
                 label: "TLS",
-                // `from_profile` resolves an absent `tls` to false for FTP.
+                // `Provider::ftp_transport_policy` resolves an absent `tls`
+                // to false for FTP, which the same policy then refuses as a
+                // plaintext endpoint unless the profile opts in with
+                // `allow_insecure = true`.
                 kind: FieldKind::Bool { default: false },
             },
             FieldSpec {

@@ -792,7 +792,9 @@ impl ProfileStore {
     /// # Errors
     ///
     /// Returns a [`ProviderError::Unimplemented`] for a profile whose
-    /// provider type has no backend yet (S3 and WebDAV), and a
+    /// provider type has no backend yet (S3 and WebDAV), a
+    /// [`ProviderError::PlaintextRefused`] for an FTP profile that would
+    /// connect without TLS and without `allow_insecure = true`, and a
     /// [`ProviderError::Profile`] if the profile is missing or incomplete.
     pub fn resolve(
         &self,
@@ -1644,6 +1646,8 @@ mod tests {
         let mut profile = Profile::new("my-ftp", ProviderType::Ftp);
         profile.set_setting("host".into(), "ftp.example.com".into());
         profile.set_setting("port".into(), "21".into());
+        // A plaintext FTP profile is refused by the transport policy.
+        profile.set_setting("tls".into(), "true".into());
         store.add(profile).unwrap();
 
         let provider = store.resolve("my-ftp").unwrap();
@@ -1661,6 +1665,7 @@ mod tests {
         let local2 = Profile::new("local-2", ProviderType::Local);
         let mut ftp_profile = Profile::new("my-ftp", ProviderType::Ftp);
         ftp_profile.set_setting("host".into(), "ftp.example.com".into());
+        ftp_profile.set_setting("tls".into(), "true".into());
 
         store.add(local1).unwrap();
         store.add(local2).unwrap();
@@ -1728,6 +1733,7 @@ mod tests {
         let mut profile = Profile::new("secure-ftp", ProviderType::Ftp);
         profile.set_setting("host".into(), "ftp.example.com".into());
         profile.set_setting("port".into(), "21".into());
+        profile.set_setting("tls".into(), "true".into());
         profile.secrets.set("password".into(), "s3cret".into());
         profile.secrets.set("username".into(), "user1".into());
 
