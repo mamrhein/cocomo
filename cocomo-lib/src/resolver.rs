@@ -68,9 +68,14 @@ pub enum ResolverError {
 // Endpoint identity
 // ---------------------------------------------------------------------------
 
-/// The identity of the endpoint a [`Url`] addresses: two URLs with equal
-/// identities are serviced by the same provider, so one filesystem
-/// instance can serve both sides of a comparison.
+/// The identity of the endpoint a [`Url`] addresses. Equal identities are
+/// necessary but not sufficient for one filesystem instance to serve both
+/// sides of a comparison: auto-matching selects a profile by the URL's
+/// *explicit* port, so two URLs with equal transport identities can still
+/// resolve to different credential sources. Pair resolution therefore
+/// compares the identities of *resolved* endpoints (see
+/// [`endpoint_pair_with`]), which carry the profile the credentials
+/// actually came from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointIdentity {
     /// URL scheme (`file`, `ftp`, `sftp`, …).
@@ -115,6 +120,38 @@ pub fn endpoint_identity(
 // Provider resolution
 // ---------------------------------------------------------------------------
 
+/// Return the id of the profile `provider` takes its credentials from,
+/// `None` for providers built without one.
+///
+/// Remote providers resolved from a profile carry the profile id as
+/// their label (see [`Provider::provider_id`]), so the credential source
+/// can be read back from any resolved provider, whether the profile was
+/// given explicitly or auto-matched from the store.
+fn resolved_profile(provider: &Provider) -> Option<String> {
+    match provider.provider_type() {
+        ProviderType::Ftp | ProviderType::Sftp => {
+            provider.provider_id().profile
+        }
+        _ => None,
+    }
+}
+
+/// A resolved endpoint: the filesystem instance servicing a [`Url`] and
+/// the identity its resolution produced.
+///
+/// The identity carries the profile the credentials were *resolved*
+/// from, which auto-matching can pick differently for two URLs with
+/// equal transport identities (the profile port match depends on the
+/// URL's explicit port). Comparing resolved identities instead of URL
+/// identities keeps an endpoint from being served by a provider
+/// authenticated with another profile's credentials.
+pub struct ResolvedEndpoint<N> {
+    /// The filesystem instance servicing the endpoint.
+    pub fs: Arc<N>,
+    /// The identity of the resolved endpoint.
+    pub identity: EndpointIdentity,
+}
+
 /// The path `url` addresses *within* its provider.
 ///
 /// A ZIP URL stores the archive file in [`Url::path`] and the location
@@ -136,11 +173,16 @@ pub fn provider_path(url: &Url) -> &Path {
 /// consult the default profile store, the environment, and the
 /// password-safe. `prompter` supplies interactive credential entry where
 /// the frontend has a suitable input channel.
+///
+/// The returned [`ResolvedEndpoint`] carries the identity of the resolved
+/// endpoint, including the profile the credentials came from (explicitly
+/// requested or auto-matched), so callers can tell two equal transport
+/// identities backed by different profiles apart.
 pub fn resolve_provider(
     url: &Url,
     profile_id: Option<&str>,
     prompter: &dyn Prompter,
-) -> Result<Provider, ResolverError> {
+) -> Result<ResolvedEndpoint<Provider>, ResolverError> {
     let store =
         if url.scheme == Url::LOCAL_SCHEME || url.scheme == Url::ZIP_SCHEME {
             // Local paths and local archives need no credentials, so the
@@ -157,49 +199,57 @@ pub fn resolve_provider(
         &secrets,
         prompter,
     )?;
-    Ok(provider)
+    let identity =
+        endpoint_identity(url, resolved_profile(&provider).as_deref());
+    Ok(ResolvedEndpoint {
+        fs: Arc::new(provider),
+        identity,
+    })
 }
 
 /// The filesystem(s) addressing the two sides of a pair command. Both
 /// variants hold `Arc`s, so the size difference is a single pointer and no
 /// padding is needed.
 pub enum EndpointPair<N> {
-    /// One instance addressing both sides: the endpoints share an
+    /// One instance addressing both sides: the endpoints share a resolved
     /// identity, so one connection services both and cross-boundary
     /// transfers keep the same-provider fast path.
     Shared(Arc<N>),
-    /// Two distinct instances: the endpoints address different providers,
-    /// so each side resolves and connects on its own.
+    /// Two distinct instances: the endpoints resolved to different
+    /// identities, so each side resolves and connects on its own.
     Separate(Arc<N>, Arc<N>),
 }
 
 /// Resolve a pair of URLs into one or two filesystem instances, delegating
 /// the actual instantiation to `resolve`.
 ///
-/// Equal endpoint identities yield [`EndpointPair::Shared`] so a single
-/// connection services both sides; different identities yield
-/// [`EndpointPair::Separate`]. Frontends with their own resolver (the CLI,
+/// Both sides are resolved and their *resolved* identities compared:
+/// equal identities yield [`EndpointPair::Shared`] so a single connection
+/// services both sides; different identities yield
+/// [`EndpointPair::Separate`]. The resolved identity, not the transport
+/// identity of the URLs, must decide the sharing: auto-matching selects a
+/// profile by the URL's *explicit* port, so `ftp://host` and
+/// `ftp://host:21` can authenticate with different profiles, and sharing
+/// one provider across them would silently serve one side with the other
+/// side's credentials. Resolving both sides is also what makes the
+/// difference observable. Frontends with their own resolver (the CLI,
 /// which injects a mock in tests) go through this function instead of
 /// repeating the identity check, so the shared-or-separate decision cannot
 /// diverge from [`resolve_endpoint_pair`].
 pub fn endpoint_pair_with<N, E, F>(
     left_url: &Url,
     right_url: &Url,
-    profile_id: Option<&str>,
     mut resolve: F,
 ) -> Result<EndpointPair<N>, E>
 where
-    F: FnMut(&Url) -> Result<Arc<N>, E>,
+    F: FnMut(&Url) -> Result<ResolvedEndpoint<N>, E>,
 {
-    if endpoint_identity(left_url, profile_id)
-        == endpoint_identity(right_url, profile_id)
-    {
-        return Ok(EndpointPair::Shared(resolve(left_url)?));
+    let left = resolve(left_url)?;
+    let right = resolve(right_url)?;
+    if left.identity == right.identity {
+        return Ok(EndpointPair::Shared(left.fs));
     }
-    Ok(EndpointPair::Separate(
-        resolve(left_url)?,
-        resolve(right_url)?,
-    ))
+    Ok(EndpointPair::Separate(left.fs, right.fs))
 }
 
 /// Resolve one path-like argument into a filesystem instance and the path
@@ -210,17 +260,18 @@ pub fn resolve_endpoint(
     prompter: &dyn Prompter,
 ) -> Result<(Arc<Provider>, PathBuf), ResolverError> {
     let url = Url::parse(arg)?;
-    let fs = Arc::new(resolve_provider(&url, profile_id, prompter)?);
-    Ok((fs, provider_path(&url).to_path_buf()))
+    let resolved = resolve_provider(&url, profile_id, prompter)?;
+    Ok((resolved.fs, provider_path(&url).to_path_buf()))
 }
 
 /// Resolve a pair of path-like arguments into the filesystem(s) that
 /// service them plus the in-provider path of each side. Endpoints with
-/// equal identities share one instance (one connection); equal identities
-/// resolved per side would give two providers with the same label, aliasing
-/// the shared `ContentCache` keys. Different identities resolve to one
-/// instance per side, so a mixed pair such as `ftp://host/pub` vs. `./src`
-/// is accepted and each side runs against its own backend.
+/// equal resolved identities share one instance (one connection); equal
+/// identities resolved per side would give two providers with the same
+/// label, aliasing the shared `ContentCache` keys. Different identities
+/// resolve to one instance per side, so a mixed pair such as
+/// `ftp://host/pub` vs. `./src` is accepted and each side runs against its
+/// own backend.
 pub fn resolve_endpoint_pair(
     left_arg: &str,
     right_arg: &str,
@@ -229,8 +280,8 @@ pub fn resolve_endpoint_pair(
 ) -> Result<(EndpointPair<Provider>, PathBuf, PathBuf), ResolverError> {
     let left_url = Url::parse(left_arg)?;
     let right_url = Url::parse(right_arg)?;
-    let pair = endpoint_pair_with(&left_url, &right_url, profile_id, |url| {
-        resolve_provider(url, profile_id, prompter).map(Arc::new)
+    let pair = endpoint_pair_with(&left_url, &right_url, |url| {
+        resolve_provider(url, profile_id, prompter)
     })?;
     Ok((
         pair,
@@ -286,11 +337,11 @@ impl Endpoint {
     /// source is recorded on the endpoint here, whether the profile was
     /// given explicitly or auto-matched from the store.
     pub fn new(fs: Arc<Provider>, url: Url) -> Self {
-        let profile = match fs.provider_type() {
-            ProviderType::Ftp | ProviderType::Sftp => fs.provider_id().profile,
-            _ => None,
-        };
-        Self { fs, url, profile }
+        Self {
+            profile: resolved_profile(&fs),
+            fs,
+            url,
+        }
     }
 
     /// Rebuild an endpoint from the provider reference, profile, and path
@@ -323,8 +374,8 @@ impl Endpoint {
         } else {
             url.path = path;
         }
-        let fs = Arc::new(resolve_provider(&url, profile, prompter)?);
-        Ok(Self::new(fs, url))
+        let resolved = resolve_provider(&url, profile, prompter)?;
+        Ok(Self::new(resolved.fs, url))
     }
 
     /// The provider servicing this side.
@@ -519,6 +570,8 @@ impl PartialEq for Endpoint {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, convert::Infallible};
+
     use super::*;
     use crate::{NullPrompter, fs::NodeFileSystem};
 
@@ -555,6 +608,9 @@ mod tests {
 
     #[test]
     fn default_port_matches_the_explicit_default() {
+        // The *transport* identities are equal; whether one provider can
+        // serve both spellings additionally requires equal *resolved*
+        // profiles (see the pair tests below).
         let implicit = Url::parse("ftp://host.example/pub").unwrap();
         let explicit = Url::parse("ftp://host.example:21/pub").unwrap();
         assert_eq!(
@@ -632,6 +688,69 @@ mod tests {
         let unprofiled = endpoint_identity(&url, None);
         assert_ne!(work, private);
         assert_ne!(work, unprofiled);
+    }
+
+    #[test]
+    fn equal_transport_identities_with_different_profiles_are_not_shared() {
+        // Issue #147: auto-matching depends on the URL's *explicit*
+        // port, so `ftp://host.example` and `ftp://host.example:21` can
+        // resolve to different profiles even though their transport
+        // identities are equal. The right side must not be served by the
+        // left side's provider, and both sides must be resolved so the
+        // differing credential sources are observed.
+        let left = Url::parse("ftp://host.example/pub").unwrap();
+        let right = Url::parse("ftp://host.example:21/pub").unwrap();
+        assert_eq!(
+            endpoint_identity(&left, None),
+            endpoint_identity(&right, None)
+        );
+        let resolutions = Cell::new(0usize);
+        let mut resolve = |url: &Url| {
+            // Stand in for a profile store whose auto-match selects a
+            // profile by the URL's explicit port.
+            let profile = match url.port {
+                Some(_) => "port-21-ftp",
+                None => "default-port-ftp",
+            };
+            resolutions.set(resolutions.get() + 1);
+            Ok::<_, Infallible>(ResolvedEndpoint {
+                fs: ftp_provider_from_profile(profile),
+                identity: endpoint_identity(url, Some(profile)),
+            })
+        };
+        let pair = endpoint_pair_with(&left, &right, &mut resolve).unwrap();
+        match pair {
+            EndpointPair::Separate(l, r) => {
+                assert_eq!(l.label(), "default-port-ftp");
+                assert_eq!(r.label(), "port-21-ftp");
+            }
+            EndpointPair::Shared(_) => {
+                panic!("endpoints with different profiles shared a provider")
+            }
+        }
+        assert_eq!(resolutions.get(), 2);
+    }
+
+    #[test]
+    fn equal_resolved_identities_share_one_provider() {
+        // The sharing decision follows the *resolved* identity: when both
+        // spellings resolve to the same profile, one provider serves the
+        // pair.
+        let left = Url::parse("ftp://host.example/pub").unwrap();
+        let right = Url::parse("ftp://host.example:21/pub").unwrap();
+        let mut resolve = |url: &Url| {
+            Ok::<_, Infallible>(ResolvedEndpoint {
+                fs: ftp_provider_from_profile("work-ftp"),
+                identity: endpoint_identity(url, Some("work-ftp")),
+            })
+        };
+        let pair = endpoint_pair_with(&left, &right, &mut resolve).unwrap();
+        match pair {
+            EndpointPair::Shared(fs) => assert_eq!(fs.label(), "work-ftp"),
+            EndpointPair::Separate(..) => {
+                panic!("one profile was split across two providers")
+            }
+        }
     }
 
     /// Write a minimal archive named `name` holding `entry`, and return

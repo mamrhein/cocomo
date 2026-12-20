@@ -23,8 +23,6 @@
 //! resolution (see [`resolve_startup_side`]) with a `NullPrompter`, so it
 //! never blocks on a terminal prompt.
 
-use std::sync::Arc;
-
 use clap::Parser;
 use cocomo_lib::{
     Endpoint, NodeFileSystem, Prompter, Url, resolve_provider,
@@ -98,11 +96,9 @@ pub(crate) async fn resolve_startup_side<P: Prompter + Sync>(
             .map_err(|e| TuiError::io(&url.path, e))?;
         return Ok(Endpoint::local(path));
     }
-    let fs = Arc::new(
-        resolve_provider(&url, profile_id, prompter)
-            .map_err(TuiError::Resolve)?,
-    );
-    Ok(Endpoint::new(fs, url))
+    let resolved = resolve_provider(&url, profile_id, prompter)
+        .map_err(TuiError::Resolve)?;
+    Ok(Endpoint::new(resolved.fs, url))
 }
 
 impl Cli {

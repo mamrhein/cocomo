@@ -37,7 +37,7 @@
 //! terminal prompt. Once the window is up, runtime opens use the
 //! dialog-backed [`crate::credentials::DialogPrompter`].
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -138,8 +138,8 @@ async fn resolve_startup_side(
         let path = fs_err::tokio::canonicalize(&url.path).await?;
         return Ok(Endpoint::local(path));
     }
-    let fs = Arc::new(resolve_provider(&url, profile_id, &NullPrompter)?);
-    Ok(Endpoint::new(fs, url))
+    let resolved = resolve_provider(&url, profile_id, &NullPrompter)?;
+    Ok(Endpoint::new(resolved.fs, url))
 }
 
 /// Resolve one startup argument and stat it, giving up after `timeout`.

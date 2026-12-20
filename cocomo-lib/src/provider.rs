@@ -165,6 +165,20 @@ pub enum ProviderError {
     #[error("profile `{profile}` does not match endpoint `{endpoint}`")]
     ProfileMismatch { profile: String, endpoint: String },
 
+    /// More than one profile in the store describes the endpoint, so
+    /// auto-matching cannot tell which credential source to use. The
+    /// ambiguity is refused instead of silently resolving against the
+    /// first match in store order.
+    #[error(
+        "more than one profile matches endpoint `{endpoint}`: {matching}; \
+         use `--profile <ID>` to select one",
+        matching = .profiles.join(", ")
+    )]
+    AmbiguousProfile {
+        endpoint: String,
+        profiles: Vec<String>,
+    },
+
     /// A profile tried to downgrade an endpoint that requires TLS
     /// (`ftps://` or `webdavs://`) to a plaintext connection. The downgrade
     /// is refused instead of silently sending credentials in cleartext.
@@ -255,8 +269,10 @@ impl Provider {
     /// 1. `profile_id` given: load exactly that profile from `store` (an
     ///    unknown or endpoint-mismatching profile is an error, never a silent
     ///    fallback).
-    /// 2. otherwise auto-match: the first profile in `store` whose provider
-    ///    type and host (and explicit port) match the URL.
+    /// 2. otherwise auto-match: the only profile in `store` whose provider
+    ///    type and host (and explicit port) match the URL. More than one match
+    ///    is refused with [`ProviderError::AmbiguousProfile`] instead of
+    ///    silently resolving against the first match in store order.
     /// 3. otherwise `secrets` (environment, then keychain) and finally an
     ///    interactive `prompter` prompt on a TTY, preceded by a reachability
     ///    probe so an unreachable host fails before any credential is asked;
@@ -341,10 +357,7 @@ impl Provider {
                     });
                 }
             },
-            (Some(store), None) => store
-                .list_decrypted()?
-                .into_iter()
-                .find(|p| profile_matches_endpoint(p, url)),
+            (Some(store), None) => auto_match_profile(store, &endpoint, url)?,
             (None, _) => None,
         };
         // Step 2: collect credentials and resolve the TLS flag. A TLS
@@ -446,10 +459,7 @@ impl Provider {
                     });
                 }
             },
-            (Some(store), None) => store
-                .list_decrypted()?
-                .into_iter()
-                .find(|p| profile_matches_endpoint(p, url)),
+            (Some(store), None) => auto_match_profile(store, &endpoint, url)?,
             (None, _) => None,
         };
         // Step 2: collect credentials and the key file. SSH encrypts its
@@ -723,6 +733,35 @@ fn probe_reachable(
     TcpStream::connect_timeout(&addr, REACHABILITY_TIMEOUT)
         .map(|_| ())
         .map_err(|e| unreachable(e.to_string()))
+}
+
+/// Return the profile that supplies the credentials for `url`, `None`
+/// when no profile matches.
+///
+/// An auto-match that matches more than one profile is refused with
+/// [`ProviderError::AmbiguousProfile`] instead of silently taking the
+/// first match in store order: the order of the store file is not a
+/// credential decision, and picking by order lets two URL spellings of
+/// the same endpoint (e.g. `ftp://host` and `ftp://host:21`, which match
+/// profile ports differently) resolve against different accounts.
+fn auto_match_profile(
+    store: &ProfileStore,
+    endpoint: &str,
+    url: &Url,
+) -> std::result::Result<Option<PlainProfile>, ProviderError> {
+    let matching: Vec<PlainProfile> = store
+        .list_decrypted()?
+        .into_iter()
+        .filter(|p| profile_matches_endpoint(p, url))
+        .collect();
+    match matching.as_slice() {
+        [] => Ok(None),
+        [profile] => Ok(Some(profile.clone())),
+        many => Err(ProviderError::AmbiguousProfile {
+            endpoint: endpoint.to_owned(),
+            profiles: many.iter().map(|p| p.id.clone()).collect(),
+        }),
+    }
 }
 
 /// Check whether `profile` describes the endpoint addressed by `url`.
@@ -1912,6 +1951,99 @@ mod tests {
         let config = ftp_config(&provider);
         assert_eq!(config.username, "user");
         assert_eq!(config.password, "pass");
+    }
+
+    /// An FTP profile with its own id and explicit port, so a store can
+    /// hold several profiles that match one host.
+    fn ftp_profile_with(id: &str, port: &str) -> PlainProfile {
+        let mut profile = Profile::new(id, ProviderType::Ftp);
+        profile.set_setting("host".into(), "ftp.example.com".into());
+        profile.set_setting("port".into(), port.into());
+        profile.set_setting("username".into(), "user".into());
+        profile.secrets.set("password".into(), "pass".into());
+        profile
+    }
+
+    /// Issue #147: a profile's `port` setting is matched against the URL's
+    /// *explicit* port, so `ftp://host` and `ftp://host:21` can select
+    /// different first-matching profiles and silently run one endpoint
+    /// under two accounts. An auto-match that matches more than one
+    /// profile is refused instead of resolved by store order.
+    #[test]
+    fn resolve_ftp_ambiguous_auto_match_fails() {
+        let dir = tempdir().unwrap();
+        let store = temp_store(dir.path());
+        // `porty-ftp` (port 2121) matches URLs without an explicit port
+        // (any profile port is accepted for them) but not `:21` URLs;
+        // `test-ftp` (port 21) matches both spellings. So the URL below
+        // matches both profiles.
+        store.add(ftp_profile_with("porty-ftp", "2121")).unwrap();
+        store.add(ftp_profile()).unwrap();
+        let error = Provider::resolve(
+            &ftp_url("ftps://ftp.example.com/pub/src"),
+            Some(&store),
+            None,
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap_err();
+        match &error {
+            ProviderError::AmbiguousProfile { profiles, .. } => {
+                assert!(profiles.contains(&"porty-ftp".to_owned()));
+                assert!(profiles.contains(&"test-ftp".to_owned()));
+            }
+            other => panic!("expected an ambiguous auto-match, got {other}"),
+        }
+        let message = error.to_string();
+        assert!(
+            message.contains("porty-ftp") && message.contains("test-ftp"),
+            "the error must name the matching profiles: {message}"
+        );
+    }
+
+    /// With the port spelled out only `test-ftp` matches the store above,
+    /// so the auto-match is unambiguous and selects it.
+    #[test]
+    fn resolve_ftp_explicit_port_disambiguates_the_auto_match() {
+        let dir = tempdir().unwrap();
+        let store = temp_store(dir.path());
+        store.add(ftp_profile_with("porty-ftp", "2121")).unwrap();
+        store.add(ftp_profile()).unwrap();
+        let provider = Provider::resolve(
+            &ftp_url("ftps://ftp.example.com:21/pub/src"),
+            Some(&store),
+            None,
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap();
+        assert_eq!(provider.label(), "test-ftp");
+    }
+
+    /// The SFTP auto-match goes through the same ambiguity refusal.
+    #[test]
+    fn resolve_sftp_ambiguous_auto_match_fails() {
+        let dir = tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let mut porty = Profile::new("porty-sftp", ProviderType::Sftp);
+        porty.set_setting("host".into(), "sftp.example.com".into());
+        porty.set_setting("port".into(), "2222".into());
+        porty.set_setting("username".into(), "user".into());
+        porty.secrets.set("password".into(), "pass".into());
+        store.add(porty).unwrap();
+        store.add(sftp_profile()).unwrap();
+        let error = Provider::resolve(
+            &ftp_url("sftp://sftp.example.com/pub/src"),
+            Some(&store),
+            None,
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::AmbiguousProfile { .. }),
+            "expected an ambiguous auto-match, got {error}"
+        );
     }
 
     #[test]
