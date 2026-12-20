@@ -119,6 +119,12 @@ pub struct ProviderRef {
     pub provider: String,
     /// Absolute path within the provider.
     pub path: PathBuf,
+    /// Profile the credentials were resolved from, `None` when the
+    /// endpoint resolved without one. Session files written before this
+    /// key existed load as `None`, restoring through the pre-profile
+    /// resolution chain.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +573,10 @@ impl Session {
     }
 
     /// Convert this session back to a serializable config.
+    ///
+    /// The session only carries live providers, so no profile id is
+    /// recorded here; frontends that resolved through a profile build
+    /// their configs from [`Endpoint::to_provider_ref`] instead.
     pub fn to_config(&self) -> SessionConfig {
         SessionConfig {
             name: self.name.clone(),
@@ -574,10 +584,12 @@ impl Session {
             left: ProviderRef {
                 provider: self.left_provider.label().to_string(),
                 path: self.left_path.clone(),
+                profile: None,
             },
             right: ProviderRef {
                 provider: self.right_provider.label().to_string(),
                 path: self.right_path.clone(),
+                profile: None,
             },
             center: self.center_path.clone().map(|path| ProviderRef {
                 provider: self
@@ -586,6 +598,7 @@ impl Session {
                     .map(|p| p.label().to_string())
                     .unwrap_or_default(),
                 path,
+                profile: None,
             }),
             settings: self.settings.clone(),
         }
@@ -795,10 +808,12 @@ mod tests {
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/home/user/left"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/home/user/right"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings::default(),
@@ -817,14 +832,17 @@ mod tests {
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/a"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/b"),
+                profile: None,
             },
             center: Some(ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/c"),
+                profile: None,
             }),
             settings: SessionSettings::default(),
         };
@@ -833,6 +851,47 @@ mod tests {
         let loaded = SessionConfig::from_toml(&toml_str).unwrap();
         assert_eq!(config, loaded);
         assert!(loaded.center.is_some());
+    }
+
+    #[test]
+    fn provider_ref_round_trips_the_profile_id() {
+        // Issue #146: a session saved from an endpoint resolved through
+        // an explicit profile must carry the profile id, so restoring
+        // re-resolves with the same credentials.
+        let config = SessionConfig {
+            name: "Profiled".to_string(),
+            session_type: SessionType::DirCompare,
+            left: ProviderRef {
+                provider: "ftp://host.example:21".to_string(),
+                path: PathBuf::from("/pub"),
+                profile: Some("work-ftp".to_string()),
+            },
+            right: ProviderRef {
+                provider: "local".to_string(),
+                path: PathBuf::from("/home/user/pub"),
+                profile: None,
+            },
+            center: None,
+            settings: SessionSettings::default(),
+        };
+
+        let toml_str = config.to_toml().unwrap();
+        assert!(toml_str.contains("profile = \"work-ftp\""));
+        let loaded = SessionConfig::from_toml(&toml_str).unwrap();
+        assert_eq!(config, loaded);
+    }
+
+    #[test]
+    fn provider_ref_without_a_profile_loads_as_none() {
+        // Session files written before the profile key existed must keep
+        // loading, restoring through the pre-profile resolution chain.
+        let toml_str = "name = \"Legacy\"\ntype = \
+                        \"DirCompare\"\n[left]\nprovider = \
+                        \"ftp://host.example\"\npath = \"/pub\"\n[right]\n\
+                        provider = \"local\"\npath = \"/x\"\n";
+        let loaded = SessionConfig::from_toml(toml_str).unwrap();
+        assert_eq!(loaded.left.profile, None);
+        assert_eq!(loaded.right.profile, None);
     }
 
     #[test]
@@ -856,10 +915,12 @@ mod tests {
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/x"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/y"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings {
@@ -902,10 +963,12 @@ mod tests {
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/x"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/y"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings {
@@ -990,10 +1053,12 @@ path = "/y"
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/x"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/y"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings {
@@ -1036,10 +1101,12 @@ path = "/y"
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/x"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/y"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings {
@@ -1084,16 +1151,27 @@ path = "/y"
         let a = ProviderRef {
             provider: "local".to_string(),
             path: PathBuf::from("/a/b"),
+            profile: None,
         };
         let b = ProviderRef {
             provider: "local".to_string(),
             path: PathBuf::from("/a/b"),
+            profile: None,
         };
         let c = ProviderRef {
             provider: "s3".to_string(),
             path: PathBuf::from("/a/b"),
+            profile: None,
+        };
+        // The profile is part of the reference: the same URL backed by
+        // another profile is not the same reference (issue #146).
+        let d = ProviderRef {
+            provider: "local".to_string(),
+            path: PathBuf::from("/a/b"),
+            profile: Some("work".to_string()),
         };
         assert_eq!(a, b);
+        assert_ne!(a, d);
         assert_ne!(a, c);
     }
 
@@ -1278,10 +1356,12 @@ path = "/y"
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/left"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/right"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings::default(),

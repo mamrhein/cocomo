@@ -34,9 +34,10 @@ use thiserror::Error;
 
 use crate::{
     local::LocalFs,
-    profile::{ProfileError, ProfileStore},
+    profile::{ProfileError, ProfileStore, ProviderType},
     provider::{Provider, ProviderError},
     secrets::{Prompter, Secrets},
+    session::ProviderRef,
     url::{Url, UrlError, format_host},
     zip::canonical_archive_path,
 };
@@ -74,6 +75,11 @@ pub enum ResolverError {
 pub struct EndpointIdentity {
     /// URL scheme (`file`, `ftp`, `sftp`, …).
     pub scheme: String,
+    /// Profile the credentials are resolved from, `None` for endpoints
+    /// without one. Two endpoints on the same host but backed by
+    /// different profiles authenticate differently, so they are serviced
+    /// by different providers.
+    pub profile: Option<String>,
     /// Authority host, `None` for local URLs.
     pub host: Option<String>,
     /// Effective port (explicit or scheme default), `None` for local URLs.
@@ -89,10 +95,15 @@ pub struct EndpointIdentity {
     pub archive: Option<PathBuf>,
 }
 
-/// Return the identity of the endpoint `url` addresses.
-pub fn endpoint_identity(url: &Url) -> EndpointIdentity {
+/// Return the identity of the endpoint `url` addresses, authenticated
+/// with `profile_id` if given.
+pub fn endpoint_identity(
+    url: &Url,
+    profile_id: Option<&str>,
+) -> EndpointIdentity {
     EndpointIdentity {
         scheme: url.scheme.clone(),
+        profile: profile_id.map(str::to_owned),
         host: url.host.clone(),
         port: url.effective_port(),
         archive: (url.scheme == Url::ZIP_SCHEME)
@@ -174,12 +185,15 @@ pub enum EndpointPair<N> {
 pub fn endpoint_pair_with<N, E, F>(
     left_url: &Url,
     right_url: &Url,
+    profile_id: Option<&str>,
     mut resolve: F,
 ) -> Result<EndpointPair<N>, E>
 where
     F: FnMut(&Url) -> Result<Arc<N>, E>,
 {
-    if endpoint_identity(left_url) == endpoint_identity(right_url) {
+    if endpoint_identity(left_url, profile_id)
+        == endpoint_identity(right_url, profile_id)
+    {
         return Ok(EndpointPair::Shared(resolve(left_url)?));
     }
     Ok(EndpointPair::Separate(
@@ -215,7 +229,7 @@ pub fn resolve_endpoint_pair(
 ) -> Result<(EndpointPair<Provider>, PathBuf, PathBuf), ResolverError> {
     let left_url = Url::parse(left_arg)?;
     let right_url = Url::parse(right_arg)?;
-    let pair = endpoint_pair_with(&left_url, &right_url, |url| {
+    let pair = endpoint_pair_with(&left_url, &right_url, profile_id, |url| {
         resolve_provider(url, profile_id, prompter).map(Arc::new)
     })?;
     Ok((
@@ -241,6 +255,10 @@ pub fn resolve_endpoint_pair(
 pub struct Endpoint {
     fs: Arc<Provider>,
     url: Url,
+    /// Profile the credentials were resolved from, `None` for endpoints
+    /// that resolved without one. Recorded in the session provider ref
+    /// so a restored session re-resolves with the same credentials.
+    profile: Option<String>,
 }
 
 impl Endpoint {
@@ -257,24 +275,40 @@ impl Endpoint {
         Self {
             fs: Self::local_provider(),
             url: Url::from_path(path.into()),
+            profile: None,
         }
     }
 
     /// An endpoint on an already-resolved provider, located by `url`.
+    ///
+    /// Remote providers resolved from a profile carry the profile id as
+    /// their label (see [`Provider::provider_id`]), so the credential
+    /// source is recorded on the endpoint here, whether the profile was
+    /// given explicitly or auto-matched from the store.
     pub fn new(fs: Arc<Provider>, url: Url) -> Self {
-        Self { fs, url }
+        let profile = match fs.provider_type() {
+            ProviderType::Ftp | ProviderType::Sftp => fs.provider_id().profile,
+            _ => None,
+        };
+        Self { fs, url, profile }
     }
 
-    /// Rebuild an endpoint from the provider reference and path recorded
-    /// in a saved session.
+    /// Rebuild an endpoint from the provider reference, profile, and path
+    /// recorded in a saved session.
     ///
     /// The reference is the bare `file` scheme (or the legacy `local`
     /// label) for local endpoints, otherwise the URL authority without the
     /// path. Remote refs re-resolve their credentials through `prompter`
     /// for whatever the profile store, the environment, and the keychain
-    /// do not supply.
+    /// do not supply. A saved `profile` is passed to the resolver, so the
+    /// session reconnects with the same credentials it was saved with; a
+    /// profile that no longer exists or no longer describes the endpoint
+    /// fails instead of silently matching another profile. Session files
+    /// written before profiles existed pass `None`, keeping the legacy
+    /// auto-matching behavior.
     pub fn from_ref(
         provider: &str,
+        profile: Option<&str>,
         path: PathBuf,
         prompter: &dyn Prompter,
     ) -> Result<Self, ResolverError> {
@@ -289,8 +323,8 @@ impl Endpoint {
         } else {
             url.path = path;
         }
-        let fs = Arc::new(resolve_provider(&url, None, prompter)?);
-        Ok(Self { fs, url })
+        let fs = Arc::new(resolve_provider(&url, profile, prompter)?);
+        Ok(Self::new(fs, url))
     }
 
     /// The provider servicing this side.
@@ -316,6 +350,12 @@ impl Endpoint {
     /// addresses `/`.
     pub fn path(&self) -> &Path {
         provider_path(&self.url)
+    }
+
+    /// The profile the credentials were resolved from, `None` for
+    /// endpoints that resolved without one.
+    pub fn profile_id(&self) -> Option<&str> {
+        self.profile.as_deref()
     }
 
     /// Whether this side is on the local filesystem.
@@ -373,6 +413,7 @@ impl Endpoint {
         Self {
             fs: self.fs.clone(),
             url,
+            profile: self.profile.clone(),
         }
     }
 
@@ -405,6 +446,10 @@ impl Endpoint {
     /// The provider identity recorded in saved sessions: the bare `file`
     /// scheme for local endpoints, the scheme plus authority (without the
     /// path) for remote ones.
+    ///
+    /// The profile the credentials came from is not part of this string;
+    /// session files carry it in [`ProviderRef::profile`], so new callers
+    /// should prefer [`Endpoint::to_provider_ref`].
     pub fn provider_ref(&self) -> String {
         if self.is_local() {
             return Url::LOCAL_SCHEME.to_string();
@@ -424,6 +469,18 @@ impl Endpoint {
                 format!("{}://{host}:{port}", self.url.scheme)
             }
             None => format!("{}://{host}", self.url.scheme),
+        }
+    }
+
+    /// The provider reference recorded in saved sessions: the provider
+    /// identity, the path within it, and the profile the credentials were
+    /// resolved from. Rebuilt through [`Endpoint::from_ref`], the endpoint
+    /// reconnects with the same profile it was saved with.
+    pub fn to_provider_ref(&self) -> ProviderRef {
+        ProviderRef {
+            provider: self.provider_ref(),
+            path: self.path().to_path_buf(),
+            profile: self.profile.clone(),
         }
     }
 }
@@ -490,28 +547,91 @@ mod tests {
     fn bare_paths_share_the_local_identity() {
         let left = Url::parse("./src").unwrap();
         let right = Url::parse("/tmp/other").unwrap();
-        assert_eq!(endpoint_identity(&left), endpoint_identity(&right));
+        assert_eq!(
+            endpoint_identity(&left, None),
+            endpoint_identity(&right, None)
+        );
     }
 
     #[test]
     fn default_port_matches_the_explicit_default() {
         let implicit = Url::parse("ftp://host.example/pub").unwrap();
         let explicit = Url::parse("ftp://host.example:21/pub").unwrap();
-        assert_eq!(endpoint_identity(&implicit), endpoint_identity(&explicit));
+        assert_eq!(
+            endpoint_identity(&implicit, None),
+            endpoint_identity(&explicit, None)
+        );
     }
 
     #[test]
     fn a_non_default_port_is_a_different_identity() {
         let standard = Url::parse("ftp://host.example/pub").unwrap();
         let custom = Url::parse("ftp://host.example:2121/pub").unwrap();
-        assert_ne!(endpoint_identity(&standard), endpoint_identity(&custom));
+        assert_ne!(
+            endpoint_identity(&standard, None),
+            endpoint_identity(&custom, None)
+        );
     }
 
     #[test]
     fn different_hosts_are_different_identities() {
         let a = Url::parse("sftp://host-a.example/data").unwrap();
         let b = Url::parse("sftp://host-b.example/data").unwrap();
-        assert_ne!(endpoint_identity(&a), endpoint_identity(&b));
+        assert_ne!(endpoint_identity(&a, None), endpoint_identity(&b, None));
+    }
+
+    /// An FTP provider built the way `Provider::resolve` builds one from
+    /// a profile: the profile id becomes its label.
+    fn ftp_provider_from_profile(profile: &str) -> Arc<Provider> {
+        use crate::ftp::FtpConfig;
+        Arc::new(Provider::Ftp(crate::ftp::FtpFs::new(
+            profile,
+            FtpConfig {
+                host: "host.example".to_string(),
+                port: 21,
+                username: "user".to_string(),
+                password: "secret".to_string(),
+                tls: false,
+                root_path: None,
+            },
+        )))
+    }
+
+    #[test]
+    fn a_profiled_endpoint_survives_the_session_ref() {
+        // Issue #146: an endpoint resolved with an explicit profile must
+        // record the profile id so a restored session re-resolves with
+        // the same credentials instead of auto-matching a different
+        // profile.
+        let endpoint = Endpoint::new(
+            ftp_provider_from_profile("work-ftp"),
+            Url::parse("ftp://host.example:21/pub").unwrap(),
+        );
+        assert_eq!(endpoint.profile_id(), Some("work-ftp"));
+        let saved = endpoint.to_provider_ref();
+        assert_eq!(saved.provider, "ftp://host.example:21");
+        assert_eq!(saved.profile.as_deref(), Some("work-ftp"));
+    }
+
+    #[test]
+    fn a_provider_without_a_profile_records_none() {
+        // A lookup-key label (scheme plus host) is not a profile id.
+        let endpoint = Endpoint::new(
+            ftp_provider_from_profile("ftp:host.example:21"),
+            Url::parse("ftp://host.example:21/pub").unwrap(),
+        );
+        assert_eq!(endpoint.profile_id(), None);
+        assert_eq!(endpoint.to_provider_ref().profile, None);
+    }
+
+    #[test]
+    fn the_same_host_behind_different_profiles_is_a_different_identity() {
+        let url = Url::parse("ftp://host.example/pub").unwrap();
+        let work = endpoint_identity(&url, Some("work-ftp"));
+        let private = endpoint_identity(&url, Some("private-ftp"));
+        let unprofiled = endpoint_identity(&url, None);
+        assert_ne!(work, private);
+        assert_ne!(work, unprofiled);
     }
 
     /// Write a minimal archive named `name` holding `entry`, and return
@@ -540,7 +660,10 @@ mod tests {
         let b = write_zip(dir.path(), "b.zip", "hello.txt", b"two");
         let url_a = Url::parse(&format!("zip://{}", a.display())).unwrap();
         let url_b = Url::parse(&format!("zip://{}", b.display())).unwrap();
-        assert_ne!(endpoint_identity(&url_a), endpoint_identity(&url_b));
+        assert_ne!(
+            endpoint_identity(&url_a, None),
+            endpoint_identity(&url_b, None)
+        );
     }
 
     #[test]
@@ -574,7 +697,10 @@ mod tests {
         let roundabout = sub.join("..").join("a.zip");
         let indirect =
             Url::parse(&format!("zip://{}", roundabout.display())).unwrap();
-        assert_eq!(endpoint_identity(&direct), endpoint_identity(&indirect));
+        assert_eq!(
+            endpoint_identity(&direct, None),
+            endpoint_identity(&indirect, None)
+        );
     }
 
     #[test]
@@ -691,9 +817,13 @@ mod tests {
     #[test]
     fn a_saved_local_ref_rebuilds_a_local_endpoint() {
         for provider in ["local", "file"] {
-            let endpoint =
-                Endpoint::from_ref(provider, "/x/y".into(), &NullPrompter)
-                    .unwrap();
+            let endpoint = Endpoint::from_ref(
+                provider,
+                None,
+                "/x/y".into(),
+                &NullPrompter,
+            )
+            .unwrap();
             assert!(endpoint.is_local());
             assert_eq!(endpoint.path(), Path::new("/x/y"));
         }
@@ -740,6 +870,7 @@ mod tests {
         let provider = format!("zip://{}", archive.display());
         let endpoint = Endpoint::from_ref(
             &provider,
+            None,
             "docs/readme.md".into(),
             &NullPrompter,
         )

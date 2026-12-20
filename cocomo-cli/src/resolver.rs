@@ -110,7 +110,7 @@ pub(crate) fn resolve_endpoint_pair<R: EndpointResolver>(
 ) -> Result<(EndpointPair<R::Fs>, PathBuf, PathBuf), CliError> {
     let left_url = Url::parse(left_arg)?;
     let right_url = Url::parse(right_arg)?;
-    let pair = endpoint_pair_with(&left_url, &right_url, |url| {
+    let pair = endpoint_pair_with(&left_url, &right_url, profile_id, |url| {
         resolver.resolve(url, profile_id)
     })?;
     Ok((

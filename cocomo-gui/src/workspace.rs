@@ -156,10 +156,12 @@ mod tests {
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/left"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/right"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings::default(),

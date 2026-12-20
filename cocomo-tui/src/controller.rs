@@ -333,15 +333,17 @@ async fn execute_sync_session(
 /// Rebuild an endpoint from a saved session's provider reference.
 ///
 /// Local refs resolve without any I/O. Remote refs re-resolve their
-/// credentials through `prompter`; the running TUI must pass a
+/// credentials through `prompter`, authenticated with the saved `profile`
+/// when the session recorded one; the running TUI must pass a
 /// [`NullPrompter`] because a terminal prompt would corrupt the alternate
 /// screen.
 fn resolve_endpoint_ref(
     provider: &str,
+    profile: Option<&str>,
     path: PathBuf,
     prompter: &dyn Prompter,
 ) -> Result<Endpoint> {
-    Ok(Endpoint::from_ref(provider, path, prompter)?)
+    Ok(Endpoint::from_ref(provider, profile, path, prompter)?)
 }
 
 /// Create a session from a saved config.
@@ -360,11 +362,13 @@ async fn create_session_from_config(
     let prompter = NullPrompter;
     let left = resolve_endpoint_ref(
         &config.left.provider,
+        config.left.profile.as_deref(),
         config.left.path.clone(),
         &prompter,
     )?;
     let right = resolve_endpoint_ref(
         &config.right.provider,
+        config.right.profile.as_deref(),
         config.right.path.clone(),
         &prompter,
     )?;
@@ -3140,10 +3144,12 @@ mod tests {
             left: cocomo_lib::ProviderRef {
                 provider: "local".to_string(),
                 path: left.to_path_buf(),
+                profile: None,
             },
             right: cocomo_lib::ProviderRef {
                 provider: "local".to_string(),
                 path: right.to_path_buf(),
+                profile: None,
             },
             center: None,
             settings: cocomo_lib::SessionSettings {
@@ -3326,10 +3332,12 @@ mod tests {
             left: cocomo_lib::ProviderRef {
                 provider: "local".to_string(),
                 path: left.to_path_buf(),
+                profile: None,
             },
             right: cocomo_lib::ProviderRef {
                 provider: "local".to_string(),
                 path: right.to_path_buf(),
+                profile: None,
             },
             center: None,
             settings: Default::default(),

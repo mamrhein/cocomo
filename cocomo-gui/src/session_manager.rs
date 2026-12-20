@@ -711,11 +711,13 @@ impl SavedSessionStore {
         let prompter = DialogPrompter;
         let left = Endpoint::from_ref(
             &config.left.provider,
+            config.left.profile.as_deref(),
             config.left.path.clone(),
             &prompter,
         )?;
         let right = Endpoint::from_ref(
             &config.right.provider,
+            config.right.profile.as_deref(),
             config.right.path.clone(),
             &prompter,
         )?;
@@ -726,6 +728,7 @@ impl SavedSessionStore {
             Some(center) => Some(
                 Endpoint::from_ref(
                     &center.provider,
+                    center.profile.as_deref(),
                     center.path.clone(),
                     &prompter,
                 )?
@@ -915,14 +918,8 @@ impl GuiSessionManager {
         let config = SessionConfig {
             name: "Home".to_string(),
             session_type: SessionType::Home,
-            left: ProviderRef {
-                provider: left.provider_ref(),
-                path: left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: right.provider_ref(),
-                path: right.path().to_path_buf(),
-            },
+            left: left.to_provider_ref(),
+            right: right.to_provider_ref(),
             center: None,
             settings: SessionSettings::default(),
         };
@@ -944,14 +941,8 @@ impl GuiSessionManager {
         let config = SessionConfig {
             name: "untitled".to_string(),
             session_type: SessionType::DirCompare,
-            left: ProviderRef {
-                provider: left.provider_ref(),
-                path: left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: right.provider_ref(),
-                path: right.path().to_path_buf(),
-            },
+            left: left.to_provider_ref(),
+            right: right.to_provider_ref(),
             center: None,
             settings: SessionSettings::default(),
         };
@@ -978,6 +969,7 @@ impl GuiSessionManager {
         let center = config.center.as_ref().and_then(|center| {
             Endpoint::from_ref(
                 &center.provider,
+                center.profile.as_deref(),
                 center.path.clone(),
                 &DialogPrompter,
             )
@@ -1036,14 +1028,8 @@ impl GuiSessionManager {
         let config = SessionConfig {
             name: left.pair_title(&right),
             session_type: SessionType::TextCompare,
-            left: ProviderRef {
-                provider: left.provider_ref(),
-                path: left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: right.provider_ref(),
-                path: right.path().to_path_buf(),
-            },
+            left: left.to_provider_ref(),
+            right: right.to_provider_ref(),
             center: None,
             settings: SessionSettings::default(),
         };
@@ -1084,18 +1070,9 @@ impl GuiSessionManager {
         let config = SessionConfig {
             name: left.pair_title(&right),
             session_type: SessionType::TextMerge,
-            left: ProviderRef {
-                provider: left.provider_ref(),
-                path: left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: right.provider_ref(),
-                path: right.path().to_path_buf(),
-            },
-            center: ancestor.map(|a| ProviderRef {
-                provider: a.provider_ref(),
-                path: a.path().to_path_buf(),
-            }),
+            left: left.to_provider_ref(),
+            right: right.to_provider_ref(),
+            center: ancestor.map(|a| a.to_provider_ref()),
             settings: SessionSettings::default(),
         };
 
@@ -1193,14 +1170,8 @@ impl GuiSessionManager {
         let config = SessionConfig {
             name: left.pair_title(&right),
             session_type,
-            left: ProviderRef {
-                provider: left.provider_ref(),
-                path: left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: right.provider_ref(),
-                path: right.path().to_path_buf(),
-            },
+            left: left.to_provider_ref(),
+            right: right.to_provider_ref(),
             center: None,
             settings: SessionSettings::default(),
         };
@@ -1229,18 +1200,9 @@ impl GuiSessionManager {
         let config = SessionConfig {
             name: left.pair_title(&right),
             session_type,
-            left: ProviderRef {
-                provider: left.provider_ref(),
-                path: left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: right.provider_ref(),
-                path: right.path().to_path_buf(),
-            },
-            center: center.map(|c| ProviderRef {
-                provider: c.provider_ref(),
-                path: c.path().to_path_buf(),
-            }),
+            left: left.to_provider_ref(),
+            right: right.to_provider_ref(),
+            center: center.map(|c| c.to_provider_ref()),
             settings: SessionSettings::default(),
         };
         self.open_folder_tab(config, left, right, cx);
@@ -1299,10 +1261,12 @@ impl GuiSessionManager {
                 left: ProviderRef {
                     provider: Default::default(),
                     path: left_label.into(),
+                    profile: None,
                 },
                 right: ProviderRef {
                     provider: Default::default(),
                     path: right_label.into(),
+                    profile: None,
                 },
                 center: None,
                 settings: SessionSettings::default(),
@@ -1370,14 +1334,8 @@ impl GuiSessionManager {
         let config = SessionConfig {
             name: left.pair_title(&right),
             session_type: SessionType::DirCompare,
-            left: ProviderRef {
-                provider: left.provider_ref(),
-                path: left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: right.provider_ref(),
-                path: right.path().to_path_buf(),
-            },
+            left: left.to_provider_ref(),
+            right: right.to_provider_ref(),
             center: None,
             settings: SessionSettings {
                 compare_files: content,
@@ -1424,6 +1382,7 @@ impl GuiSessionManager {
             |p: &ProviderRef, what: &str, cx: &mut App| -> RemoteOpen {
                 resolve_remote(
                     &p.provider,
+                    p.profile.as_deref(),
                     p.path.clone(),
                     what,
                     retry.clone(),
@@ -1572,14 +1531,8 @@ impl GuiSessionManager {
                     let config = SessionConfig {
                         name: left.pair_title(&right),
                         session_type: SessionType::DirCompare,
-                        left: ProviderRef {
-                            provider: left.provider_ref(),
-                            path: left.path().to_path_buf(),
-                        },
-                        right: ProviderRef {
-                            provider: right.provider_ref(),
-                            path: right.path().to_path_buf(),
-                        },
+                        left: left.to_provider_ref(),
+                        right: right.to_provider_ref(),
                         center: None,
                         settings: SessionSettings::default(),
                     };
@@ -1611,10 +1564,8 @@ impl GuiSessionManager {
     /// Update the active session's endpoints.
     pub fn set_active_paths(&mut self, left: Endpoint, right: Endpoint) {
         if let Some(session) = self.open_sessions.get_mut(self.active_index) {
-            session.config.left.provider = left.provider_ref();
-            session.config.left.path = left.path().to_path_buf();
-            session.config.right.provider = right.provider_ref();
-            session.config.right.path = right.path().to_path_buf();
+            session.config.left = left.to_provider_ref();
+            session.config.right = right.to_provider_ref();
         }
     }
 
@@ -1843,10 +1794,7 @@ impl GuiSessionManager {
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.open_sessions.get_mut(self.active_index) {
-            session.config.center = Some(ProviderRef {
-                provider: ancestor.provider_ref(),
-                path: ancestor.path().to_path_buf(),
-            });
+            session.config.center = Some(ancestor.to_provider_ref());
             session.dirty = true;
             cx.notify();
         }
@@ -2256,10 +2204,12 @@ mod tests {
             left: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/left"),
+                profile: None,
             },
             right: ProviderRef {
                 provider: "local".to_string(),
                 path: PathBuf::from("/right"),
+                profile: None,
             },
             center: None,
             settings: SessionSettings::default(),
