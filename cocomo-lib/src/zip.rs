@@ -142,6 +142,43 @@ fn normalize_key(raw: &str) -> String {
         .join("/")
 }
 
+/// Whether a raw archive entry name stays inside the archive root.
+///
+/// An entry name becomes the chain of path components that a transfer later
+/// joins onto a real destination root, so a name that climbs out with a `..`
+/// component, is anchored at a filesystem root (a leading `/` or `\`), or
+/// carries a Windows drive (`C:`) or UNC (`\\server\share`) prefix is rejected
+/// rather than inserted into the tree. `.` components are benign and are
+/// dropped by [`normalize_key`], so they do not make an entry unsafe.
+fn entry_is_confined(name: &str) -> bool {
+    // Fold backslashes to `/`: ZIP names use `/`, but archives written on
+    // Windows may embed `\` as a separator, so the Windows prefixes must be
+    // caught before the separators are otherwise ignored.
+    let folded = name.replace('\\', "/");
+    // A leading separator anchors the entry at the filesystem root; a double
+    // separator (`\\server\share`) is a Windows UNC prefix. Both escape the
+    // archive root once the name is joined onto a real destination.
+    if folded.starts_with('/') {
+        return false;
+    }
+    let mut components = folded.split('/').filter(|part| !part.is_empty());
+    // A drive prefix (`C:`) can only appear as the first component.
+    if let Some(first) = components.next() {
+        let bytes = first.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+        {
+            return false;
+        }
+        if first == ".." {
+            return false;
+        }
+    }
+    // Every remaining component must be a plain name; only `..` escapes.
+    components.all(|part| part != "..")
+}
+
 /// Return the parent key of a tree key (the archive root for top-level
 /// entries).
 fn parent_of(key: &str) -> &str {
@@ -203,11 +240,16 @@ fn zip_error(err: ZipError, operation: FsOperation, path: &Path) -> FsError {
 ///
 /// `fallback` is the archive file's own modification time, used for entries
 /// without a timestamp and for synthesized directories.
+///
+/// Entries that address a location outside the archive root are skipped and
+/// their raw names returned as the second element of the tuple, so the caller
+/// can report them; they never reach the tree.
 fn build_tree(
     zip: &mut ZipArchive<fs_err::File>,
     fallback: DateTime<Utc>,
-) -> HashMap<String, ZipEntryInfo> {
+) -> (HashMap<String, ZipEntryInfo>, Vec<String>) {
     let mut tree: HashMap<String, ZipEntryInfo> = HashMap::new();
+    let mut rejected: Vec<String> = Vec::new();
     tree.insert(
         String::new(),
         ZipEntryInfo {
@@ -228,6 +270,12 @@ fn build_tree(
         let Ok(name) = entry.name() else {
             continue;
         };
+        // Skip entries that would escape the archive root when later joined
+        // onto a real destination, recording them for the caller.
+        if !entry_is_confined(&name) {
+            rejected.push(name.into_owned());
+            continue;
+        }
         let key = normalize_key(&name);
         if key.is_empty() {
             continue;
@@ -297,7 +345,7 @@ fn build_tree(
     for info in tree.values_mut() {
         info.children.sort();
     }
-    tree
+    (tree, rejected)
 }
 
 // ---------------------------------------------------------------------------
@@ -397,6 +445,11 @@ pub struct ZipFs {
     /// In-memory tree of all archive entries, keyed by normalized
     /// in-archive path (the archive root is the empty key).
     tree: HashMap<String, ZipEntryInfo>,
+    /// Raw names of archive entries skipped at construction for escaping the
+    /// archive root (parent-directory, filesystem-root, or Windows drive/UNC
+    /// prefixed names). Exposed through [`Self::rejected_entries`] so a
+    /// caller can warn that these entries were dropped.
+    rejected_entries: Vec<String>,
     /// Node cache: node ID \u{2192} node.
     nodes: parking_lot::RwLock<HashMap<u64, Arc<Node>>>,
     /// Reverse lookup: node path \u{2192} node ID.
@@ -447,7 +500,7 @@ impl ZipFs {
             .unwrap_or_default();
         let mut zip = ZipArchive::new(file)
             .map_err(|e| zip_error(e, FsOperation::Open, path))?;
-        let tree = build_tree(&mut zip, archive_mtime);
+        let (tree, rejected_entries) = build_tree(&mut zip, archive_mtime);
         // The canonical path identifies the archive instance regardless of
         // how it was addressed.
         let canonical = canonical_archive_path(path);
@@ -459,6 +512,7 @@ impl ZipFs {
             archive_path: canonical,
             archive: parking_lot::Mutex::new(zip),
             tree,
+            rejected_entries,
             nodes: parking_lot::RwLock::new(HashMap::new()),
             path_to_id: parking_lot::RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -468,6 +522,18 @@ impl ZipFs {
     /// Return the canonical path of the backing archive.
     pub fn archive_path(&self) -> &Path {
         &self.archive_path
+    }
+
+    /// Return the raw names of archive entries that were skipped at
+    /// construction because they addressed a location outside the archive
+    /// root (parent-directory, filesystem-root, or Windows drive/UNC prefixed
+    /// names).
+    ///
+    /// These entries are absent from the exposed tree, so they never appear
+    /// in a listing or a transfer; a caller can surface them as a warning so
+    /// the user learns the archive was not read in full.
+    pub fn rejected_entries(&self) -> &[String] {
+        &self.rejected_entries
     }
 
     /// Build a [`Node`] for a tree entry.
@@ -1147,5 +1213,77 @@ mod tests {
     fn open_missing_archive_fails() {
         let err = ZipFs::open("/nonexistent/archive.zip").unwrap_err();
         assert!(matches!(err, FsError::NotFound { .. }));
+    }
+
+    /// Build an archive whose entries try to escape the archive root: a
+    /// parent-directory entry, a nested entry that climbs out, a filesystem-
+    /// root anchor, and a Windows drive prefix, plus one safe entry.
+    fn traversal_zip(dir: &Path) -> PathBuf {
+        let path = dir.join("evil.zip");
+        let file = fs_err::File::create(&path).unwrap();
+        let mut zw = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
+        for (name, body) in [
+            ("../evil.txt", b"escape".as_slice()),
+            ("a/../../evil2.txt", b"escape2".as_slice()),
+            ("/etc/passwd", b"root".as_slice()),
+            ("C:\\evil.txt", b"win".as_slice()),
+            ("good.txt", b"ok".as_slice()),
+        ] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(body).unwrap();
+        }
+        zw.finish().unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn escaping_entries_are_rejected_and_recorded() {
+        let dir = tempdir().unwrap();
+        let fs = ZipFs::open(traversal_zip(dir.path())).unwrap();
+
+        // Only the confined entry reaches the tree.
+        assert!(fs.tree.contains_key("good.txt"));
+        // No tree key may carry a parent-directory component, and the `..`
+        // ancestor directory is never synthesized.
+        for key in fs.tree.keys() {
+            assert!(
+                !key.split('/').any(|part| part == ".."),
+                "tree key escapes the archive root: {key:?}"
+            );
+        }
+        assert!(!fs.tree.contains_key(".."));
+        assert!(!fs.tree.contains_key("etc/passwd"));
+
+        // The rejected names are recorded so a caller can warn about them.
+        let rejected = fs.rejected_entries();
+        for name in [
+            "../evil.txt",
+            "a/../../evil2.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+        ] {
+            assert!(
+                rejected.iter().any(|r| r == name),
+                "expected {name:?} to be recorded as rejected, got \
+                 {rejected:?}"
+            );
+        }
+
+        // The provider never resolves an escaped path.
+        assert!(fs.resolve_path(Path::new("/../evil.txt")).await.is_err());
+        assert!(fs.resolve_path(Path::new("/etc/passwd")).await.is_err());
+
+        // Listing the root never exposes `..`.
+        let root = fs.resolve_path(Path::new("/")).await.unwrap();
+        fs.read_dir_node(DirId::new(*root.get())).await.unwrap();
+        let node = fs.get_node(root).unwrap();
+        let NodeKind::Directory { children } = node.kind() else {
+            panic!("root must be a directory");
+        };
+        let children = children.as_deref().unwrap();
+        assert!(children.contains(&OsString::from("good.txt")));
+        assert!(!children.iter().any(|c| c.as_os_str() == OsStr::new("..")));
     }
 }

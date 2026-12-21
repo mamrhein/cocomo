@@ -27,14 +27,17 @@
 
 #[allow(unused_imports)]
 use std::sync::Arc;
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use bytes::BytesMut;
 use futures::future::BoxFuture;
 
 use crate::{
     CopyOptions, DirComparison, DirEntryStatus, FsError, FsOperation,
-    node::NodeKind,
+    node::NodeKind, scan::is_safe_entry_component,
 };
 
 // ---------------------------------------------------------------------------
@@ -502,13 +505,30 @@ fn item_rel(item: &TransferItem) -> &str {
     }
 }
 
-/// Split a relative entry path into its non-empty components.
+/// Split a relative entry path into its safe, non-empty components.
 ///
 /// Relative paths are `/`-separated (as produced by the scan); the platform
-/// separator is accepted as well.
-fn rel_components(rel: &str) -> Vec<&str> {
+/// separator is accepted as well. Empty segments are dropped. A `.` or `..`
+/// segment is rejected with [`FsError::InvalidArgument`] so a hostile or
+/// malformed entry can never make `root.join(rel)` climb above the root it is
+/// confined to (see [`is_safe_entry_component`]).
+fn rel_components(
+    rel: &str,
+    operation: FsOperation,
+) -> Result<Vec<&str>, FsError> {
     rel.split(std::path::is_separator)
         .filter(|c| !c.is_empty())
+        .map(|c| {
+            if is_safe_entry_component(c) {
+                Ok(c)
+            } else {
+                Err(FsError::InvalidArgument {
+                    operation,
+                    path: PathBuf::from(rel),
+                    message: format!("unsafe path component {c:?}"),
+                })
+            }
+        })
         .collect()
 }
 
@@ -564,6 +584,9 @@ async fn copy_entry<N>(
 where
     N: crate::fs::WritableFileSystem<Nid = u64>,
 {
+    // Refuse a relative path that would address a location outside either
+    // root before it is joined onto one.
+    rel_components(rel, FsOperation::Copy)?;
     let src_path = src_root.join(rel);
     let dst_dir_id = ensure_parent_dir(dst_fs, dst_root, rel).await?;
 
@@ -623,6 +646,8 @@ async fn delete_entry<N>(
 where
     N: crate::fs::WritableFileSystem<Nid = u64>,
 {
+    // Refuse a relative path that would delete outside the root.
+    rel_components(rel, FsOperation::Remove)?;
     let path = root.join(rel);
     let node_id = fs.resolve_path(&path).await?;
     fs.remove_all_node(node_id).await
@@ -642,6 +667,9 @@ async fn move_entry<N>(
 where
     N: crate::fs::WritableFileSystem<Nid = u64>,
 {
+    // Refuse a relative path that would address a location outside either
+    // root before it is joined onto one.
+    rel_components(rel, FsOperation::Move)?;
     let src_path = src_root.join(rel);
     let src_node_id = src_fs.resolve_path(&src_path).await?;
 
@@ -675,6 +703,9 @@ where
     S: crate::fs::WritableFileSystem<Nid = u64>,
     D: crate::fs::WritableFileSystem<Nid = u64>,
 {
+    // Refuse a relative path that would address a location outside either
+    // root before it is joined onto one.
+    rel_components(rel, FsOperation::Copy)?;
     let dst_dir_id = ensure_parent_dir(dst_fs, dst_root, rel).await?;
 
     // Resolve the source node.
@@ -843,7 +874,7 @@ where
 
     let mut path = root.to_path_buf();
     let mut parent = crate::DirId::new(*root_id.get());
-    let comps = rel_components(rel);
+    let comps = rel_components(rel, FsOperation::CreateDir)?;
     for name in &comps[..comps.len().saturating_sub(1)] {
         path.push(name);
         parent = match fs.resolve_path(&path).await {
@@ -1546,6 +1577,47 @@ mod tests {
 
         assert!(!result.is_ok());
         assert_eq!(result.failed, 1);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_parent_dir_relative_path() {
+        // A relative entry path that climbs above the side root must be
+        // refused before any join, so a crafted archive (or a malicious
+        // plan) can never make a transfer escape its destination root.
+        let base = env::temp_dir()
+            .join(format!("cocomo_transfer_escape_{}", process::id()));
+        let _ = fs_err::remove_dir_all(&base);
+        let left = base.join("left");
+        let right = base.join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+
+        let fs = LocalFs::new("test");
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "escape.txt".to_string(),
+            false,
+            "../escape.txt".to_string(),
+        )];
+
+        let result = execute_transfers(
+            &items,
+            &left,
+            &right,
+            FsPair::shared(&fs),
+            &CopyOptions::default(),
+        )
+        .await;
+
+        assert_eq!(result.failed, 1);
+        assert!(matches!(
+            result.errors[0].error,
+            FsError::InvalidArgument { .. }
+        ));
+        // Nothing was written outside the destination root.
+        assert!(!base.join("escape.txt").exists());
 
         fs_err::remove_dir_all(&base).ok();
     }

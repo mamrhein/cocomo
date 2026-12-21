@@ -23,12 +23,30 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    error::{FsError, Result},
+    error::{FsError, FsOperation, Result},
     fs::NodeFileSystem,
     identity::NodeId,
     meta::Metadata,
     node::{Node, NodeKind},
 };
+
+/// Whether `name` is a safe single component of a relative entry path.
+///
+/// A valid component is a plain, non-empty name that stays inside the scan
+/// (or destination) root when a relative path built from it is joined onto
+/// that root. The traversal names `.` and `..` are rejected because they
+/// address the current or parent directory, as is any name containing a path
+/// separator, which would address more than one level. Providers must surface
+/// entries one component at a time; a provider that yields one of these is
+/// reporting a malformed or hostile entry, so callers skip it rather than
+/// let its path escape the root.
+pub(crate) fn is_safe_entry_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains(std::path::is_separator)
+}
 
 /// A single entry in the scanned directory tree.
 #[derive(Clone, Debug)]
@@ -185,6 +203,19 @@ where
         let parent_path = dir_node.path();
         let mut child_nodes = Vec::new();
         for name in &children {
+            // A provider that lists a child named `.` or `..` or containing a
+            // separator reports a malformed or hostile entry; joining it onto
+            // the parent would let it climb above the scan root. Skip it and
+            // record a warning so the user learns the entry was dropped.
+            let name_str = name.to_string_lossy();
+            if !is_safe_entry_component(&name_str) {
+                result.errors.push(FsError::InvalidArgument {
+                    operation: FsOperation::ReadDir,
+                    path: parent_path.join(name),
+                    message: format!("skipped unsafe entry name {name_str:?}"),
+                });
+                continue;
+            }
             let child_path = parent_path.join(name);
             match fs.resolve_path(&child_path).await {
                 Ok(child_id) => {
