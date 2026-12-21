@@ -213,20 +213,40 @@ impl Url {
         matches!(self.scheme.as_str(), "ftps" | "webdavs")
     }
 
-    /// Key used for profile-store and password-safe lookups, e.g.
+    /// Key used for provider labels and cache namespaces, e.g.
     /// `ftp:ftp.example.com:21` or `s3:my-bucket`.
     ///
-    /// An explicit port is part of the key; local URLs always map to the
-    /// bare `file` scheme.
+    /// The key always carries the *effective* port, so the two spellings
+    /// of one endpoint (`ftp://host` and `ftp://host:21`) share a key
+    /// while a non-default port keeps distinguishing endpoints on the
+    /// same host. Local URLs always map to the bare `file` scheme.
     pub fn lookup_key(&self) -> String {
         match &self.host {
-            Some(host) => match self.port {
+            Some(host) => match self.effective_port() {
                 Some(port) => {
                     format!("{}:{host}:{port}", self.scheme)
                 }
                 None => format!("{}:{host}", self.scheme),
             },
             None => self.scheme.clone(),
+        }
+    }
+
+    /// Key identifying the provider family for credential lookups in
+    /// [`Secrets`](crate::secrets::Secrets).
+    ///
+    /// Secrets belong to a server, not to a transport spelling: an FTP
+    /// server reached over TLS (`ftps`) authenticates with the same
+    /// credentials as over plain `ftp`, so both schemes resolve to the
+    /// family key `ftp` when looking up environment variables or keychain
+    /// entries. The scheme still selects the transport; only the secret
+    /// namespace is shared. Every other scheme names its own family:
+    /// `sftp` has no TLS variant (SSH encrypts its own transport), and a
+    /// future WebDAV backend would map `webdavs` to `webdav` here.
+    pub fn credential_key(&self) -> &str {
+        match self.scheme.as_str() {
+            "ftps" => "ftp",
+            scheme => scheme,
         }
     }
 
@@ -704,8 +724,38 @@ mod tests {
         let ftp = Url::parse("ftp://ftp.example.com:21/pub").unwrap();
         assert_eq!(ftp.lookup_key(), "ftp:ftp.example.com:21");
         let ftp_no_port = Url::parse("ftp://ftp.example.com/pub").unwrap();
-        assert_eq!(ftp_no_port.lookup_key(), "ftp:ftp.example.com");
+        assert_eq!(ftp_no_port.lookup_key(), "ftp:ftp.example.com:21");
         let s3 = Url::parse("s3://my-bucket/a/main.rs").unwrap();
         assert_eq!(s3.lookup_key(), "s3:my-bucket");
+    }
+
+    /// `ftp://host` and `ftp://host:21` address one endpoint, so they must
+    /// share a lookup key instead of splitting labels and cache namespaces.
+    #[test]
+    fn lookup_key_uses_effective_port() {
+        let implicit = Url::parse("ftp://ftp.example.com/pub").unwrap();
+        let explicit = Url::parse("ftp://ftp.example.com:21/pub").unwrap();
+        assert_eq!(implicit.lookup_key(), explicit.lookup_key());
+        let tls_implicit = Url::parse("ftps://ftp.example.com/pub").unwrap();
+        let tls_explicit =
+            Url::parse("ftps://ftp.example.com:990/pub").unwrap();
+        assert_eq!(tls_implicit.lookup_key(), tls_explicit.lookup_key());
+        // A non-default port still distinguishes endpoints on one host.
+        let alt = Url::parse("ftp://ftp.example.com:2121/pub").unwrap();
+        assert_ne!(alt.lookup_key(), implicit.lookup_key());
+    }
+
+    /// `ftps` is the TLS variant of the `ftp` family: one server is
+    /// authenticated with one secret, regardless of scheme.
+    #[test]
+    fn credential_key_maps_tls_schemes_to_their_family() {
+        let plain = Url::parse("ftp://ftp.example.com/pub").unwrap();
+        let tls = Url::parse("ftps://ftp.example.com/pub").unwrap();
+        assert_eq!(plain.credential_key(), "ftp");
+        assert_eq!(tls.credential_key(), plain.credential_key());
+        // `sftp` encrypts its own transport and has no TLS variant, so it
+        // names its own family.
+        let sftp = Url::parse("sftp://files.example.com/pub").unwrap();
+        assert_eq!(sftp.credential_key(), "sftp");
     }
 }

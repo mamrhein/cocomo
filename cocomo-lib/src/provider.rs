@@ -256,14 +256,17 @@ impl Provider {
     ///    unknown or endpoint-mismatching profile is an error, never a silent
     ///    fallback).
     /// 2. otherwise auto-match: the first profile in `store` whose provider
-    ///    type and host (and explicit port) match the URL.
-    /// 3. otherwise `secrets` (environment, then keychain) and finally an
-    ///    interactive `prompter` prompt on a TTY, preceded by a reachability
-    ///    probe so an unreachable host fails before any credential is asked;
-    ///    on a non-TTY (or without a prompter) the resolution fails with
-    ///    [`ProviderError::AuthRequired`], except for `sftp`, which can still
-    ///    authenticate at connect time via an ssh-agent or the default
-    ///    identity files in `~/.ssh`.
+    ///    type and host (and explicit port) match the URL. Only profiles
+    ///    matching the settings are decrypted, so a corrupted profile for a
+    ///    different endpoint cannot break the resolution.
+    /// 3. otherwise `secrets` (environment, then keychain, keyed by the URL's
+    ///    credential family, so `ftp` and `ftps` share one secret namespace)
+    ///    and finally an interactive `prompter` prompt on a TTY, preceded by a
+    ///    reachability probe so an unreachable host fails before any
+    ///    credential is asked; on a non-TTY (or without a prompter) the
+    ///    resolution fails with [`ProviderError::AuthRequired`], except for
+    ///    `sftp`, which can still authenticate at connect time via an
+    ///    ssh-agent or the default identity files in `~/.ssh`.
     ///
     /// A profile's `tls` key may only raise security, never lower it: a
     /// TLS scheme (`ftps`/`webdavs`) cannot be downgraded
@@ -341,10 +344,7 @@ impl Provider {
                     });
                 }
             },
-            (Some(store), None) => store
-                .list_decrypted()?
-                .into_iter()
-                .find(|p| profile_matches_endpoint(p, url)),
+            (Some(store), None) => auto_match_profile(store, url)?,
             (None, _) => None,
         };
         // Step 2: collect credentials and resolve the TLS flag. A TLS
@@ -366,9 +366,11 @@ impl Provider {
         if profile.is_none() {
             // Step 3: environment/keychain fallback, then a one-time TTY
             // prompt. Without a secret there is no authentication to
-            // attempt, and anonymous access would be implicit (OQ3).
-            user = secrets.get(&url.scheme, "user");
-            secret = secrets.get(&url.scheme, "password");
+            // attempt, and anonymous access would be implicit (OQ3). The
+            // lookup uses the credential family, so `ftp` and `ftps` share
+            // one secret namespace.
+            user = secrets.get(url.credential_key(), "user");
+            secret = secrets.get(url.credential_key(), "password");
             if secret.is_none() && prompter.is_tty(&endpoint) {
                 // A prompt is pointless when the host cannot be reached at
                 // all, so probe before asking for credentials.
@@ -428,10 +430,7 @@ impl Provider {
                     });
                 }
             },
-            (Some(store), None) => store
-                .list_decrypted()?
-                .into_iter()
-                .find(|p| profile_matches_endpoint(p, url)),
+            (Some(store), None) => auto_match_profile(store, url)?,
             (None, _) => None,
         };
         // Step 2: collect credentials and the key file. SSH encrypts its
@@ -451,8 +450,8 @@ impl Provider {
             // default identity files in ~/.ssh at connect time. The prompt
             // is skipped when that key-based fallback is available, so a
             // host reachable by key does not ask for a password.
-            user = secrets.get(&url.scheme, "user");
-            secret = secrets.get(&url.scheme, "password");
+            user = secrets.get(url.credential_key(), "user");
+            secret = secrets.get(url.credential_key(), "password");
             if secret.is_none()
                 && prompter.is_tty(&endpoint)
                 && !key_auth_fallback_available()
@@ -764,6 +763,39 @@ fn probe_reachable(
     TcpStream::connect_timeout(&addr, REACHABILITY_TIMEOUT)
         .map(|_| ())
         .map_err(|e| unreachable(e.to_string()))
+}
+
+/// Auto-match: find the profile in `store` that describes the endpoint
+/// addressed by `url`.
+///
+/// Matching is two-stage so that unrelated profiles are never decrypted:
+/// first the candidates whose settings (provider type, host, port)
+/// describe the endpoint are selected from the encrypted listing, then
+/// only those candidates are decrypted. A candidate that fails to decrypt
+/// is skipped in favor of the next one; if every candidate fails, the
+/// first failure is returned so a broken profile surfaces as an error
+/// instead of an unexplained fallback to the secret lookup and prompting.
+fn auto_match_profile(
+    store: &ProfileStore,
+    url: &Url,
+) -> std::result::Result<Option<PlainProfile>, ProviderError> {
+    let mut failure = None;
+    for candidate in store
+        .list()?
+        .into_iter()
+        .filter(|p| profile_matches_endpoint(p, url))
+    {
+        match store.get_decrypted(&candidate.id) {
+            Ok(Some(profile)) => return Ok(Some(profile)),
+            // The profile vanished between listing and decrypting (the
+            // store is re-read per lookup), so there is nothing to use.
+            Ok(None) => {}
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    failure.map_or(Ok(None), |error| Err(ProviderError::Profile(error)))
 }
 
 /// Check whether `profile` describes the endpoint addressed by `url`.
@@ -2011,6 +2043,66 @@ mod tests {
         assert_eq!(config.password, "pass");
     }
 
+    /// A profile whose secrets cannot be decrypted must not poison the
+    /// resolution of an endpoint it does not describe: auto-matching
+    /// selects the candidates by their settings first and decrypts only
+    /// those.
+    #[test]
+    fn resolve_auto_match_skips_corrupt_unrelated_profile() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let store = ProfileStore::new(path.clone(), vec![0xA5u8; 32]);
+        store.add(ftp_profile()).unwrap();
+        // A store with a foreign master key writes a profile whose secrets
+        // `store` cannot decrypt. Its host differs from the resolved
+        // endpoint, so it is never even a candidate.
+        let foreign = ProfileStore::new(path, vec![0x5Au8; 32]);
+        let mut corrupt = Profile::new("corrupt-other", ProviderType::Ftp);
+        corrupt.set_setting("host".into(), "other.example.com".into());
+        corrupt.secrets.set("password".into(), "unrelated".into());
+        foreign.add(corrupt).unwrap();
+        let provider = Provider::resolve(
+            &ftp_url("ftps://ftp.example.com/pub/src"),
+            Some(&store),
+            None,
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap();
+        let config = ftp_config(&provider);
+        assert_eq!(config.username, "user");
+        assert_eq!(config.password, "pass");
+    }
+
+    /// When every candidate that matches the endpoint fails to decrypt,
+    /// the failure surfaces as an error instead of a silent fallback to
+    /// the secret lookup and prompting.
+    #[test]
+    fn resolve_auto_match_reports_corrupt_matching_profile() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        // Write the profile with a foreign master key so that the store
+        // used for resolution cannot decrypt its secrets.
+        let foreign = ProfileStore::new(path.clone(), vec![0x5Au8; 32]);
+        foreign.add(ftp_profile()).unwrap();
+        let store = ProfileStore::new(path, vec![0xA5u8; 32]);
+        let error = Provider::resolve(
+            &ftp_url("ftps://ftp.example.com/pub/src"),
+            Some(&store),
+            None,
+            &Secrets::with_keychain(false),
+            &NullPrompter,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ProviderError::Profile(ProfileError::DecryptionFailed { .. })
+            ),
+            "expected a decryption failure, got {error}"
+        );
+    }
+
     #[test]
     fn resolve_missing_profile_fails() {
         let dir = tempdir().unwrap();
@@ -2166,10 +2258,12 @@ mod tests {
 
     #[test]
     fn resolve_falls_back_to_environment_credentials() {
+        // The credential family key means one pair of variables serves
+        // both `ftp` and `ftps` endpoints.
         temp_env::with_vars(
             vec![
-                ("COCOMO_FTPS_USER", Some("bob")),
-                ("COCOMO_FTPS_PASSWORD", Some("envpass")),
+                ("COCOMO_FTP_USER", Some("bob")),
+                ("COCOMO_FTP_PASSWORD", Some("envpass")),
             ],
             || {
                 let provider = Provider::resolve(

@@ -451,8 +451,8 @@ mod tests {
         // SAFETY: nextest runs every test in its own process, and no
         // other thread reads the environment at this point.
         unsafe {
-            std::env::set_var("COCOMO_FTPS_USER", "tester");
-            std::env::set_var("COCOMO_FTPS_PASSWORD", "secret");
+            std::env::set_var("COCOMO_FTP_USER", "tester");
+            std::env::set_var("COCOMO_FTP_PASSWORD", "secret");
         }
     }
 

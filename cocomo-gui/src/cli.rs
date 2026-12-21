@@ -490,8 +490,8 @@ mod tests {
         // so the unbounded metadata await is never exercised.
         temp_env::async_with_vars(
             [
-                ("COCOMO_FTPS_USER", Some("tester")),
-                ("COCOMO_FTPS_PASSWORD", Some("secret")),
+                ("COCOMO_FTP_USER", Some("tester")),
+                ("COCOMO_FTP_PASSWORD", Some("secret")),
             ],
             async {
                 // A listener that never accepts: the kernel completes the
