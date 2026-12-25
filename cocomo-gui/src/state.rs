@@ -24,10 +24,9 @@ use std::{
 use cocomo_lib::{
     CancellationToken, CompareConfig, ContentCache, CopyOptions,
     DirComparison, DirEntry, DirEntryStatus, Endpoint, FsPair, NodeFileSystem,
-    ProviderRef, SessionConfig, SessionSettings, SessionType, TransferAction,
-    TransferItem, compare_content_pair_node, compare_defaults,
-    compare_directories_node, compare_directories_pair_node, copy_defaults,
-    execute_transfers,
+    SessionConfig, SessionSettings, SessionType, TransferAction, TransferItem,
+    compare_content_pair_node, compare_defaults, compare_directories_node,
+    compare_directories_pair_node, copy_defaults, execute_transfers,
     filter::{
         DisplayFilters as LibDisplayFilters, FilterSet, NameFilter,
         OtherFilters, Pattern,
@@ -1641,18 +1640,9 @@ impl AppState {
         SessionConfig {
             name,
             session_type: self.session_type,
-            left: ProviderRef {
-                provider: self.left.provider_ref(),
-                path: self.left.path().to_path_buf(),
-            },
-            right: ProviderRef {
-                provider: self.right.provider_ref(),
-                path: self.right.path().to_path_buf(),
-            },
-            center: self.center.as_ref().map(|c| ProviderRef {
-                provider: c.provider_ref(),
-                path: c.path().to_path_buf(),
-            }),
+            left: self.left.to_provider_ref(),
+            right: self.right.to_provider_ref(),
+            center: self.center.as_ref().map(Endpoint::to_provider_ref),
             settings: self.settings.clone(),
         }
     }

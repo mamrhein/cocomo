@@ -11,7 +11,7 @@ use std::{path::PathBuf, sync::Arc};
 
 pub use cocomo_lib::resolver::EndpointPair;
 use cocomo_lib::{
-    ProviderId, WritableFileSystem,
+    ProviderId, ResolvedEndpoint, WritableFileSystem,
     provider::Provider,
     resolver::{endpoint_pair_with, provider_path, resolve_provider},
     secrets::TtyPrompter,
@@ -36,14 +36,15 @@ pub trait EndpointResolver {
     type Fs: WritableFileSystem<Nid = u64>;
 
     /// Resolve the provider that services `url`, authenticated with
-    /// `profile_id` if given. Both sides of a pair command that address the
-    /// same endpoint identity receive the same instance, so one connection
-    /// services both.
+    /// `profile_id` if given, together with the identity of the resolved
+    /// endpoint. Both sides of a pair command that resolve to the same
+    /// identity receive the same instance, so one connection services
+    /// both; sides backed by different profiles never share a provider.
     fn resolve(
         &self,
         url: &Url,
         profile_id: Option<&str>,
-    ) -> Result<Arc<Self::Fs>, CliError>;
+    ) -> Result<ResolvedEndpoint<Self::Fs>, CliError>;
 
     /// Return the identity of the endpoint `fs` addresses, as recorded in
     /// snapshots.
@@ -62,12 +63,8 @@ impl EndpointResolver for ProductionResolver {
         &self,
         url: &Url,
         profile_id: Option<&str>,
-    ) -> Result<Arc<Provider>, CliError> {
-        Ok(Arc::new(resolve_provider(
-            url,
-            profile_id,
-            &TtyPrompter::new(),
-        )?))
+    ) -> Result<ResolvedEndpoint<Provider>, CliError> {
+        Ok(resolve_provider(url, profile_id, &TtyPrompter::new())?)
     }
 
     fn provider_id(&self, fs: &Provider) -> ProviderId {
@@ -87,21 +84,22 @@ pub(crate) fn resolve_endpoint<R: EndpointResolver>(
     profile_id: Option<&str>,
 ) -> Result<(Arc<R::Fs>, PathBuf), CliError> {
     let url = Url::parse(arg)?;
-    let fs = resolver.resolve(&url, profile_id)?;
-    Ok((fs, provider_path(&url).to_path_buf()))
+    let resolved = resolver.resolve(&url, profile_id)?;
+    Ok((resolved.fs, provider_path(&url).to_path_buf()))
 }
 
 /// Resolve a pair of path-like CLI arguments into the filesystem(s) that
 /// service them plus the in-provider path of each side. Endpoints with
-/// equal identities share one instance (one connection); equal identities
-/// resolved per side would give two providers with the same label, aliasing
-/// the shared `ContentCache` keys. Different identities resolve to one
-/// instance per side, so a mixed pair such as `ftp://host/pub` vs. `./src`
-/// is accepted and each side runs against its own backend.
+/// equal resolved identities share one instance (one connection); equal
+/// identities resolved per side would give two providers with the same
+/// label, aliasing the shared `ContentCache` keys. Different identities
+/// resolve to one instance per side, so a mixed pair such as
+/// `ftp://host/pub` vs. `./src` is accepted and each side runs against its
+/// own backend.
 ///
-/// Both the shared-or-separate decision and the in-provider paths come from
-/// the library (`endpoint_pair_with` and [`provider_path`]), so the CLI
-/// cannot drift from the behaviour of `Endpoint`.
+/// Both the shared-or-separate decision and the in-provider paths come
+/// from the library (`endpoint_pair_with` and [`provider_path`]), so the
+/// CLI cannot drift from the behaviour of `Endpoint`.
 pub(crate) fn resolve_endpoint_pair<R: EndpointResolver>(
     resolver: &R,
     left_arg: &str,

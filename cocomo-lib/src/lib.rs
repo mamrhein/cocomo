@@ -136,7 +136,7 @@ pub use profile::{
 };
 pub use provider::{Credentials, Provider, ProviderError, ProviderRegistry};
 pub use resolver::{
-    Endpoint, EndpointIdentity, EndpointPair, ResolverError,
+    Endpoint, EndpointIdentity, EndpointPair, ResolvedEndpoint, ResolverError,
     endpoint_identity, endpoint_pair_with, provider_path, resolve_endpoint,
     resolve_endpoint_pair, resolve_provider,
 };

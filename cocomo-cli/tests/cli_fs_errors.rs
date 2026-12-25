@@ -20,7 +20,10 @@ use std::{path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use cocomo_cli::{Cli, CliError, DiffResult, EndpointResolver, run};
-use cocomo_lib::{FsError, FsOperation, MockFs, ProviderId, Url};
+use cocomo_lib::{
+    FsError, FsOperation, MockFs, ProviderId, ResolvedEndpoint, Url,
+    endpoint_identity,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -37,10 +40,15 @@ impl EndpointResolver for MockResolver {
 
     fn resolve(
         &self,
-        _url: &Url,
+        url: &Url,
         _profile_id: Option<&str>,
-    ) -> Result<Arc<MockFs>, CliError> {
-        Ok(self.fs.clone())
+    ) -> Result<ResolvedEndpoint<MockFs>, CliError> {
+        // One shared mock serves every endpoint and no profile is
+        // involved, so the transport identity is all the mock can report.
+        Ok(ResolvedEndpoint {
+            fs: self.fs.clone(),
+            identity: endpoint_identity(url, None),
+        })
     }
 
     fn provider_id(&self, _fs: &MockFs) -> ProviderId {

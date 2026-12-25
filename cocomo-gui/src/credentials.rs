@@ -176,17 +176,22 @@ pub(crate) enum RemoteOpen {
 /// Resolve a saved-session provider ref, opening a credential dialog
 /// when the resolution chain cannot supply credentials.
 ///
+/// A saved `profile` re-resolves the endpoint with the credentials it
+/// was saved with; `None` (session files written before profiles
+/// existed) keeps the legacy auto-matching behavior.
+///
 /// On `AuthRequired` the dialog is opened for the endpoint and `retry`
 /// is invoked after the user confirms, re-running the whole open with
 /// the cache warm. `retry` must be cheap to re-run (re-opening a tab).
 pub(crate) fn resolve_remote(
     provider: &str,
+    profile: Option<&str>,
     path: PathBuf,
     what: &str,
     retry: Rc<dyn Fn(&mut App)>,
     cx: &mut App,
 ) -> RemoteOpen {
-    match Endpoint::from_ref(provider, path, &DialogPrompter) {
+    match Endpoint::from_ref(provider, profile, path, &DialogPrompter) {
         Ok(endpoint) => RemoteOpen::Resolved(endpoint),
         Err(ResolverError::Provider(ProviderError::AuthRequired {
             endpoint,

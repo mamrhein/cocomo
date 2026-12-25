@@ -23,7 +23,7 @@
 //! lands under the same `{name}.toml` file in either one.
 
 use cocomo_lib::{
-    ProviderRef, SessionConfig, SessionSettings, SessionType as LibSessionType,
+    SessionConfig, SessionSettings, SessionType as LibSessionType,
 };
 
 use crate::state::{SessionContent, SessionView};
@@ -83,14 +83,8 @@ pub(crate) fn session_to_config(session: &SessionView) -> SessionConfig {
     SessionConfig {
         name: session.core.name.clone(),
         session_type,
-        left: ProviderRef {
-            provider: session.core.left.provider_ref(),
-            path: session.core.left.path().to_path_buf(),
-        },
-        right: ProviderRef {
-            provider: session.core.right.provider_ref(),
-            path: session.core.right.path().to_path_buf(),
-        },
+        left: session.core.left.to_provider_ref(),
+        right: session.core.right.to_provider_ref(),
         center: None,
         settings,
     }
