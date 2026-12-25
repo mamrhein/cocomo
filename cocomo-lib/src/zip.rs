@@ -891,6 +891,17 @@ impl WritableFileSystem for ZipFs {
         Err(self.read_only_error(FsOperation::Write, &path))
     }
 
+    async fn write_stream_node(
+        &self,
+        id: FileId<Self::Nid>,
+        _chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    ) -> Result<()> {
+        // Fail before touching the stream: a read-only archive must not
+        // buffer a payload it is going to reject anyway.
+        let path = self.node_path_of(id.as_node_id())?;
+        Err(self.read_only_error(FsOperation::Write, &path))
+    }
+
     async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
         let path = self.node_path_of(id.as_node_id())?;
         Err(self.read_only_error(FsOperation::Flush, &path))

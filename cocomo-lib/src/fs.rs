@@ -29,8 +29,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures::Stream;
+use bytes::{Bytes, BytesMut};
+use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -44,6 +44,13 @@ use crate::{
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/// The built-in default of [`CopyOptions::max_transfer_size`]: one
+/// gibibyte per transferred file.
+///
+/// The default is a bounded value, so the guard is active unless the
+/// caller opts out explicitly; [`u64::MAX`] lifts the limit entirely.
+pub const DEFAULT_MAX_TRANSFER_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// Mode for opening a file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +83,16 @@ pub struct CopyOptions {
     /// modification).
     #[serde(default = "default_true")]
     pub preserve_timestamps: bool,
+    /// Maximum size in bytes of a single file transferred by a copy.
+    ///
+    /// A transfer that grows past this limit fails with
+    /// [`FsError::InvalidArgument`] instead of continuing, bounding what
+    /// a sync can write from a hostile or misconfigured source.
+    /// [`u64::MAX`] lifts the limit entirely. The default is bounded
+    /// (see [`DEFAULT_MAX_TRANSFER_SIZE`]) so the guard is on unless
+    /// the caller opts out explicitly.
+    #[serde(default = "default_max_transfer_size")]
+    pub max_transfer_size: u64,
 }
 
 impl Default for CopyOptions {
@@ -84,12 +101,17 @@ impl Default for CopyOptions {
             preserve_links: true,
             preserve_mode: false,
             preserve_timestamps: true,
+            max_transfer_size: DEFAULT_MAX_TRANSFER_SIZE,
         }
     }
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_transfer_size() -> u64 {
+    DEFAULT_MAX_TRANSFER_SIZE
 }
 
 /// A single directory entry returned by a backend's path-based `read_dir`
@@ -274,6 +296,31 @@ pub trait WritableFileSystem: NodeFileSystem {
         id: FileId<Self::Nid>,
         data: Bytes,
     ) -> Result<()>;
+
+    /// Write a file's content from a stream, replacing the file's whole
+    /// content.
+    ///
+    /// The destination receives the chunks as the stream produces them,
+    /// so a large transfer never accumulates the whole file in memory.
+    /// The stream replaces the content like [`WritableFileSystem::write_node`]
+    /// does: an empty stream yields an empty file.
+    ///
+    /// The default implementation collects the chunks and delegates to
+    /// [`WritableFileSystem::write_node`]; backends with a native
+    /// streaming write path should override it to keep the transfer
+    /// bounded.
+    async fn write_stream_node(
+        &self,
+        id: FileId<Self::Nid>,
+        chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    ) -> Result<()> {
+        let mut chunks = chunks;
+        let mut content = BytesMut::new();
+        while let Some(chunk) = chunks.next().await {
+            content.extend_from_slice(&chunk?);
+        }
+        self.write_node(id, content.freeze()).await
+    }
 
     /// Flush any buffered writes for the given file.
     async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()>;

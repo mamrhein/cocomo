@@ -43,9 +43,9 @@ use std::{
 
 use async_ftp::{FtpError, FtpStream, types::FileType};
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::rustls::{
     ClientConfig, OwnedTrustAnchor, RootCertStore, ServerName,
@@ -296,6 +296,84 @@ impl AsyncWrite for FtpFile {
 impl Drop for FtpFile {
     fn drop(&mut self) {
         // Nothing to clean up; FTP uploads are done via the async flush.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunked upload adapter
+// ---------------------------------------------------------------------------
+
+/// Adapts a chunk stream to the `AsyncRead` interface that `async_ftp`'s
+/// upload consumes.
+///
+/// The adapter pulls one chunk at a time from the stream as the upload
+/// drains it, so a transfer can be stored without ever holding the whole
+/// file in memory.
+struct ChunkReader {
+    /// The remaining chunks, with provider errors mapped to `io::Error`
+    /// (carrying the original error as the payload) so the adapter stays
+    /// within the `AsyncRead` error type.
+    chunks: Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>,
+    /// The chunk currently being drained.
+    pending: Option<Bytes>,
+    /// `true` once the stream ended, so a drained adapter never polls the
+    /// stream again.
+    eof: bool,
+}
+
+impl ChunkReader {
+    /// Wrap a provider chunk stream for upload.
+    fn new(chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>) -> Self {
+        let chunks = chunks.map(|item| item.map_err(io::Error::other));
+        Self {
+            chunks: Box::pin(chunks),
+            pending: None,
+            eof: false,
+        }
+    }
+}
+
+impl AsyncRead for ChunkReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            // Drain the current chunk first; the stream is only polled
+            // once it is exhausted.
+            if self.pending.as_ref().is_none_or(Bytes::is_empty) {
+                if self.eof {
+                    return Poll::Ready(Ok(()));
+                }
+                match self.chunks.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        self.pending = Some(chunk);
+                        continue;
+                    }
+                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                    Poll::Ready(None) => {
+                        self.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            let Some(pending) = self.pending.as_mut() else {
+                // Unreachable: the branch above only leaves the loop with
+                // a non-empty `pending` or an early return.
+                return Poll::Ready(Ok(()));
+            };
+            let to_copy = std::cmp::min(pending.len(), buf.remaining());
+            buf.put_slice(&pending[..to_copy]);
+            pending.advance(to_copy);
+            if !pending.is_empty() {
+                // The caller's buffer is full; report the copied bytes
+                // and let the next poll drain the rest.
+                return Poll::Ready(Ok(()));
+            }
+            self.pending = None;
+        }
     }
 }
 
@@ -1164,6 +1242,40 @@ impl WritableFileSystem for FtpFs {
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time.
         let meta = self.stat_path(node.path()).await?;
+        if let Some(arc) = self.nodes.write().get_mut(id.get()) {
+            Arc::make_mut(arc).set_metadata(meta);
+        }
+        Ok(())
+    }
+
+    async fn write_stream_node(
+        &self,
+        id: FileId<Self::Nid>,
+        chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    ) -> Result<()> {
+        let node = self.get_node(id.as_node_id())?;
+        let path = node.path();
+
+        // The upload holds the single connection guard for its duration;
+        // the block scopes it so the metadata refresh below can
+        // re-acquire the connection.
+        {
+            let ftp_path = self.to_ftp_path(path)?;
+            let mut conn = self.connect().await?;
+            let stream = Self::stream(&mut conn)?;
+            let _ = stream.transfer_type(FileType::Binary).await;
+            // Pipe the chunks straight into the upload: the adapter pulls
+            // one chunk at a time from the stream as `put` drains it, so
+            // no whole-file buffer is built.
+            let mut reader = ChunkReader::new(chunks);
+            stream.put(&ftp_path, &mut reader).await.map_err(|e| {
+                ftp_error_to_fs(e, FsOperation::Write, path.to_path_buf())
+            })?;
+        }
+
+        // Re-stat and refresh the cached node so subsequent scans observe
+        // the written size and modification time (mirrors `write_node`).
+        let meta = self.stat_path(path).await?;
         if let Some(arc) = self.nodes.write().get_mut(id.get()) {
             Arc::make_mut(arc).set_metadata(meta);
         }

@@ -59,7 +59,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use russh::{
     client::{self as ssh_client, Handler as SshHandler},
@@ -1594,6 +1594,60 @@ impl WritableFileSystem for SftpFs {
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time.
         let meta = self.lstat_path(node.path()).await?;
+        if let Some(arc) = self.nodes.write().get_mut(id.get()) {
+            Arc::make_mut(arc).set_metadata(meta);
+        }
+        Ok(())
+    }
+
+    async fn write_stream_node(
+        &self,
+        id: FileId<Self::Nid>,
+        mut chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    ) -> Result<()> {
+        let node = self.get_node(id.as_node_id())?;
+        let path = node.path();
+
+        // The upload holds the single session guard for its duration; the
+        // block scopes it so the metadata refresh below can re-acquire it.
+        // `create` truncates, so the stream replaces the whole content
+        // like `write_node` does.
+        {
+            let sftp_path = self.to_sftp_path(path)?;
+            let conn = self.connect().await?;
+            let session = Self::session(&conn)?;
+            let mut file = session.create(&sftp_path).await.map_err(|e| {
+                sftp_error_to_fs(e, FsOperation::Write, path.to_path_buf())
+            })?;
+            // Write the chunks as they arrive, so the transfer never
+            // accumulates the whole file in memory.
+            let written = async {
+                while let Some(chunk) = chunks.next().await {
+                    let chunk = chunk?;
+                    file.write_all(&chunk).await.map_err(|e| {
+                        io_error_to_fs(
+                            e,
+                            FsOperation::Write,
+                            path.to_path_buf(),
+                        )
+                    })?;
+                }
+                Ok::<_, FsError>(())
+            }
+            .await;
+            // Close the handle and wait for the pending writes, whether
+            // the stream ended cleanly or failed; the stream error wins
+            // when both fail.
+            let closed = file.close().await;
+            written?;
+            closed.map_err(|e| {
+                io_error_to_fs(e, FsOperation::Write, path.to_path_buf())
+            })?;
+        }
+
+        // Re-stat and refresh the cached node so subsequent scans observe
+        // the written size and modification time (mirrors `write_node`).
+        let meta = self.lstat_path(path).await?;
         if let Some(arc) = self.nodes.write().get_mut(id.get()) {
             Arc::make_mut(arc).set_metadata(meta);
         }

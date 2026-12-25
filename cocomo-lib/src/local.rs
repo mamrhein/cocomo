@@ -1027,6 +1027,55 @@ impl WritableFileSystem for LocalFs {
         Ok(())
     }
 
+    async fn write_stream_node(
+        &self,
+        id: FileId<Self::Nid>,
+        mut chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    ) -> Result<()> {
+        let node = self.get_node(id.as_node_id())?;
+        let path = node.path();
+
+        // Stream into the same temp-file target `write_node` uses and
+        // publish it with an atomic rename once the stream ended, so a
+        // reader never observes a partially written file and a failed
+        // stream leaves the target untouched.
+        let (temp, mut file) = Self::create_temp_file(path).await?;
+        let written = async {
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk?;
+                file.write_all(&chunk).await.map_err(|e| {
+                    wrap(e, FsOperation::Write, path.to_path_buf())
+                })?;
+            }
+            file.flush().await.map_err(|e| {
+                wrap(e, FsOperation::Flush, path.to_path_buf())
+            })?;
+            // The content must be on stable storage before the rename
+            // publishes it as the target (mirrors `write_atomic`).
+            file.sync_all().await.map_err(|e| {
+                wrap(e, FsOperation::Write, path.to_path_buf())
+            })?;
+            Ok::<_, FsError>(())
+        }
+        .await;
+        // Close the descriptor before the rename publishes the temp
+        // file; a failed stream discards the temp file instead.
+        drop(file);
+        if let Err(e) = written {
+            temp.cleanup();
+            return Err(e);
+        }
+        temp.commit()
+            .map_err(|e| wrap(e, FsOperation::Write, path.to_path_buf()))?;
+
+        // Re-stat and refresh the cached node so subsequent scans observe
+        // the written size and modification time.
+        let meta = fs_err::symlink_metadata(path)
+            .map_err(|e| wrap(e, FsOperation::Resolve, path.to_path_buf()))?;
+        self.refresh_cached_metadata(*id.get(), &meta);
+        Ok(())
+    }
+
     async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
         let node = self.get_node(id.as_node_id())?;
         let mut file = self.open(node.path(), OpenMode::Read).await?;

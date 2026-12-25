@@ -245,6 +245,7 @@ fn dir_copy_overrides_resolve_against_global_defaults() {
         preserve_links: true,
         preserve_mode: false,
         preserve_timestamps: true,
+        ..CopyOptions::default()
     };
     let mut session = dir_session();
     // Without overrides the session follows the global defaults exactly.

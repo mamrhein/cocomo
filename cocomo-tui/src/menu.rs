@@ -1459,6 +1459,7 @@ mod tests {
             preserve_links: true,
             preserve_mode: false,
             preserve_timestamps: true,
+            ..CopyOptions::default()
         };
         assert_eq!(
             item_label(&links, None, None, &on),
@@ -1473,6 +1474,7 @@ mod tests {
             preserve_links: false,
             preserve_mode: true,
             preserve_timestamps: false,
+            ..CopyOptions::default()
         };
         assert_eq!(item_label(&links, None, None, &off), "Preserve links");
         assert_eq!(item_label(&mode, None, None, &off), "Don't preserve mode");

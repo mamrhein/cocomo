@@ -32,8 +32,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bytes::BytesMut;
-use futures::future::BoxFuture;
+use futures::{StreamExt, future::BoxFuture};
 
 use crate::{
     CopyOptions, DirComparison, DirEntryStatus, FsError, FsOperation,
@@ -534,34 +533,58 @@ fn rel_components(
 
 /// Stream a source file's content into an already created destination
 /// file, across (or within) provider instances.
+///
+/// The chunks are piped through
+/// [`write_stream_node`](crate::fs::WritableFileSystem::write_stream_node)
+/// as they arrive, so a transfer never accumulates the whole file in
+/// memory. `max_size` bounds the transferred size in bytes: once the
+/// stream grows past it, the transfer fails with
+/// [`FsError::InvalidArgument`] and the caller removes the partially
+/// written destination file.
 async fn stream_file_content<S, D>(
     src_fs: &S,
     src_file_id: crate::FileId<u64>,
     src_path: &Path,
     dst_fs: &D,
     dst_file_id: crate::FileId<u64>,
+    max_size: u64,
 ) -> Result<(), FsError>
 where
     S: crate::fs::WritableFileSystem<Nid = u64>,
     D: crate::fs::WritableFileSystem<Nid = u64>,
 {
-    // `write_node` replaces the destination file's whole content on every
-    // provider, so the chunks must be collected before a single write:
-    // writing each chunk as it arrives would leave only the last chunk on
-    // the destination.
-    let mut content = BytesMut::new();
-    let mut stream = src_fs.read_stream_node(src_file_id, None).await?;
-    use futures::StreamExt;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| FsError::Io {
+    let stream = src_fs.read_stream_node(src_file_id, None).await?;
+
+    // Count the bytes as they pass through and cut the transfer off once
+    // it grows past the maximum: the limit error is emitted as a stream
+    // item, so the destination's write loop stops before completing an
+    // over-limit file.
+    let mut transferred: u64 = 0;
+    let src_path = src_path.to_path_buf();
+    let bounded = stream.map(move |item| {
+        // Keep the source context on stream failures: the chunk never
+        // reached the destination, so the error names the source path.
+        let chunk = item.map_err(|e| FsError::Io {
             operation: FsOperation::Read,
-            path: src_path.to_path_buf(),
+            path: src_path.clone(),
             message: format!("stream error: {e}"),
         })?;
-        content.extend_from_slice(&chunk);
-    }
+        transferred += chunk.len() as u64;
+        if transferred > max_size {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Copy,
+                path: src_path.clone(),
+                message: format!(
+                    "transfer exceeds the maximum size of {max_size} bytes"
+                ),
+            });
+        }
+        Ok(chunk)
+    });
 
-    dst_fs.write_node(dst_file_id, content.freeze()).await
+    dst_fs
+        .write_stream_node(dst_file_id, Box::pin(bounded))
+        .await
 }
 
 /// Copy a file or directory from source to destination.
@@ -625,6 +648,7 @@ where
             src_node.path(),
             dst_fs,
             new_file_id,
+            options.max_transfer_size,
         )
         .await
         {
@@ -742,6 +766,7 @@ where
             src_node.path(),
             dst_fs,
             new_file_id,
+            options.max_transfer_size,
         )
         .await
         {
@@ -768,7 +793,7 @@ fn mirror_directory_tree<'a, S, D>(
     src_dir_id: crate::NodeId<u64>,
     dst_fs: &'a D,
     dst_dir_id: crate::DirId<u64>,
-    _options: &'a CopyOptions,
+    options: &'a CopyOptions,
 ) -> BoxFuture<'a, Result<(), FsError>>
 where
     S: crate::fs::WritableFileSystem<Nid = u64>,
@@ -791,7 +816,7 @@ where
                 let new_dir_id =
                     dst_fs.create_dir_node(dst_dir_id, child.name()).await?;
                 mirror_directory_tree(
-                    src_fs, child_id, dst_fs, new_dir_id, _options,
+                    src_fs, child_id, dst_fs, new_dir_id, options,
                 )
                 .await?;
             } else if child.kind().is_file() {
@@ -803,6 +828,7 @@ where
                     child.path(),
                     dst_fs,
                     new_file_id,
+                    options.max_transfer_size,
                 )
                 .await?;
             }
@@ -906,13 +932,26 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{env, path::PathBuf, process};
+    use std::{
+        env, ffi::OsStr, ops::Range, path::PathBuf, pin::Pin, process,
+        sync::Mutex,
+    };
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::Stream;
 
     use super::*;
     use crate::{
         CompareConfig, DirEntry, DirEntryStatus, EntryInfo, LocalFs, MockFs,
-        compare::compare_directories_node, fs::NodeFileSystem,
+        compare::compare_directories_node,
+        error::Result,
+        file::FsFile,
+        fs::{NodeFileSystem, OpenMode, WritableFileSystem},
         hash::ContentCache,
+        identity::{DirId, FileId, FileSystemId, NodeId},
+        meta::Metadata,
+        node::Node,
     };
 
     /// Read a file's content from a `MockFs` tree.
@@ -2214,5 +2253,352 @@ mod tests {
         );
 
         fs_err::remove_dir_all(&base).ok();
+    }
+
+    // -----------------------------------------------------------------------
+    // Streaming transfer tests
+    // -----------------------------------------------------------------------
+
+    /// A destination wrapper that records how file content reaches the
+    /// writer, so a test can tell whether a transfer streamed its chunks
+    /// one by one or concatenated the whole file in memory first.
+    ///
+    /// Every operation delegates to the wrapped [`MockFs`]; only
+    /// [`WritableFileSystem::write_node`] and
+    /// [`WritableFileSystem::write_stream_node`] observe the payload.
+    struct RecordingDst {
+        inner: MockFs,
+        /// Lengths of the chunks that passed through
+        /// `write_stream_node`, in arrival order.
+        chunks: Arc<Mutex<Vec<usize>>>,
+        /// Lengths of the whole-file payloads that arrived via
+        /// `write_node`.
+        whole_writes: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl RecordingDst {
+        fn new(inner: MockFs) -> Self {
+            Self {
+                inner,
+                chunks: Arc::new(Mutex::new(Vec::new())),
+                whole_writes: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl NodeFileSystem for RecordingDst {
+        type FsId = u64;
+        type Nid = u64;
+        type Error = FsError;
+
+        fn id(&self) -> FileSystemId<Self::FsId> {
+            self.inner.id()
+        }
+
+        fn label(&self) -> &str {
+            self.inner.label()
+        }
+
+        async fn resolve_path(
+            &self,
+            path: &Path,
+        ) -> Result<NodeId<Self::Nid>> {
+            self.inner.resolve_path(path).await
+        }
+
+        async fn resolve_symlink(
+            &self,
+            id: NodeId<Self::Nid>,
+        ) -> Result<NodeId<Self::Nid>> {
+            self.inner.resolve_symlink(id).await
+        }
+
+        fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
+            self.inner.get_node(id)
+        }
+
+        fn node_metadata(&self, id: NodeId<Self::Nid>) -> Result<Metadata> {
+            self.inner.node_metadata(id)
+        }
+
+        fn set_node_hash(
+            &self,
+            id: NodeId<Self::Nid>,
+            hash: String,
+        ) -> Result<()> {
+            self.inner.set_node_hash(id, hash)
+        }
+
+        async fn read_dir_node(&self, id: DirId<Self::Nid>) -> Result<()> {
+            self.inner.read_dir_node(id).await
+        }
+
+        async fn open_node(
+            &self,
+            id: FileId<Self::Nid>,
+            mode: OpenMode,
+        ) -> Result<Box<dyn FsFile>> {
+            self.inner.open_node(id, mode).await
+        }
+
+        async fn read_node(
+            &self,
+            id: FileId<Self::Nid>,
+            range: Option<Range<u64>>,
+        ) -> Result<Bytes> {
+            self.inner.read_node(id, range).await
+        }
+
+        async fn read_stream_node(
+            &self,
+            id: FileId<Self::Nid>,
+            range: Option<Range<u64>>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>>
+        {
+            self.inner.read_stream_node(id, range).await
+        }
+    }
+
+    #[async_trait]
+    impl WritableFileSystem for RecordingDst {
+        async fn create_file(
+            &self,
+            parent: DirId<Self::Nid>,
+            name: &OsStr,
+        ) -> Result<FileId<Self::Nid>> {
+            self.inner.create_file(parent, name).await
+        }
+
+        async fn create_dir_node(
+            &self,
+            parent: DirId<Self::Nid>,
+            name: &OsStr,
+        ) -> Result<DirId<Self::Nid>> {
+            self.inner.create_dir_node(parent, name).await
+        }
+
+        async fn create_symlink(
+            &self,
+            parent: DirId<Self::Nid>,
+            name: &OsStr,
+            target: &Path,
+        ) -> Result<NodeId<Self::Nid>> {
+            self.inner.create_symlink(parent, name, target).await
+        }
+
+        async fn write_node(
+            &self,
+            id: FileId<Self::Nid>,
+            data: Bytes,
+        ) -> Result<()> {
+            // A whole-file write here means the transfer buffered the
+            // content before writing; record it so the test can assert
+            // that a streaming transfer never takes this path.
+            self.whole_writes.lock().unwrap().push(data.len());
+            self.inner.write_node(id, data).await
+        }
+
+        async fn write_stream_node(
+            &self,
+            id: FileId<Self::Nid>,
+            chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+        ) -> Result<()> {
+            // Record each chunk as the inner writer pulls it through, so
+            // the recorded lengths mirror what the destination actually
+            // consumed, in arrival order.
+            let chunks_seen = Arc::clone(&self.chunks);
+            let recording = chunks.map(move |item| {
+                let chunk = item?;
+                chunks_seen.lock().unwrap().push(chunk.len());
+                Ok::<Bytes, FsError>(chunk)
+            });
+            self.inner.write_stream_node(id, Box::pin(recording)).await
+        }
+
+        async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
+            self.inner.flush_node(id).await
+        }
+
+        async fn remove_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
+            self.inner.remove_node(id).await
+        }
+
+        async fn remove_all_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
+            self.inner.remove_all_node(id).await
+        }
+
+        async fn rename_node(
+            &self,
+            id: NodeId<Self::Nid>,
+            new_name: &OsStr,
+        ) -> Result<()> {
+            self.inner.rename_node(id, new_name).await
+        }
+
+        async fn copy_node(
+            &self,
+            src: NodeId<Self::Nid>,
+            dst: DirId<Self::Nid>,
+            options: &CopyOptions,
+        ) -> Result<NodeId<Self::Nid>> {
+            self.inner.copy_node(src, dst, options).await
+        }
+
+        async fn move_node(
+            &self,
+            src: NodeId<Self::Nid>,
+            dst: DirId<Self::Nid>,
+        ) -> Result<NodeId<Self::Nid>> {
+            self.inner.move_node(src, dst).await
+        }
+    }
+
+    /// A multi-chunk copy must deliver its chunks to the destination
+    /// writer as they arrive, not concatenate the whole file in memory
+    /// first.
+    ///
+    /// Regression for issue #150: the old path collected every chunk into
+    /// one buffer and handed the whole file to `write_node`, so the
+    /// destination never observed the transfer progress chunk by chunk.
+    #[tokio::test]
+    async fn execute_copy_streams_chunks_incrementally() {
+        // Larger than the mock's 8 KiB stream chunk size, so the source
+        // yields several chunks.
+        let content = vec![0x5Au8; 100 * 1024];
+        let src = MockFs::new("src")
+            .with_dir("/src")
+            .with_file("/src/big.bin", &content);
+        let dst = RecordingDst::new(MockFs::new("dst").with_dir("/dst"));
+
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "big.bin".to_string(),
+            false,
+            "big.bin".to_string(),
+        )];
+
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            Path::new("/dst"),
+            FsPair::Separate(&src, &dst),
+            &CopyOptions::default(),
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "transfer should succeed: {:?}",
+            result.errors
+        );
+        // The destination holds the full content...
+        assert_eq!(
+            mock_content(&dst.inner, "/dst/big.bin").await,
+            content.as_slice()
+        );
+        // ...delivered as several chunks rather than as one
+        // concatenated whole-file write.
+        let chunks = dst.chunks.lock().unwrap();
+        assert!(
+            chunks.len() > 1,
+            "expected several chunks, got {:?}",
+            *chunks
+        );
+        assert_eq!(chunks.iter().sum::<usize>(), content.len());
+        assert!(
+            dst.whole_writes.lock().unwrap().is_empty(),
+            "a streaming transfer must not buffer the whole file into \
+             `write_node`"
+        );
+    }
+
+    /// A transfer that grows past `max_transfer_size` fails with a clear
+    /// error instead of writing an unbounded file, and the partially
+    /// written destination file is removed again.
+    #[tokio::test]
+    async fn execute_separate_pair_copy_exceeding_max_size_fails() {
+        let content = vec![0x33u8; 20 * 1024];
+        let src = MockFs::new("src")
+            .with_dir("/src")
+            .with_file("/src/big.bin", &content);
+        let dst = MockFs::new("dst").with_dir("/dst");
+
+        let options = CopyOptions {
+            max_transfer_size: 16 * 1024,
+            ..CopyOptions::default()
+        };
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "big.bin".to_string(),
+            false,
+            "big.bin".to_string(),
+        )];
+
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            Path::new("/dst"),
+            FsPair::Separate(&src, &dst),
+            &options,
+        )
+        .await;
+
+        assert_eq!(result.failed, 1);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.to_string().contains("maximum size")),
+            "expected a size-limit error: {:?}",
+            result.errors
+        );
+        assert!(
+            dst.read_path(Path::new("/dst/big.bin"), None)
+                .await
+                .is_err(),
+            "a failed transfer must not leave the oversized file behind"
+        );
+    }
+
+    /// A transfer of exactly `max_transfer_size` bytes succeeds: the
+    /// guard trips only past the limit, not at it.
+    #[tokio::test]
+    async fn execute_separate_pair_copy_at_max_size_succeeds() {
+        let content = vec![0x77u8; 16 * 1024];
+        let src = MockFs::new("src")
+            .with_dir("/src")
+            .with_file("/src/big.bin", &content);
+        let dst = MockFs::new("dst").with_dir("/dst");
+
+        let options = CopyOptions {
+            max_transfer_size: 16 * 1024,
+            ..CopyOptions::default()
+        };
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "big.bin".to_string(),
+            false,
+            "big.bin".to_string(),
+        )];
+
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            Path::new("/dst"),
+            FsPair::Separate(&src, &dst),
+            &options,
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "a transfer at the limit should succeed: {:?}",
+            result.errors
+        );
+        assert_eq!(
+            mock_content(&dst, "/dst/big.bin").await,
+            content.as_slice()
+        );
     }
 }

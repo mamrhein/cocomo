@@ -968,6 +968,10 @@ struct CopyFile {
     /// Preserve all available timestamps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preserve_timestamps: Option<bool>,
+    /// Maximum size in bytes of a single transferred file. An absent
+    /// entry resolves to the built-in bounded default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_transfer_size: Option<u64>,
 }
 
 impl CopyFile {
@@ -985,6 +989,9 @@ impl CopyFile {
             preserve_timestamps: self
                 .preserve_timestamps
                 .unwrap_or(defaults.preserve_timestamps),
+            max_transfer_size: self
+                .max_transfer_size
+                .unwrap_or(defaults.max_transfer_size),
         }
     }
 
@@ -995,6 +1002,7 @@ impl CopyFile {
             preserve_links: Some(options.preserve_links),
             preserve_mode: Some(options.preserve_mode),
             preserve_timestamps: Some(options.preserve_timestamps),
+            max_transfer_size: Some(options.max_transfer_size),
         }
     }
 }
@@ -1129,7 +1137,7 @@ fn read_copy_defaults(config_path: &Path) -> ProfileResult<CopyOptions> {
 
 /// Persist the global copy defaults to `config.toml`.
 ///
-/// Writes an explicit `[copy]` section with all three options, preserving
+/// Writes an explicit `[copy]` section with all four options, preserving
 /// the other entries of the file (notably the master key).
 pub fn set_copy_defaults(options: &CopyOptions) -> ProfileResult<()> {
     write_copy_defaults(&default_config_path(), options)
@@ -1853,6 +1861,9 @@ mod tests {
             preserve_links: false,
             preserve_mode: true,
             preserve_timestamps: false,
+            // A non-default value proves the entry serializes and reads
+            // back rather than silently falling back to the default.
+            max_transfer_size: 4096,
         };
 
         write_copy_defaults(&path, &options).unwrap();
@@ -1862,6 +1873,7 @@ mod tests {
         assert!(content.contains("preserve_links = false"));
         assert!(content.contains("preserve_mode = true"));
         assert!(content.contains("preserve_timestamps = false"));
+        assert!(content.contains("max_transfer_size = 4096"));
     }
 
     #[test]

@@ -51,7 +51,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -1172,6 +1172,59 @@ impl WritableFileSystem for MockFs {
             return Err(err);
         }
         self.set_content(node.path(), &data)
+    }
+
+    async fn write_stream_node(
+        &self,
+        id: FileId<Self::Nid>,
+        mut chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    ) -> Result<()> {
+        let node = self.get_node(id.as_node_id())?;
+        let path = node.path();
+        if let Some(err) = self.error_at(path) {
+            return Err(err);
+        }
+        // The kind is checked before any mutation, like `set_content`: a
+        // stream onto a directory or a symlink is rejected, not appended to.
+        let buf = match self.node_at(path) {
+            Some(MockNode::File(buf)) => buf,
+            Some(MockNode::Dir) => {
+                return Err(FsError::WrongKind {
+                    expected: "file",
+                    actual: "directory",
+                });
+            }
+            Some(MockNode::Symlink(_)) => {
+                return Err(FsError::WrongKind {
+                    expected: "file",
+                    actual: "symlink",
+                });
+            }
+            None => {
+                self.tree.write().nodes.insert(
+                    path.to_path_buf(),
+                    MockNode::File(shared_buf(b"")),
+                );
+                match self.node_at(path) {
+                    Some(MockNode::File(buf)) => buf,
+                    _ => return Err(FsError::not_found(path.to_path_buf())),
+                }
+            }
+        };
+        // Replace semantics like `write_node`: the stream's chunks become
+        // the file's whole content. They are appended as they arrive —
+        // one short lock per chunk, because the parking-lot guard is not
+        // `Send` across await points — so a concurrent reader observes
+        // the transfer progressing, like on a real provider.
+        buf.lock().clear();
+        let mut written = 0usize;
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            written += chunk.len();
+            buf.lock().extend_from_slice(&chunk);
+        }
+        self.replace_file_node(path, written);
+        Ok(())
     }
 
     async fn flush_node(&self, _id: FileId<Self::Nid>) -> Result<()> {

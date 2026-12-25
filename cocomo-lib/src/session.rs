@@ -276,6 +276,9 @@ pub fn resolve_copy_options(
         preserve_timestamps: settings
             .copy_preserve_timestamps
             .unwrap_or(global.preserve_timestamps),
+        // The transfer size guard stays a global setting for now; no
+        // session overrides it yet.
+        max_transfer_size: global.max_transfer_size,
     }
 }
 
@@ -930,6 +933,7 @@ mod tests {
             preserve_links: false,
             preserve_mode: true,
             preserve_timestamps: false,
+            max_transfer_size: u64::MAX,
         };
 
         // No overrides: everything inherits the global defaults.
@@ -949,6 +953,8 @@ mod tests {
                 preserve_links: true,
                 preserve_mode: false,
                 preserve_timestamps: true,
+                // The size guard has no session override and inherits.
+                max_transfer_size: u64::MAX,
             }
         );
 

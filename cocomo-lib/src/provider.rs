@@ -1020,6 +1020,19 @@ impl WritableFileSystem for Provider {
         }
     }
 
+    async fn write_stream_node(
+        &self,
+        id: FileId<Self::Nid>,
+        chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
+    ) -> Result<()> {
+        match self {
+            Self::Local(p) => p.write_stream_node(id, chunks).await,
+            Self::Ftp(p) => p.write_stream_node(id, chunks).await,
+            Self::Sftp(p) => p.write_stream_node(id, chunks).await,
+            Self::Zip(p) => p.write_stream_node(id, chunks).await,
+        }
+    }
+
     async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
         match self {
             Self::Local(p) => p.flush_node(id).await,
