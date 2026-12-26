@@ -16,7 +16,7 @@ use std::{borrow::Cow, collections::HashMap, fmt::Write, sync::Arc};
 
 use crate::{
     compare::{DirComparison, DirEntry, DirEntryStatus},
-    human::format_size,
+    human::{format_size, sanitize_name},
 };
 
 /// Supported report output formats.
@@ -265,7 +265,9 @@ fn writeln_entry_text(
     config: &ReportConfig,
 ) {
     let status_sym = entry.status.symbol().0;
-    let name = &entry.name;
+    // Entry names from untrusted endpoints must not drive the terminal
+    // (issue #151).
+    let name = sanitize_name(&entry.name);
 
     if config.include_file_details {
         let left_size = entry
@@ -661,6 +663,31 @@ mod tests {
                 "marker {marker:?} not neutralized"
             );
         }
+    }
+
+    #[test]
+    fn text_report_escapes_control_characters_in_names() {
+        // A crafted name from an untrusted endpoint must not drive the
+        // terminal through the text report (issue #151): ESC, CR, LF and C1
+        // controls are rendered as visible escapes.
+        let name = "\u{1b}[31mred\u{1b}[0m\r\n\u{9b}q";
+        let comparison = make_comparison(vec![make_entry(
+            name,
+            DirEntryStatus::LeftOrphan,
+            1,
+            None,
+        )]);
+        let config = ReportConfig::all();
+
+        let report = generate_report(&comparison, ReportFormat::Text, &config);
+        assert!(report.contains("\\e[31mred\\e[0m\\r\\n\\x9bq"));
+        assert!(!report.contains('\u{1b}'));
+        assert!(!report.contains('\r'));
+
+        // Machine-readable output stays verbatim: CSV only quotes and
+        // neutralizes, JSON is untouched.
+        let csv = generate_report(&comparison, ReportFormat::Csv, &config);
+        assert!(csv.contains(name));
     }
 
     #[test]
