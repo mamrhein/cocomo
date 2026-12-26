@@ -86,13 +86,15 @@ pub type FtpFileId = FileId<u64>;
 pub struct FtpConfig {
     /// Server hostname or IP address.
     pub host: String,
-    /// Server port (default 21 for FTP, 990 for FTPS).
+    /// Server port (default 21; `ftps` is explicit FTPS via `AUTH TLS` on
+    /// the ordinary FTP port, not implicit TLS on 990).
     pub port: u16,
     /// Username for authentication.
     pub username: String,
     /// Password for authentication. Should be loaded from a secure store.
     pub password: String,
-    /// Use FTPS (FTP over TLS).
+    /// Use FTPS: upgrade the plaintext connection with `AUTH TLS`
+    /// (explicit FTPS) before login.
     pub tls: bool,
     /// Optional initial working directory.
     pub root_path: Option<PathBuf>,

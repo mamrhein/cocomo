@@ -16,7 +16,10 @@
 //! # URL syntax
 //!
 //! - `ftp://host[:port]/path` and `ftps://host[:port]/path` (TLS implied by
-//!   `ftps`).
+//!   `ftps`). `ftps` is explicit FTPS: the connection starts in plaintext and
+//!   is upgraded with `AUTH TLS`, so it defaults to port 21 like `ftp`;
+//!   implicit TLS (TLS from the first byte, conventionally port 990) is not
+//!   supported.
 //! - `sftp://host[:port]/path` — SSH file transfer (the transport is encrypted
 //!   by SSH itself, so there is no TLS variant).
 //! - `s3://bucket[/prefix…]/path` — the bucket name occupies the authority
@@ -153,9 +156,15 @@ impl Url {
     pub const ZIP_SCHEME: &'static str = "zip";
 
     /// The port a remote scheme uses when the URL does not name one.
+    ///
+    /// `ftps` defaults to 21, not 990: the `ftps` scheme means explicit
+    /// FTPS, a plaintext connection upgraded with `AUTH TLS`, which lives
+    /// on the ordinary FTP port. Implicit TLS (TLS from the first byte,
+    /// conventionally port 990) is not implemented, so a URL wanting it
+    /// must name the port explicitly and still speaks explicit FTPS.
     pub const DEFAULT_PORTS: &'static [(&'static str, u16)] = &[
         ("ftp", 21),
-        ("ftps", 990),
+        ("ftps", 21),
         ("sftp", 22),
         ("webdav", 80),
         ("webdavs", 443),
@@ -525,9 +534,24 @@ mod tests {
         let url = Url::parse("ftps://secure.example.com/pub").unwrap();
         assert_eq!(url.scheme, "ftps");
         assert!(url.uses_tls_by_default());
-        assert_eq!(url.effective_port(), Some(990));
+        assert_eq!(url.effective_port(), Some(21));
         let plain = Url::parse("ftp://files.example.com/pub").unwrap();
         assert!(!plain.uses_tls_by_default());
+    }
+
+    /// `ftps` speaks explicit FTPS: a plaintext connection upgraded with
+    /// `AUTH TLS`, which lives on the ordinary FTP port 21. Implicit TLS
+    /// (TLS from the first byte, conventionally port 990) is not
+    /// implemented, so an `ftps` URL without an explicit port must never
+    /// imply 990, where the `AUTH TLS` handshake would fail.
+    #[test]
+    fn ftps_defaults_to_the_explicit_ftps_port() {
+        let url = Url::parse("ftps://secure.example.com/pub").unwrap();
+        assert_eq!(url.effective_port(), Some(21));
+        // An explicit port still wins, e.g. for an FTPS server moved off
+        // the default port.
+        let alt = Url::parse("ftps://secure.example.com:2121/pub").unwrap();
+        assert_eq!(alt.effective_port(), Some(2121));
     }
 
     #[test]
@@ -738,7 +762,7 @@ mod tests {
         assert_eq!(implicit.lookup_key(), explicit.lookup_key());
         let tls_implicit = Url::parse("ftps://ftp.example.com/pub").unwrap();
         let tls_explicit =
-            Url::parse("ftps://ftp.example.com:990/pub").unwrap();
+            Url::parse("ftps://ftp.example.com:21/pub").unwrap();
         assert_eq!(tls_implicit.lookup_key(), tls_explicit.lookup_key());
         // A non-default port still distinguishes endpoints on one host.
         let alt = Url::parse("ftp://ftp.example.com:2121/pub").unwrap();
