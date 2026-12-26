@@ -131,8 +131,7 @@ pub use profile::{
     EncryptedSecrets, PlainProfile, PlainSecrets, Profile, ProfileError,
     ProfileStore, ProviderType, SecretState, StoredProfile, compare_defaults,
     copy_defaults, default_config_path, default_master_key,
-    default_store_path, derive_master_key, set_compare_defaults,
-    set_copy_defaults,
+    default_store_path, set_compare_defaults, set_copy_defaults,
 };
 pub use provider::{Credentials, Provider, ProviderError, ProviderRegistry};
 pub use resolver::{

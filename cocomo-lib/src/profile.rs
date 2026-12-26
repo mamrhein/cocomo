@@ -902,28 +902,6 @@ pub fn default_store_path() -> PathBuf {
     config_dir.join("cocomo").join("profiles.toml")
 }
 
-/// Derive a master key from environment or generate a random one.
-///
-/// Checks the `COCOMO_MASTER_KEY` environment variable for a hex-encoded
-/// 32-byte key. If the variable is not set or invalid, generates a random
-/// 32-byte key. A random key means secrets won't persist across restarts,
-/// but the store will still function.
-pub fn derive_master_key() -> ProfileResult<Vec<u8>> {
-    if let Ok(hex_key) = env::var(MASTER_KEY_ENV)
-        && let Ok(bytes) = hex::decode(&hex_key)
-        && bytes.len() >= 32
-    {
-        return Ok(bytes);
-    }
-    let mut key = vec![0u8; 32];
-    SysRng.try_fill_bytes(&mut key).map_err(|e| {
-        ProfileError::EntropyUnavailable {
-            reason: e.to_string(),
-        }
-    })?;
-    Ok(key)
-}
-
 /// Return the default config file path (`cocomo/config.toml` next to
 /// `profiles.toml`).
 pub fn default_config_path() -> PathBuf {
@@ -1795,6 +1773,45 @@ mod tests {
     }
 
     #[test]
+    fn default_master_key_persisted_across_calls() {
+        // Redirect the default config dir into a temporary dir (Unix uses
+        // `XDG_CONFIG_HOME` or `HOME`, Windows uses `APPDATA`) so the test
+        // never touches the user's real config.
+        let dir = tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let config_dir = config_dir.display().to_string();
+        let home = dir.path().display().to_string();
+        temp_env::with_vars(
+            [
+                (MASTER_KEY_ENV, None),
+                ("HOME", Some(home.as_str())),
+                ("XDG_CONFIG_HOME", Some(config_dir.as_str())),
+                ("APPDATA", Some(config_dir.as_str())),
+            ],
+            || {
+                let first = default_master_key().unwrap();
+                assert_eq!(first.len(), 32);
+                // A second lookup must return the persisted key, not a
+                // fresh random one, otherwise secrets encrypted in the
+                // first run would be unreadable in the second.
+                assert_eq!(default_master_key().unwrap(), first);
+                let content =
+                    fs_err::read_to_string(default_config_path()).unwrap();
+                assert!(content.contains("master_key"));
+                // The environment variable takes precedence over the
+                // stored key.
+                let hex_key = "bb".repeat(32);
+                temp_env::with_var(MASTER_KEY_ENV, Some(&hex_key), || {
+                    assert_eq!(
+                        default_master_key().unwrap(),
+                        vec![0xBBu8; 32]
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
     fn master_key_loaded_from_config_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -2000,43 +2017,6 @@ mod tests {
         );
         let content = fs_err::read_to_string(&path).unwrap();
         assert!(content.contains("master_key"));
-    }
-
-    #[test]
-    fn derive_master_key_from_env() {
-        // A valid hex-encoded 32-byte key (64 hex chars).
-        let hex_key = "aa".repeat(32);
-        temp_env::with_var(MASTER_KEY_ENV, Some(&hex_key), || {
-            let key = derive_master_key().unwrap();
-            assert_eq!(key.len(), 32);
-        });
-    }
-
-    #[test]
-    fn derive_master_key_invalid_hex_falls_back() {
-        temp_env::with_var(MASTER_KEY_ENV, Some("not-valid-hex!"), || {
-            let key = derive_master_key().unwrap();
-            // Should fall back to random key (32 bytes).
-            assert_eq!(key.len(), 32);
-        });
-    }
-
-    #[test]
-    fn derive_master_key_short_hex_falls_back() {
-        temp_env::with_var(MASTER_KEY_ENV, Some("aabbcc"), || {
-            // Too short.
-            let key = derive_master_key().unwrap();
-            // Should fall back to random key (32 bytes).
-            assert_eq!(key.len(), 32);
-        });
-    }
-
-    #[test]
-    fn derive_master_key_no_env_generates_random() {
-        temp_env::with_var_unset(MASTER_KEY_ENV, || {
-            let key = derive_master_key().unwrap();
-            assert_eq!(key.len(), 32);
-        });
     }
 
     #[test]
