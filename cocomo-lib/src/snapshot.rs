@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    FsError, Result,
+    FsError, FsOperation, Result,
     atomic::{self, FilePermissions},
     fs::NodeFileSystem,
     node::Node,
@@ -153,6 +153,22 @@ impl SnapshotEntry {
 // Snapshot
 // ---------------------------------------------------------------------------
 
+/// Maximum size of a snapshot file accepted by [`Snapshot::load_from_file`]
+/// (256 MiB).
+///
+/// A snapshot is a plain TOML document listing paths and metadata; even a
+/// snapshot with [`MAX_ENTRIES`] entries stays well below this bound. A
+/// larger file could therefore only be corrupt or crafted to exhaust memory
+/// while being read, so it is rejected before the contents are loaded.
+pub const MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
+
+/// Maximum number of entries accepted when loading a snapshot (1,000,000).
+///
+/// Bounds the memory the parsed entry list can use, independent of the
+/// file-size cap in [`MAX_FILE_SIZE`] (a TOML string can be loaded from
+/// memory without passing through [`Snapshot::load_from_file`]).
+pub const MAX_ENTRIES: usize = 1_000_000;
+
 /// A point-in-time capture of a directory tree.
 ///
 /// Contains the provider that the snapshot belongs to, the root path,
@@ -229,20 +245,45 @@ impl Snapshot {
 
     /// Serialize this snapshot to a TOML string.
     pub fn to_toml(&self) -> Result<String> {
-        toml::to_string_pretty(self).map_err(|e| crate::error::FsError::Io {
-            operation: crate::error::FsOperation::Write,
+        toml::to_string_pretty(self).map_err(|e| FsError::Io {
+            operation: FsOperation::Write,
             path: PathBuf::new(),
             message: format!("failed to serialize snapshot: {e}"),
         })
     }
 
     /// Deserialize a snapshot from a TOML string.
+    ///
+    /// Rejects snapshots with more than [`MAX_ENTRIES`] entries with
+    /// [`FsError::InvalidArgument`] so a crafted document cannot exhaust
+    /// memory.
     pub fn from_toml(toml_str: &str) -> Result<Self> {
-        toml::from_str(toml_str).map_err(|e| crate::error::FsError::Io {
-            operation: crate::error::FsOperation::Read,
-            path: PathBuf::new(),
-            message: format!("failed to parse snapshot: {e}"),
-        })
+        Self::from_toml_limited(toml_str, MAX_ENTRIES)
+    }
+
+    fn from_toml_limited(toml_str: &str, max_entries: usize) -> Result<Self> {
+        let snapshot: Self =
+            toml::from_str(toml_str).map_err(|e| FsError::Io {
+                operation: FsOperation::Read,
+                path: PathBuf::new(),
+                message: format!("failed to parse snapshot: {e}"),
+            })?;
+        // The bound applies to the parsed entries, not the bytes: an
+        // in-memory string bypasses the file-size check in
+        // `load_from_file`, and compact encodings shrink the bytes per
+        // entry.
+        if snapshot.entries.len() > max_entries {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Read,
+                path: PathBuf::new(),
+                message: format!(
+                    "snapshot has {} entries, which exceeds the maximum of \
+                     {max_entries}",
+                    snapshot.entries.len(),
+                ),
+            });
+        }
+        Ok(snapshot)
     }
 
     /// Save this snapshot to a file.
@@ -258,24 +299,56 @@ impl Snapshot {
             FilePermissions::Private,
         )
         .await
-        .map_err(|e| crate::error::FsError::Io {
-            operation: crate::error::FsOperation::Write,
+        .map_err(|e| FsError::Io {
+            operation: FsOperation::Write,
             path: path.to_path_buf(),
             message: format!("failed to write snapshot file: {e}"),
         })
     }
 
     /// Load a snapshot from a file.
+    ///
+    /// Files larger than [`MAX_FILE_SIZE`] are rejected with
+    /// [`FsError::InvalidArgument`] before being read, so a crafted or
+    /// corrupt `.snap` file cannot exhaust memory.
     pub async fn load_from_file(path: &Path) -> Result<Self> {
+        Self::load_from_file_limited(path, MAX_FILE_SIZE).await
+    }
+
+    async fn load_from_file_limited(
+        path: &Path,
+        max_file_size: u64,
+    ) -> Result<Self> {
+        // Check the size before reading so an over-limit file is never
+        // buffered in memory.
+        let metadata =
+            fs_err::tokio::metadata(path)
+                .await
+                .map_err(|e| FsError::Io {
+                    operation: FsOperation::Read,
+                    path: path.to_path_buf(),
+                    message: format!("failed to stat snapshot file: {e}"),
+                })?;
+        if metadata.len() > max_file_size {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Read,
+                path: path.to_path_buf(),
+                message: format!(
+                    "snapshot file is {} bytes, which exceeds the maximum of \
+                     {max_file_size} bytes",
+                    metadata.len(),
+                ),
+            });
+        }
         let content =
             fs_err::tokio::read_to_string(path).await.map_err(|e| {
-                crate::error::FsError::Io {
-                    operation: crate::error::FsOperation::Read,
+                FsError::Io {
+                    operation: FsOperation::Read,
                     path: path.to_path_buf(),
                     message: format!("failed to read snapshot file: {e}"),
                 }
             })?;
-        Self::from_toml(&content)
+        Self::from_toml_limited(&content, MAX_ENTRIES)
     }
 }
 
@@ -469,19 +542,19 @@ impl SnapshotManager {
 
         let mut entries = fs_err::tokio::read_dir(&self.snapshot_dir)
             .await
-            .map_err(|e| crate::error::FsError::Io {
-                operation: crate::error::FsOperation::ReadDir,
+            .map_err(|e| FsError::Io {
+                operation: FsOperation::ReadDir,
                 path: self.snapshot_dir.clone(),
                 message: format!("failed to read snapshot directory: {e}"),
             })?;
 
-        while let Some(entry) = entries.next_entry().await.map_err(|e| {
-            crate::error::FsError::Io {
-                operation: crate::error::FsOperation::ReadDir,
+        while let Some(entry) =
+            entries.next_entry().await.map_err(|e| FsError::Io {
+                operation: FsOperation::ReadDir,
                 path: self.snapshot_dir.clone(),
                 message: format!("failed to read directory entry: {e}"),
-            }
-        })? {
+            })?
+        {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("snap") {
                 files.push(path);
@@ -495,7 +568,7 @@ impl SnapshotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FsOperation, mockfs::MockFs};
+    use crate::mockfs::MockFs;
 
     #[test]
     fn provider_id_new() {
@@ -605,6 +678,113 @@ mod tests {
 
         let toml_str = snap.to_toml().unwrap();
         let loaded = Snapshot::from_toml(&toml_str).unwrap();
+        assert_eq!(snap, loaded);
+    }
+
+    #[test]
+    fn from_toml_rejects_more_entries_than_the_limit() {
+        let now = Utc::now();
+        let snap = Snapshot {
+            id: Uuid::new_v4(),
+            provider_id: ProviderId::local(),
+            path: PathBuf::from("/data"),
+            entries: (0..3)
+                .map(|i| {
+                    SnapshotEntry::file(
+                        PathBuf::from(format!("f{i}.txt")),
+                        1,
+                        now,
+                        String::new(),
+                    )
+                })
+                .collect(),
+            created_at: now,
+            labels: Vec::new(),
+        };
+        let toml_str = snap.to_toml().unwrap();
+
+        let err = Snapshot::from_toml_limited(&toml_str, 2).unwrap_err();
+        let FsError::InvalidArgument {
+            operation, message, ..
+        } = &err
+        else {
+            panic!("expected Err(InvalidArgument), got {err:?}");
+        };
+        assert_eq!(*operation, FsOperation::Read);
+        assert!(
+            message.contains("3"),
+            "message lacks the entry count: {message}"
+        );
+
+        // A snapshot at the limit is still accepted.
+        Snapshot::from_toml_limited(&toml_str, 3).unwrap();
+    }
+
+    #[tokio::test]
+    async fn load_from_file_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.snap");
+        let snap = Snapshot::new(ProviderId::local(), PathBuf::from("/data"));
+        snap.save_to_file(&path).await.unwrap();
+        let len = fs_err::metadata(&path).unwrap().len();
+
+        let err = Snapshot::load_from_file_limited(&path, len - 1)
+            .await
+            .unwrap_err();
+        let FsError::InvalidArgument {
+            operation,
+            path: err_path,
+            message,
+        } = err
+        else {
+            panic!("expected Err(InvalidArgument), got {err:?}");
+        };
+        assert_eq!(operation, FsOperation::Read);
+        assert_eq!(err_path, path);
+        assert!(
+            message.contains(&len.to_string()),
+            "message lacks the file size: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_from_file_accepts_file_at_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.snap");
+        let snap = Snapshot::new(ProviderId::local(), PathBuf::from("/data"));
+        snap.save_to_file(&path).await.unwrap();
+        let len = fs_err::metadata(&path).unwrap().len();
+
+        // The bound rejects files *larger* than the limit, not equal to it.
+        Snapshot::load_from_file_limited(&path, len).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn save_and_load_roundtrip_through_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.snap");
+        let now = Utc::now();
+        let snap = Snapshot {
+            id: Uuid::new_v4(),
+            provider_id: ProviderId::local(),
+            path: PathBuf::from("/data"),
+            entries: vec![
+                SnapshotEntry::dir(PathBuf::from("sub"), now),
+                SnapshotEntry::file(
+                    PathBuf::from("sub/file.txt"),
+                    42,
+                    now,
+                    "deadbeef".to_string(),
+                ),
+            ],
+            created_at: now,
+            labels: vec!["roundtrip".to_string()],
+        };
+
+        // A snapshot written by `save_to_file` must always be loadable
+        // through the bounded loader.
+        snap.save_to_file(&path).await.unwrap();
+        let loaded = Snapshot::load_from_file(&path).await.unwrap();
         assert_eq!(snap, loaded);
     }
 

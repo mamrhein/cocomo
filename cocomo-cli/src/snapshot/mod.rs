@@ -157,8 +157,9 @@ pub(crate) async fn snapshot_list(
 /// Attach `path` to a snapshot load error whose variant carries none, so
 /// the report names the file the user has to look at.
 ///
-/// A parse failure is reported by the loader without a path; the file name
-/// is only known here, where the directory entry is being inspected.
+/// A parse failure or a size/entry-limit rejection is reported by the
+/// loader without a path; the file name is only known here, where the
+/// directory entry is being inspected.
 fn snapshot_error(err: &FsError, path: &Path) -> FsError {
     match err {
         FsError::Io {
@@ -170,6 +171,15 @@ fn snapshot_error(err: &FsError, path: &Path) -> FsError {
             path: path.to_path_buf(),
             message: message.clone(),
         },
+        FsError::InvalidArgument {
+            operation,
+            path: err_path,
+            message,
+        } if err_path.as_os_str().is_empty() => FsError::InvalidArgument {
+            operation: *operation,
+            path: path.to_path_buf(),
+            message: message.clone(),
+        },
         other => other.clone(),
     }
 }
@@ -177,8 +187,14 @@ fn snapshot_error(err: &FsError, path: &Path) -> FsError {
 pub(crate) async fn snapshot_diff(
     args: &SnapshotDiffArgs,
 ) -> Result<DiffResult, CliError> {
-    let left_snap = Snapshot::load_from_file(&args.left).await?;
-    let right_snap = Snapshot::load_from_file(&args.right).await?;
+    // Attach the offending file to loader errors (parse failures and
+    // over-limit rejections carry no path of their own).
+    let left_snap = Snapshot::load_from_file(&args.left)
+        .await
+        .map_err(|e| snapshot_error(&e, &args.left))?;
+    let right_snap = Snapshot::load_from_file(&args.right)
+        .await
+        .map_err(|e| snapshot_error(&e, &args.right))?;
 
     // Build path-indexed maps for both snapshots.
     let left_map: std::collections::HashMap<&PathBuf, &SnapshotEntry> =
