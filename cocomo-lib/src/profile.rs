@@ -81,6 +81,13 @@ pub enum ProfileError {
     #[error("profile \"{0}\" not found")]
     NotFound(String),
 
+    /// A profile ID uses characters that no provider id may contain.
+    #[error(
+        "profile ID \"{0}\" is invalid: it must not be empty or contain ':' \
+         or path separators"
+    )]
+    InvalidId(String),
+
     /// I/O error reading or writing the profile store.
     #[error("profile store I/O error: {0}")]
     Io(#[from] io::Error),
@@ -573,6 +580,24 @@ impl ProfileCollection {
 // Profile store
 // ---------------------------------------------------------------------------
 
+/// Check that `id` is usable as a profile id.
+///
+/// Profile ids double as provider labels and cache namespaces, and they
+/// name profiles in URLs and session refs. A `:` would collide with the
+/// endpoint lookup keys embedded in labels (e.g. `ftp:host:21`), and a
+/// path separator would leak into filesystem paths, so ids containing
+/// either are refused at the store boundary (issue #153).
+fn validate_profile_id(id: &str) -> ProfileResult<()> {
+    if id.is_empty()
+        || id.contains(':')
+        || id.contains('/')
+        || id.contains('\\')
+    {
+        return Err(ProfileError::InvalidId(id.to_owned()));
+    }
+    Ok(())
+}
+
 /// Persists profiles to disk with encrypted secrets.
 ///
 /// Profiles are stored in a single TOML file. Secrets are encrypted with
@@ -671,8 +696,10 @@ impl ProfileStore {
     ///
     /// Secrets are encrypted before storage. Returns the stored profile,
     /// whose secrets are no longer readable. Returns an error if a profile
-    /// with the same ID already exists.
+    /// with the same ID already exists or if the ID is invalid (see
+    /// [`ProfileError::InvalidId`]).
     pub fn add(&self, profile: PlainProfile) -> ProfileResult<StoredProfile> {
+        validate_profile_id(&profile.id)?;
         // Check for duplicates.
         let existing = self.load_profiles()?;
         if existing.iter().any(|p| p.id == profile.id) {
@@ -691,11 +718,13 @@ impl ProfileStore {
 
     /// Update an existing profile.
     ///
-    /// Returns the stored profile. Errors if the profile doesn't exist.
+    /// Returns the stored profile. Errors if the profile's ID is invalid
+    /// (see [`ProfileError::InvalidId`]) or if the profile doesn't exist.
     pub fn update(
         &self,
         profile: PlainProfile,
     ) -> ProfileResult<StoredProfile> {
+        validate_profile_id(&profile.id)?;
         let mut profiles = self.load_profiles()?;
         let target = profiles
             .iter_mut()
@@ -1366,6 +1395,35 @@ mod tests {
             panic!("expected AlreadyExists error");
         };
         assert_eq!(id, "dup");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn profile_store_add_rejects_invalid_ids() {
+        // Issue #153: ids containing `:` or path separators collide with
+        // endpoint lookup keys and cache namespaces and are refused.
+        let (store, dir) = make_test_store();
+
+        for id in ["", "work:ftp", "a/b", "a\\b"] {
+            let profile = Profile::new(id, ProviderType::Local);
+            let result = store.add(profile);
+            assert!(
+                matches!(result, Err(ProfileError::InvalidId(_))),
+                "add accepted invalid id {id:?}"
+            );
+        }
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn profile_store_update_rejects_invalid_ids() {
+        let (store, dir) = make_test_store();
+
+        let profile = Profile::new("work:ftp", ProviderType::Local);
+        let result = store.update(profile);
+        assert!(matches!(result, Err(ProfileError::InvalidId(_))));
 
         cleanup(&dir);
     }

@@ -637,11 +637,33 @@ mod tests {
     }
 
     /// An FTP provider built the way `Provider::resolve` builds one from
-    /// a profile: the profile id becomes its label.
+    /// a profile: the profile id becomes its label and its structural
+    /// profile key.
     fn ftp_provider_from_profile(profile: &str) -> Arc<Provider> {
+        use crate::{
+            ftp::FtpConfig, profile::ProviderType, provider::ProviderKey,
+        };
+        Arc::new(Provider::Ftp(crate::ftp::FtpFs::with_key(
+            profile,
+            ProviderKey::profile(ProviderType::Ftp, profile),
+            FtpConfig {
+                host: "host.example".to_string(),
+                port: 21,
+                username: "user".to_string(),
+                password: "secret".to_string(),
+                tls: false,
+                root_path: None,
+            },
+        )))
+    }
+
+    /// An FTP provider built the way `Provider::resolve` builds one
+    /// without a profile: the label is the URL's lookup key and the key
+    /// marks it as the scheme's default endpoint.
+    fn ftp_default_provider() -> Arc<Provider> {
         use crate::ftp::FtpConfig;
         Arc::new(Provider::Ftp(crate::ftp::FtpFs::new(
-            profile,
+            "ftp:host.example:21",
             FtpConfig {
                 host: "host.example".to_string(),
                 port: 21,
@@ -671,9 +693,10 @@ mod tests {
 
     #[test]
     fn a_provider_without_a_profile_records_none() {
-        // A lookup-key label (scheme plus host) is not a profile id.
+        // A default-endpoint provider (lookup-key label, no profile key)
+        // records no profile id.
         let endpoint = Endpoint::new(
-            ftp_provider_from_profile("ftp:host.example:21"),
+            ftp_default_provider(),
             Url::parse("ftp://host.example:21/pub").unwrap(),
         );
         assert_eq!(endpoint.profile_id(), None);

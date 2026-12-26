@@ -44,6 +44,8 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, SymlinkTarget, UserPermissions},
+    profile::ProviderType,
+    provider::ProviderKey,
 };
 
 /// A file handle backed by a local `tokio::fs::File`.
@@ -145,6 +147,8 @@ pub type LocalFileId = FileId<u64>;
 pub struct LocalFs {
     /// Human-readable label for this provider instance.
     label: String,
+    /// Structured identity of the source this instance was built from.
+    key: ProviderKey,
     /// Filesystem instance identifier (device ID on unix, volume serial on
     /// windows).
     fs_id: FileSystemId<u64>,
@@ -157,15 +161,25 @@ pub struct LocalFs {
 }
 
 impl LocalFs {
-    /// Create a new `LocalFs` with the given label.
+    /// Create a new default-provider `LocalFs` with the given label.
     ///
     /// The filesystem identifier is derived from the current working
     /// directory's device ID on unix, or a default value on other
     /// platforms.
     pub fn new(label: impl Into<String>) -> Self {
+        Self::with_key(
+            label,
+            ProviderKey::default_provider(ProviderType::Local),
+        )
+    }
+
+    /// Create a new `LocalFs` with an explicit display `label` and
+    /// structural [`key`][ProviderKey].
+    pub fn with_key(label: impl Into<String>, key: ProviderKey) -> Self {
         let fs_id = detect_device_id();
         Self {
             label: label.into(),
+            key,
             fs_id: FileSystemId::new(fs_id),
             nodes: parking_lot::RwLock::new(HashMap::new()),
             path_to_id: parking_lot::RwLock::new(HashMap::new()),
@@ -176,6 +190,11 @@ impl LocalFs {
     /// Allocate a new unique node ID.
     fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Return the structured key naming the source of this instance.
+    pub fn provider_key(&self) -> &ProviderKey {
+        &self.key
     }
 
     /// Build crate [`Metadata`] from OS metadata.

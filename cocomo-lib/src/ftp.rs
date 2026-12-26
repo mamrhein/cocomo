@@ -58,6 +58,8 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind},
+    profile::ProviderType,
+    provider::ProviderKey,
 };
 
 // ---------------------------------------------------------------------------
@@ -398,6 +400,8 @@ impl AsyncRead for ChunkReader {
 pub struct FtpFs {
     /// Human-readable label for this provider instance.
     label: String,
+    /// Structured identity of the source this instance was built from.
+    key: ProviderKey,
     /// Filesystem instance identifier (host hash).
     fs_id: FileSystemId<u64>,
     /// FTP configuration.
@@ -416,13 +420,28 @@ pub struct FtpFs {
 }
 
 impl FtpFs {
-    /// Create a new FTP provider instance.
+    /// Create a new default-provider FTP provider instance.
     pub fn new(label: impl Into<String>, config: FtpConfig) -> Self {
+        Self::with_key(
+            label,
+            ProviderKey::default_provider(ProviderType::Ftp),
+            config,
+        )
+    }
+
+    /// Create a new FTP provider instance with an explicit display
+    /// `label` and structural [`key`][ProviderKey].
+    pub fn with_key(
+        label: impl Into<String>,
+        key: ProviderKey,
+        config: FtpConfig,
+    ) -> Self {
         let mut hasher = DefaultHasher::new();
         format!("{}:{}", config.host, config.port).hash(&mut hasher);
         let fs_id_val = hasher.finish();
         Self {
             label: label.into(),
+            key,
             fs_id: FileSystemId::new(fs_id_val),
             config,
             connection: tokio::sync::Mutex::new(None),
@@ -435,6 +454,11 @@ impl FtpFs {
     /// Return the FTP configuration.
     pub fn config(&self) -> &FtpConfig {
         &self.config
+    }
+
+    /// Return the structured key naming the source of this instance.
+    pub fn provider_key(&self) -> &ProviderKey {
+        &self.key
     }
 
     /// Generate a new unique node ID.
@@ -1422,6 +1446,7 @@ impl Clone for FtpFs {
     fn clone(&self) -> Self {
         Self {
             label: self.label.clone(),
+            key: self.key.clone(),
             fs_id: self.fs_id,
             config: self.config.clone(),
             connection: tokio::sync::Mutex::new(None),

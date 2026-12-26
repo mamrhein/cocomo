@@ -133,7 +133,9 @@ pub use profile::{
     copy_defaults, default_config_path, default_master_key,
     default_store_path, set_compare_defaults, set_copy_defaults,
 };
-pub use provider::{Credentials, Provider, ProviderError, ProviderRegistry};
+pub use provider::{
+    Credentials, Provider, ProviderError, ProviderKey, ProviderRegistry,
+};
 pub use resolver::{
     Endpoint, EndpointIdentity, EndpointPair, ResolvedEndpoint, ResolverError,
     endpoint_identity, endpoint_pair_with, provider_path, resolve_endpoint,

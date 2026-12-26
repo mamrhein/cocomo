@@ -90,6 +90,84 @@ pub enum Provider {
 }
 
 // ---------------------------------------------------------------------------
+// Provider key
+// ---------------------------------------------------------------------------
+
+/// Structured identity of the source a provider was built from.
+///
+/// Every provider backend carries one alongside its display label, so the
+/// [`ProviderId`] of an instance is derived from the construction site
+/// instead of being recovered by parsing the label: labels follow naming
+/// conventions (lookup keys, archive labels) that use `:` as a separator,
+/// while profile ids are user-supplied text that may contain `:` (issue
+/// #153), so the two namespaces must not be conflated by label syntax.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum ProviderKey {
+    /// The default provider of a scheme: an endpoint reached without a
+    /// profile (resolved from a URL or a bare path).
+    Default {
+        /// Provider scheme (e.g., `"file"`, `"ftp"`).
+        scheme: String,
+    },
+    /// The provider described by a stored profile.
+    Profile {
+        /// Provider scheme (e.g., `"ftp"`, `"sftp"`).
+        scheme: String,
+        /// The profile id, verbatim.
+        id: String,
+    },
+    /// The read-only provider of a local ZIP archive.
+    Archive {
+        /// Canonical path of the backing archive, so two spellings of one
+        /// archive share one key.
+        path: PathBuf,
+    },
+}
+
+impl ProviderKey {
+    /// The key of the default provider of `provider_type`'s scheme.
+    pub fn default_provider(provider_type: ProviderType) -> Self {
+        Self::Default {
+            scheme: provider_type.scheme().to_owned(),
+        }
+    }
+
+    /// The key of the provider described by the profile `id`.
+    pub fn profile(
+        provider_type: ProviderType,
+        id: impl Into<String>,
+    ) -> Self {
+        Self::Profile {
+            scheme: provider_type.scheme().to_owned(),
+            id: id.into(),
+        }
+    }
+
+    /// The key of the archive provider for the ZIP file at `path`.
+    pub fn archive(path: impl AsRef<Path>) -> Self {
+        Self::Archive {
+            path: crate::zip::canonical_archive_path(path.as_ref()),
+        }
+    }
+
+    /// The scheme this key identifies a provider of.
+    pub fn scheme(&self) -> &str {
+        match self {
+            Self::Default { scheme } | Self::Profile { scheme, .. } => scheme,
+            Self::Archive { .. } => ProviderType::Zip.scheme(),
+        }
+    }
+
+    /// The profile id behind a profile key, `None` for the other keys.
+    pub fn profile_id(&self) -> Option<&str> {
+        match self {
+            Self::Profile { id, .. } => Some(id),
+            Self::Default { .. } | Self::Archive { .. } => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Credentials and resolution errors
 // ---------------------------------------------------------------------------
 
@@ -220,27 +298,31 @@ impl Provider {
         }
     }
 
+    /// Return the structured key naming the source this instance was
+    /// built from.
+    pub fn provider_key(&self) -> &ProviderKey {
+        match self {
+            Self::Local(p) => p.provider_key(),
+            Self::Ftp(p) => p.provider_key(),
+            Self::Sftp(p) => p.provider_key(),
+            Self::Zip(p) => p.provider_key(),
+        }
+    }
+
     /// Return the provider identifier that references this instance.
     ///
-    /// The label of the inner filesystem identifies the source the
-    /// provider was built from: providers resolved from a URL or a bare
-    /// path carry the scheme or the URL's lookup key (e.g.
-    /// `ftp:ftp.example.com:21`) as their label, while providers built
-    /// from a profile carry the profile id. A lookup key always contains
-    /// a `:` and a profile id never does, so labels equal to the bare
-    /// scheme or containing a `:` denote the default provider of their
-    /// scheme (profile `None`).
+    /// The identifier is derived from the instance's [`ProviderKey`],
+    /// which every construction site sets explicitly. The display label
+    /// is never parsed: label conventions (a lookup key such as
+    /// `ftp:ftp.example.com:21`, a zip label such as `zip:/data/a.zip`)
+    /// share their `:` separator with legal profile ids, so parsing a
+    /// label cannot tell a default endpoint from a profile (issue #153).
     pub fn provider_id(&self) -> ProviderId {
-        let provider_type = self.provider_type();
-        let scheme = provider_type.scheme();
-        let label = self.label();
-        let profile =
-            if label.is_empty() || label == scheme || label.contains(':') {
-                None
-            } else {
-                Some(label.to_owned())
-            };
-        ProviderId::new(scheme, profile)
+        let key = self.provider_key();
+        ProviderId::new(
+            key.scheme().to_owned(),
+            key.profile_id().map(str::to_owned),
+        )
     }
 
     /// Construct a provider that addresses the endpoint given by `url`.
@@ -258,7 +340,20 @@ impl Provider {
         url: &Url,
         creds: &Credentials,
     ) -> std::result::Result<Self, ProviderError> {
-        Self::build(url, creds, url.uses_tls_by_default(), url.lookup_key())
+        // A URL-resolved provider is a default endpoint: no profile is
+        // involved, whatever the scheme.
+        let key = provider_type_for_url(url)
+            .map(ProviderKey::default_provider)
+            .ok_or_else(|| ProviderError::Unimplemented {
+                scheme: url.scheme.clone(),
+            })?;
+        Self::build(
+            url,
+            creds,
+            url.uses_tls_by_default(),
+            key,
+            url.lookup_key(),
+        )
     }
 
     /// Resolve the provider that services `url`, following the full
@@ -311,13 +406,19 @@ impl Provider {
                 url,
                 &Credentials::default(),
                 false,
+                ProviderKey::default_provider(ProviderType::Local),
                 String::from(Url::LOCAL_SCHEME),
             ),
-            // The label of a zip provider names its archive, so no lookup
-            // key is needed here.
-            Url::ZIP_SCHEME => {
-                Self::build(url, &Credentials::default(), false, String::new())
-            }
+            // A zip provider keys by its archive (the label names the
+            // archive too), so nothing about this URL needs to be passed
+            // down beyond the archive path.
+            Url::ZIP_SCHEME => Self::build(
+                url,
+                &Credentials::default(),
+                false,
+                ProviderKey::archive(&url.path),
+                String::new(),
+            ),
             "ftp" | "ftps" => {
                 Self::resolve_ftp(url, store, profile_id, secrets, prompter)
             }
@@ -405,10 +506,20 @@ impl Provider {
             return Err(ProviderError::AuthRequired { endpoint });
         };
         let creds = Credentials::new(user, Some(secret));
-        let label = profile
-            .as_ref()
-            .map_or_else(|| url.lookup_key(), |p| p.id.clone());
-        Self::build(url, &creds, tls, label)
+        // The label names the credential source for display and cache
+        // naming, the key records it structurally: a profile id may
+        // contain `:`, so it must never be re-derived from the label.
+        let (label, key) = match &profile {
+            Some(p) => (
+                p.id.clone(),
+                ProviderKey::profile(ProviderType::Ftp, p.id.clone()),
+            ),
+            None => (
+                url.lookup_key(),
+                ProviderKey::default_provider(ProviderType::Ftp),
+            ),
+        };
+        Self::build(url, &creds, tls, key, label)
     }
 
     /// Resolve an SFTP URL: profile store first, then secrets, then prompt
@@ -490,11 +601,19 @@ impl Provider {
                 secret = prompter.prompt_secret(&endpoint);
             }
         }
-        let label = profile
-            .as_ref()
-            .map_or_else(|| url.lookup_key(), |p| p.id.clone());
-        Ok(Self::Sftp(SftpFs::new(
+        let (label, key) = match &profile {
+            Some(p) => (
+                p.id.clone(),
+                ProviderKey::profile(ProviderType::Sftp, p.id.clone()),
+            ),
+            None => (
+                url.lookup_key(),
+                ProviderKey::default_provider(ProviderType::Sftp),
+            ),
+        };
+        Ok(Self::Sftp(SftpFs::with_key(
             label,
+            key,
             Self::sftp_config_from_url(url, user.as_deref(), secret, key_file),
         )))
     }
@@ -571,20 +690,25 @@ impl Provider {
     }
 
     /// Construct a provider for `url` with the given credentials and TLS
-    /// flag; `label` identifies the provider instance.
+    /// flag; `key` identifies the provider instance structurally and
+    /// `label` names it for display and cache naming.
     fn build(
         url: &Url,
         creds: &Credentials,
         tls: bool,
+        key: ProviderKey,
         label: String,
     ) -> std::result::Result<Self, ProviderError> {
         match url.scheme.as_str() {
-            Url::LOCAL_SCHEME => Ok(Self::Local(LocalFs::new(label))),
+            Url::LOCAL_SCHEME => {
+                Ok(Self::Local(LocalFs::with_key(label, key)))
+            }
             "ftp" | "ftps" => {
                 let host = url.host.clone().unwrap_or_default();
                 let port = url.effective_port().unwrap_or(21);
-                Ok(Self::Ftp(FtpFs::new(
+                Ok(Self::Ftp(FtpFs::with_key(
                     label,
+                    key,
                     FtpConfig {
                         host,
                         port,
@@ -600,8 +724,9 @@ impl Provider {
                     },
                 )))
             }
-            "sftp" => Ok(Self::Sftp(SftpFs::new(
+            "sftp" => Ok(Self::Sftp(SftpFs::with_key(
                 label,
+                key,
                 Self::sftp_config_from_url(
                     url,
                     creds.user(),
@@ -611,9 +736,9 @@ impl Provider {
             ))),
             // The archive is a local file; opening it reads the central
             // directory eagerly. A zip endpoint *is* its archive, so the
-            // label names the archive rather than the generic lookup key
-            // (the bare `zip` scheme), which would alias the cache keys of
-            // every archive.
+            // provider keys and labels by the canonical archive path
+            // rather than by the generic lookup key (the bare `zip`
+            // scheme), which would alias the cache keys of every archive.
             Url::ZIP_SCHEME => Ok(Self::Zip(ZipFs::open(&url.path)?)),
             scheme => Err(ProviderError::Unimplemented {
                 scheme: scheme.to_owned(),
@@ -643,11 +768,15 @@ impl Provider {
         profile: &PlainProfile,
     ) -> std::result::Result<Self, ProviderError> {
         let label = profile.id.clone();
+        // A provider built from a profile keys by that profile, whatever
+        // the provider type: the id is recorded verbatim, never re-derived
+        // from the label (issue #153).
+        let key = ProviderKey::profile(profile.provider_type, &profile.id);
         match profile.provider_type {
             ProviderType::Local => {
                 // Local providers don't need a profile; the root_path
                 // setting can override the working directory.
-                Ok(Self::Local(LocalFs::new(label)))
+                Ok(Self::Local(LocalFs::with_key(label, key)))
             }
             ProviderType::Ftp => {
                 let host = profile
@@ -675,8 +804,9 @@ impl Provider {
                 let root_path =
                     profile.setting("root_path").map(PathBuf::from);
 
-                Ok(Self::Ftp(FtpFs::new(
+                Ok(Self::Ftp(FtpFs::with_key(
                     label,
+                    key,
                     FtpConfig {
                         host,
                         port,
@@ -705,8 +835,9 @@ impl Provider {
                 let root_path =
                     profile.setting("root_path").map(PathBuf::from);
 
-                Ok(Self::Sftp(SftpFs::new(
+                Ok(Self::Sftp(SftpFs::with_key(
                     label,
+                    key,
                     SftpConfig {
                         host,
                         port,
@@ -730,9 +861,10 @@ impl Provider {
                 let archive = profile.setting("archive").ok_or_else(|| {
                     ProfileError::NotFound(profile.id.clone())
                 })?;
-                let fs = ZipFs::with_label(label, archive).map_err(|e| {
-                    ProfileError::Io(std::io::Error::other(e.to_string()))
-                })?;
+                let fs =
+                    ZipFs::with_key(label, key, archive).map_err(|e| {
+                        ProfileError::Io(std::io::Error::other(e.to_string()))
+                    })?;
                 Ok(Self::Zip(fs))
             }
         }
@@ -747,6 +879,24 @@ impl std::fmt::Debug for Provider {
             Self::Sftp(_) => f.debug_tuple("Provider::Sftp").finish(),
             Self::Zip(_) => f.debug_tuple("Provider::Zip").finish(),
         }
+    }
+}
+
+/// Map a URL scheme to the provider type that would service it, `None`
+/// for schemes with no backend at all.
+///
+/// Used to derive the [`ProviderKey`] of a URL-resolved provider; the
+/// unimplemented schemes (S3, WebDAV) map to their types and are refused
+/// later by [`Provider::build`].
+fn provider_type_for_url(url: &Url) -> Option<ProviderType> {
+    match url.scheme.as_str() {
+        Url::LOCAL_SCHEME => Some(ProviderType::Local),
+        "ftp" | "ftps" => Some(ProviderType::Ftp),
+        "sftp" => Some(ProviderType::Sftp),
+        "s3" => Some(ProviderType::S3),
+        "webdav" | "webdavs" => Some(ProviderType::WebDav),
+        Url::ZIP_SCHEME => Some(ProviderType::Zip),
+        _ => None,
     }
 }
 
@@ -1361,6 +1511,53 @@ mod tests {
         assert_eq!(
             sftp.provider_id(),
             ProviderId::new("sftp", Some("test-sftp".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_profile_id_with_a_colon_is_still_recognised_as_a_profile() {
+        // Regression test for issue #153: a profile id containing a `:`
+        // (e.g. `work:ftp`) used to be misread as an endpoint lookup
+        // key, making the provider look like the default endpoint of
+        // its scheme.
+        let mut profile = secure_ftp_profile();
+        profile.id = "work:ftp".into();
+        let provider = Provider::from_profile(&profile).unwrap();
+        assert_eq!(provider.label(), "work:ftp");
+        assert_eq!(
+            provider.provider_id(),
+            ProviderId::new("ftp", Some("work:ftp".to_owned()))
+        );
+
+        let mut profile = sftp_profile();
+        profile.id = "home:22".into();
+        let provider = Provider::from_profile(&profile).unwrap();
+        assert_eq!(
+            provider.provider_id(),
+            ProviderId::new("sftp", Some("home:22".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_zip_provider_label_is_not_mistaken_for_a_profile_id() {
+        // Regression test for issue #153: the archive label of a
+        // URL-resolved zip provider (`zip:/path/a.zip`) contains a `:`
+        // but names no profile, while a zip profile keeps its id even
+        // when the id contains a `:`.
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = write_test_zip(dir.path());
+
+        let provider = Provider::Zip(ZipFs::open(&zip_path).unwrap());
+        let id = provider.provider_id();
+        assert_eq!(id.scheme, "zip");
+        assert_eq!(id.profile, None);
+
+        let mut profile = Profile::new("books:2024.zip", ProviderType::Zip);
+        profile.set_setting("archive".into(), zip_path.display().to_string());
+        let provider = Provider::from_profile(&profile).unwrap();
+        assert_eq!(
+            provider.provider_id(),
+            ProviderId::new("zip", Some("books:2024.zip".to_owned()))
         );
     }
 

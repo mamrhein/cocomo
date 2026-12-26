@@ -67,6 +67,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, UserPermissions},
+    provider::ProviderKey,
     url::Url,
 };
 
@@ -435,6 +436,8 @@ impl AsyncWrite for ZipFile {
 pub struct ZipFs {
     /// Human-readable label for this provider instance.
     label: String,
+    /// Structured identity of the source this instance was built from.
+    key: ProviderKey,
     /// Filesystem instance identifier (hash of the canonical archive path).
     fs_id: FileSystemId<u64>,
     /// Canonical absolute path of the backing archive.
@@ -477,7 +480,8 @@ impl ZipFs {
         Self::with_label(archive_label(path), path)
     }
 
-    /// Open the ZIP archive at `archive` with an explicit `label`.
+    /// Open the ZIP archive at `archive` with an explicit display
+    /// `label`, keyed by the canonical archive path.
     ///
     /// # Errors
     ///
@@ -485,6 +489,25 @@ impl ZipFs {
     /// directory cannot be read.
     pub fn with_label(
         label: impl Into<String>,
+        archive: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let path = archive.as_ref();
+        let key = ProviderKey::Archive {
+            path: canonical_archive_path(path),
+        };
+        Self::with_key(label, key, path)
+    }
+
+    /// Open the ZIP archive at `archive` with an explicit display
+    /// `label` and structural [`key`][ProviderKey].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError`] if the archive cannot be opened or its central
+    /// directory cannot be read.
+    pub fn with_key(
+        label: impl Into<String>,
+        key: ProviderKey,
         archive: impl AsRef<Path>,
     ) -> Result<Self> {
         let path = archive.as_ref();
@@ -508,6 +531,7 @@ impl ZipFs {
         canonical.hash(&mut hasher);
         Ok(Self {
             label: label.into(),
+            key,
             fs_id: FileSystemId::new(hasher.finish()),
             archive_path: canonical,
             archive: parking_lot::Mutex::new(zip),
@@ -522,6 +546,11 @@ impl ZipFs {
     /// Return the canonical path of the backing archive.
     pub fn archive_path(&self) -> &Path {
         &self.archive_path
+    }
+
+    /// Return the structured key naming the source of this instance.
+    pub fn provider_key(&self) -> &ProviderKey {
+        &self.key
     }
 
     /// Return the raw names of archive entries that were skipped at
