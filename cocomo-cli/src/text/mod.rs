@@ -23,7 +23,7 @@ use crate::{
     },
     dir::sanitize_name,
     error::{CliError, DiffResult},
-    resolver::{EndpointResolver, resolve_endpoint},
+    resolver::{EndpointPair, EndpointResolver, resolve_endpoint_pair},
 };
 
 // ---------------------------------------------------------------------------
@@ -110,18 +110,33 @@ async fn read_text<F: NodeFileSystem + ?Sized>(
         })
 }
 
+/// Borrow the two filesystem instances that service an endpoint pair.
+///
+/// Endpoints with equal resolved identities share one instance, so one
+/// connection services both sides — the same rule `dir compare` gets from
+/// [`resolve_endpoint_pair`].
+fn pair_sides<N>(pair: &EndpointPair<N>) -> (&N, &N) {
+    match pair {
+        EndpointPair::Shared(fs) => (&**fs, &**fs),
+        EndpointPair::Separate(left_fs, right_fs) => (&**left_fs, &**right_fs),
+    }
+}
+
 pub(super) async fn text_compare<R: EndpointResolver>(
     args: &TextCompareArgs,
     resolver: &R,
 ) -> Result<DiffResult, CliError> {
-    let (left_fs, left_path) =
-        resolve_endpoint(resolver, &args.left, args.profile.as_deref())?;
-    let (right_fs, right_path) =
-        resolve_endpoint(resolver, &args.right, args.profile.as_deref())?;
+    let (pair, left_path, right_path) = resolve_endpoint_pair(
+        resolver,
+        &args.left,
+        &args.right,
+        args.profile.as_deref(),
+    )?;
+    let (left_fs, right_fs) = pair_sides(&pair);
     let left_content =
-        read_text(&*left_fs, &left_path, &args.left, args.max_size).await?;
+        read_text(left_fs, &left_path, &args.left, args.max_size).await?;
     let right_content =
-        read_text(&*right_fs, &right_path, &args.right, args.max_size).await?;
+        read_text(right_fs, &right_path, &args.right, args.max_size).await?;
 
     let settings = build_text_settings(
         args.ignore_case,
@@ -179,14 +194,17 @@ pub(super) async fn text_diff<R: EndpointResolver>(
     args: &TextDiffArgs,
     resolver: &R,
 ) -> Result<DiffResult, CliError> {
-    let (left_fs, left_path) =
-        resolve_endpoint(resolver, &args.left, args.profile.as_deref())?;
-    let (right_fs, right_path) =
-        resolve_endpoint(resolver, &args.right, args.profile.as_deref())?;
+    let (pair, left_path, right_path) = resolve_endpoint_pair(
+        resolver,
+        &args.left,
+        &args.right,
+        args.profile.as_deref(),
+    )?;
+    let (left_fs, right_fs) = pair_sides(&pair);
     let left_content =
-        read_text(&*left_fs, &left_path, &args.left, args.max_size).await?;
+        read_text(left_fs, &left_path, &args.left, args.max_size).await?;
     let right_content =
-        read_text(&*right_fs, &right_path, &args.right, args.max_size).await?;
+        read_text(right_fs, &right_path, &args.right, args.max_size).await?;
 
     let settings = build_text_settings(
         args.ignore_case,
