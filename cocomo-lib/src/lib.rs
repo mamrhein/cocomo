@@ -98,6 +98,7 @@ pub mod workspace;
 pub mod zip;
 
 // Re-exports for convenience.
+pub use atomic::{FilePermissions, write_file_atomic};
 pub use compare::{
     CompareConfig, DirComparison, DirEntry, DirEntryStatus, EntryInfo,
     StatusColor, SummaryBucket, compare_content_pair_node,

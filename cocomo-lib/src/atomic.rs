@@ -39,7 +39,7 @@ use getrandom::{SysRng, rand_core::TryRng};
 
 /// The mode an atomically written file ends up with.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FilePermissions {
+pub enum FilePermissions {
     /// Keep the mode of the file being replaced, plus its ACLs and extended
     /// attributes; a brand-new file becomes owner-read/write only (0600).
     ///
@@ -259,6 +259,21 @@ pub(crate) fn write_atomic(
         return Err(e);
     }
     temp.commit()
+}
+
+/// Write `data` to `path` atomically, following `perms`.
+///
+/// The public entry point of the atomic write policy for frontends
+/// persisting whole user files (CLI reports, exported comparisons): the
+/// target is left untouched or replaced in full, a symlink at the
+/// destination is replaced rather than followed, and the mode of an
+/// existing target is preserved under [`FilePermissions::Preserve`].
+pub async fn write_file_atomic(
+    path: &Path,
+    data: &[u8],
+    perms: FilePermissions,
+) -> io::Result<()> {
+    write_atomic_async(path, data.to_vec(), perms).await
 }
 
 /// Async flavor of [`write_atomic`].

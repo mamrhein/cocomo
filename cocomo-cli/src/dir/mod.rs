@@ -24,7 +24,7 @@ use std::{
 };
 
 use cocomo_lib::{
-    CopyOptions, WritableFileSystem,
+    CopyOptions, FilePermissions, WritableFileSystem,
     compare::{
         CompareConfig, compare_directories_node, compare_directories_pair_node,
     },
@@ -35,6 +35,7 @@ use cocomo_lib::{
         sync_directories, sync_directories_pair,
     },
     transfer::FsPair,
+    write_file_atomic,
 };
 pub(crate) use display::{format_size, sanitize_name};
 use filter::ViewOptions;
@@ -124,15 +125,21 @@ pub(crate) async fn dir_compare<R: EndpointResolver>(
         print_summary(&summary, args.summary);
     }
 
-    // Write report file if requested.
+    // Write report file if requested. An atomic write keeps a previous
+    // report intact if the write fails and never follows a symlink planted
+    // at the destination (issue #154).
     if let Some(ref report_path) = args.report {
         let report_format: ReportFormat = args.report_format.clone().into();
         let report_config = build_report_config(args);
         let report =
             generate_report(&comparison, report_format, &report_config);
-        tokio::fs::write(report_path, &report)
-            .await
-            .map_err(|e| wrap(e, FsOperation::Write, report_path.clone()))?;
+        write_file_atomic(
+            report_path,
+            report.as_bytes(),
+            FilePermissions::Preserve,
+        )
+        .await
+        .map_err(|e| wrap(e, FsOperation::Write, report_path.clone()))?;
         println!("Report written to {}.", report_path.display());
     }
 
