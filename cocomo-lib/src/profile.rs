@@ -60,6 +60,7 @@ use thiserror::Error;
 use crate::{
     CompareConfig,
     atomic::{self, FilePermissions, create_private_dir},
+    config::config_dir,
     fs::CopyOptions,
     provider::{Provider, ProviderError},
 };
@@ -909,26 +910,10 @@ fn write_private_file(path: &Path, content: &str) -> io::Result<()> {
     atomic::write_atomic(path, content.as_bytes(), FilePermissions::Private)
 }
 
-/// Return the default profile store path.
-///
-/// On Unix-like systems this is `~/.config/cocomo/profiles.toml`.
-/// On Windows this is `%APPDATA%\\cocomo\\profiles.toml`.
+/// Return the default profile store path, `profiles.toml` inside
+/// [`config_dir`].
 pub fn default_store_path() -> PathBuf {
-    let config_dir = if cfg!(target_os = "windows") {
-        // On Windows, use %APPDATA%.cocomo.
-        env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("~/"))
-    } else {
-        // On Unix, use ~/.config.
-        dirs::config_dir().unwrap_or_else(|| {
-            env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".config"))
-                .unwrap_or_else(|_| PathBuf::from("~/"))
-        })
-    };
-
-    config_dir.join("cocomo").join("profiles.toml")
+    config_dir().join("profiles.toml")
 }
 
 /// Return the default config file path (`cocomo/config.toml` next to

@@ -28,7 +28,6 @@ bitflags = "2"
 chrono.workspace = true
 clap.workspace = true
 cocomo-lib.workspace = true
-dirs.workspace = true
 fs-err.workspace = true
 gpui = {
   package = "gpui-kit",

@@ -36,7 +36,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
     Endpoint, FsError, ProviderRef, Session, SessionConfig, SessionSettings,
-    SessionType, sanitize_session_file_name,
+    SessionType, default_session_dir, sanitize_session_file_name,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, Global, SharedString, Task,
@@ -2023,15 +2023,6 @@ impl GuiSessionManager {
 pub fn create_window_manager(cx: &mut App) -> Entity<GuiSessionManager> {
     let store = shared_store(cx);
     cx.new(|_| GuiSessionManager::new(store))
-}
-
-/// Return the default session directory path.
-fn default_session_dir() -> PathBuf {
-    if let Some(config_dir) = dirs::config_dir() {
-        config_dir.join("cocomo").join("sessions")
-    } else {
-        PathBuf::from(".cocomo/sessions")
-    }
 }
 
 /// Current wall-clock seconds since the Unix epoch, used to keep history

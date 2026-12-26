@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     atomic::{self, FilePermissions},
+    config::config_dir,
     error::{FsError, FsOperation},
     fs::{CopyOptions, NodeFileSystem},
     identity::NodeId,
@@ -362,15 +363,10 @@ impl SessionConfig {
 // Session-file location and listing
 // ---------------------------------------------------------------------------
 
-/// Return the default directory for saved session files.
-///
-/// Falls back to `~/.config/cocomo/sessions` when the platform reports no
-/// configuration directory.
+/// Return the default directory for saved session files, `sessions` inside
+/// [`config_dir`].
 pub fn default_session_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.config"))
-        .join("cocomo")
-        .join("sessions")
+    config_dir().join("sessions")
 }
 
 /// List the saved session files (`.toml`) in the default session directory.

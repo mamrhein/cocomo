@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+// Re-exported so callers that already reach for `workspace::config_dir`
+// keep working; the canonical home of the helper is `crate::config`.
+pub use crate::config::config_dir;
 use crate::{
     Result, SessionConfig,
     atomic::{self, FilePermissions},
@@ -80,16 +83,7 @@ impl WindowWorkspace {
     }
 }
 
-/// Directory holding the application's own state files.
-pub fn config_dir() -> PathBuf {
-    if let Some(config_dir) = dirs::config_dir() {
-        config_dir.join("cocomo")
-    } else {
-        PathBuf::from(".cocomo")
-    }
-}
-
-/// Path of the workspace file.
+/// Path of the workspace file, `workspace.json` inside [`config_dir`].
 pub fn workspace_path() -> PathBuf {
     config_dir().join("workspace.json")
 }
@@ -149,6 +143,45 @@ mod tests {
 
     use super::*;
     use crate::{ProviderRef, SessionSettings, SessionType};
+
+    /// Every default path the library derives for its own state must share
+    /// one base directory and never contain a literal `~` component, which
+    /// `PathBuf::join` would not expand but treat as a directory named `~`.
+    fn assert_default_paths_share_one_base() {
+        let paths = [
+            crate::profile::default_store_path(),
+            workspace_path(),
+            crate::session::default_session_dir(),
+        ];
+        let base = config_dir();
+        for path in &paths {
+            assert!(
+                path.starts_with(&base),
+                "{} (base {}) does not derive from the shared config dir",
+                path.display(),
+                base.display(),
+            );
+            assert!(
+                !path.components().any(|c| c.as_os_str() == "~"),
+                "{} contains a literal `~` component",
+                path.display(),
+            );
+        }
+    }
+
+    #[test]
+    fn default_paths_share_the_platform_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().display().to_string();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(base.as_str())),
+                ("XDG_CONFIG_HOME", Some(base.as_str())),
+                ("APPDATA", Some(base.as_str())),
+            ],
+            assert_default_paths_share_one_base,
+        );
+    }
 
     fn config_named(name: &str) -> SessionConfig {
         SessionConfig {
