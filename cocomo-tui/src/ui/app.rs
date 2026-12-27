@@ -41,6 +41,7 @@ use super::{
     session_info::SessionInfoModal,
     settings_modal::SettingsModal,
     snapshot_browser::SnapshotBrowser,
+    snapshot_diff::SnapshotDiffModal,
     sync_confirm::SyncConfirmModal,
     tab_bar::TabBar,
     text_confirm::TextConfirmModal,
@@ -534,11 +535,6 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // message (see `error_dialog_size`).
     let (error_width, error_height) =
         error_dialog_size(error_message.as_ref(), cols);
-    // Snapshot info alert text (cloned for the same reason); sized with the
-    // same helper as the error alert.
-    let snapshot_info = app.snapshot_info.clone();
-    let (snapshot_info_width, snapshot_info_height) =
-        error_dialog_size(snapshot_info.as_ref(), cols);
     let show_shortcuts = app.show_shortcuts;
     let quit_armed = app.quit_armed;
 
@@ -628,22 +624,13 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // open at a time).
             FilterPanel()
             SessionBrowser()
-            // Snapshot browser (issue #170) and its info alert, both
-            // driven by app-level slots so they also work on the welcome
-            // screen. The alert stacks over the browser, which the
-            // browser closes itself on selection.
+            // Snapshot browser (issue #170) and the snapshot diff modal
+            // (issue #171), both driven by app-level slots so they also
+            // work on the welcome screen. The browser closes itself on
+            // selection; the diff modal opens once the comparison task
+            // lands its result.
             SnapshotBrowser()
-            AlertModal(
-                open: snapshot_info.is_some(),
-                width: Constraint::Length(snapshot_info_width),
-                height: Constraint::Length(snapshot_info_height),
-                title: Line::from(" Snapshot "),
-                message: snapshot_info.unwrap_or_default(),
-                close_hint: Line::from("Enter / Esc").centered(),
-                on_close: move |_: ()| {
-                    controller::close_snapshot_info();
-                },
-            )
+            SnapshotDiffModal()
             SettingsModal()
             ReportModal()
             ExportPatchModal()
@@ -1478,7 +1465,7 @@ mod render_tests {
         assert!(newer_row.contains("11111111"), "{newer_row}");
         assert!(newer_row.contains('\u{25b8}'), "{newer_row}");
         assert!(newer_row.contains("file \u{b7} 7 items"), "{newer_row}");
-        assert!(screen.contains("Enter info"), "{screen}");
+        assert!(screen.contains("Enter compare"), "{screen}");
         assert!(screen.contains("Esc cancel"), "{screen}");
     }
 
@@ -1494,17 +1481,72 @@ mod render_tests {
     }
 
     #[test]
-    fn snapshot_info_alert_shows_the_summary() {
+    fn snapshot_diff_modal_shows_the_change_rows_and_summary() {
+        use cocomo_lib::SnapshotEntryStatus;
+
+        use crate::snapshot_model::{
+            SnapshotDiff, SnapshotDiffCounts, SnapshotDiffRow,
+            SnapshotDiffView,
+        };
         let mut app = AppState::new();
-        app.snapshot_info = Some(snapshot_listing("/srv/data").info_text());
+        app.snapshot_diff = Some(SnapshotDiffView::new(
+            snapshot_listing("/srv/data"),
+            SnapshotDiff {
+                rows: vec![
+                    SnapshotDiffRow {
+                        status: SnapshotEntryStatus::Modified,
+                        path: "notes.txt".into(),
+                        snapshot_size: Some(1024),
+                        live_size: Some(2048),
+                    },
+                    SnapshotDiffRow {
+                        status: SnapshotEntryStatus::Deleted,
+                        path: "gone.txt".into(),
+                        snapshot_size: Some(7),
+                        live_size: None,
+                    },
+                ],
+                counts: SnapshotDiffCounts {
+                    modified: 1,
+                    deleted: 1,
+                    unchanged: 5,
+                    ..Default::default()
+                },
+            },
+        ));
         let screen = render(app);
-        assert!(screen.contains("Snapshot"), "{screen}");
+        assert!(screen.contains("Snapshot Comparison"), "{screen}");
+        // The header names the compared snapshot's provider and root.
+        assert!(screen.contains("file:/srv/data"), "{screen}");
+        assert!(screen.contains("notes.txt"), "{screen}");
+        assert!(screen.contains("modified"), "{screen}");
+        assert!(screen.contains("deleted"), "{screen}");
+        // A deleted entry shows an em-dash-style placeholder on the live
+        // side; the sizes render human-readable.
+        assert!(screen.contains("1.0K"), "{screen}");
+        assert!(screen.contains("2.0K"), "{screen}");
+        // The footer summarizes the classes; the first row is selected.
         assert!(
-            screen.contains("11111111-2222-4333-8444-555555555555"),
+            screen.contains("1 modified \u{b7} 1 deleted \u{b7} 5 unchanged"),
             "{screen}"
         );
-        assert!(screen.contains("/srv/data"), "{screen}");
-        assert!(screen.contains("before-deploy"), "{screen}");
+        assert!(screen.contains("Esc close"), "{screen}");
+    }
+
+    #[test]
+    fn snapshot_diff_modal_placeholders_without_changes() {
+        use crate::snapshot_model::{SnapshotDiff, SnapshotDiffView};
+        let mut app = AppState::new();
+        app.snapshot_diff = Some(SnapshotDiffView::new(
+            snapshot_listing("/srv/data"),
+            SnapshotDiff::default(),
+        ));
+        let screen = render(app);
+        assert!(
+            screen.contains("The snapshot matches the live tree."),
+            "{screen}"
+        );
+        assert!(screen.contains("No changes."), "{screen}");
     }
 
     #[test]

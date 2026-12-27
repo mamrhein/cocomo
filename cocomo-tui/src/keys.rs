@@ -99,6 +99,10 @@ pub enum KeyScope {
     /// The snapshot browser modal is open. `j`/`k`/`Enter` are owned by
     /// its `OptionList` child and deliberately not listed.
     SnapshotBrowser,
+    /// A snapshot comparison result is displayed full-screen. This scope
+    /// owns `Esc`/`q` (close) and the row and page moves over the change
+    /// rows (`j`/`k`, the arrows, `Home`/`End`, `PageUp`/`PageDown`).
+    SnapshotDiff,
     /// The new-comparison prompt is open. `Tab` switches the focused
     /// buffer; the editing keys belong to the focused `Input` and are
     /// deliberately not listed.
@@ -181,6 +185,10 @@ pub enum Cmd {
     NextRow,
     /// Move the selection one row up.
     PrevRow,
+    /// Move the selection one page down (modal row lists).
+    NextPage,
+    /// Move the selection one page up (modal row lists).
+    PrevPage,
     /// Select the first row.
     FirstRow,
     /// Select the last row.
@@ -911,6 +919,78 @@ const KEYMAP: &[KeyBinding] = &[
         modifiers: NONE,
         scope: KeyScope::SnapshotBrowser,
         cmd: Cmd::PanelClose,
+        help: None,
+    },
+    // -- Snapshot diff modal (owned by `dispatch_snapshot_diff_key`:
+    //    close, plus the row and page moves over the change rows). --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('q'),
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('j'),
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Down,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('k'),
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Up,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Home,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::FirstRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::End,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::LastRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::PageDown,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::NextPage,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::PageUp,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PrevPage,
         help: None,
     },
     // -- New-comparison prompt (its own input layer; the focused `Input`
@@ -1837,7 +1917,9 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         | Cmd::ToggleFollowLinks
         | Cmd::ToggleCopyPreserveLinks
         | Cmd::ToggleCopyPreserveMode
-        | Cmd::ToggleCopyPreserveTimestamps => SessionAction::None,
+        | Cmd::ToggleCopyPreserveTimestamps
+        | Cmd::NextPage
+        | Cmd::PrevPage => SessionAction::None,
     }
 }
 

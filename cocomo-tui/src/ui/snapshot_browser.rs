@@ -10,11 +10,11 @@
 //! Snapshot browser modal: the `b` entry point for captured snapshots.
 //!
 //! The modal lists the `.snap` files in the default snapshot directory in
-//! an [`OptionList`], newest first; `Enter` shows an info alert for the
-//! highlighted snapshot (issue #170), and `Esc` closes the browser. The
-//! list is filled asynchronously by the `OpenSnapshotBrowser` action
-//! dispatched on open, so the modal shows a placeholder until the listing
-//! arrives.
+//! an [`OptionList`], newest first; `Enter` starts a comparison of the
+//! highlighted snapshot against its live tree (issue #171), and `Esc`
+//! closes the browser. The list is filled asynchronously by the
+//! `OpenSnapshotBrowser` action dispatched on open, so the modal shows a
+//! placeholder until the listing arrives.
 //!
 //! Like [`super::session_browser`] the browser is not a session mode: its
 //! open state and list live in
@@ -40,7 +40,7 @@ use super::{
     theme::CocomoTheme,
 };
 use crate::{
-    controller::{dispatch_snapshot_browser_key, show_snapshot_info},
+    controller::{compare_snapshot, dispatch_snapshot_browser_key},
     snapshot_model::SnapshotListing,
     state::APP_STATE,
 };
@@ -117,7 +117,7 @@ pub(super) fn SnapshotBrowser(
                     .centered(),
                 bottom_title: hint_line(&[
                     ("j/k", "select"),
-                    ("Enter", "info"),
+                    ("Enter", "compare"),
                     ("Esc", "cancel"),
                 ])
                 .style(theme.dim)
@@ -127,7 +127,7 @@ pub(super) fn SnapshotBrowser(
                 OptionList<SnapshotListing>(
                     items: items,
                     on_select: Handler::from(move |listing| {
-                        show_snapshot_info(listing);
+                        compare_snapshot(listing);
                     }),
                     default_index: Some(0),
                     empty_message: Line::from(

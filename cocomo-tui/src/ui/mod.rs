@@ -69,6 +69,7 @@ mod session_info;
 mod session_table;
 mod settings_modal;
 mod snapshot_browser;
+mod snapshot_diff;
 mod summary;
 mod sync_confirm;
 mod tab_bar;

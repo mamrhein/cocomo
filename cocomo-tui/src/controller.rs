@@ -51,7 +51,9 @@ use crate::{
     keys::{self, Cmd, dialog_choice, handle_session_key, navigate},
     menu::{self, MenuEntry, MenuState},
     session_store::session_to_config,
-    snapshot_model::{SnapshotListing, sort_listings},
+    snapshot_model::{
+        SnapshotDiffView, SnapshotListing, classify_entries, sort_listings,
+    },
     state::{
         APP_STATE, AppState, DirView, NamePattern, NewSessionDraft,
         NewSessionFocus, SessionAction, SessionContent, SessionMode,
@@ -1404,16 +1406,45 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 "Listing snapshots",
             );
         }
-        SessionAction::ShowSnapshotInfo { path } => {
+        SessionAction::CompareSnapshot { path } => {
+            // Re-capture the provider and root recorded in the snapshot
+            // (not the active session's endpoints: the browser works on
+            // the welcome screen too), then classify the old entries
+            // against the fresh ones on the UI thread.
             spawn_task(
                 |_| Some(()),
                 move |_| async move {
                     let snapshot = Snapshot::load_from_file(&path).await?;
-                    Ok(SnapshotListing::new(path, &snapshot).info_text())
+                    // Remote refs resolve without prompting: the UI owns
+                    // the terminal, so credentials must come from a
+                    // profile, the environment, or the keychain.
+                    let endpoint = resolve_endpoint_ref(
+                        snapshot.provider_id.scheme.as_str(),
+                        snapshot.provider_id.profile.as_deref(),
+                        snapshot.path.clone(),
+                        &NullPrompter,
+                    )?;
+                    let live = capture_snapshot_node(
+                        endpoint.fs(),
+                        snapshot_provider_id(&endpoint),
+                        &snapshot.path,
+                    )
+                    .await?;
+                    let listing = SnapshotListing::new(path, &snapshot);
+                    let diff =
+                        classify_entries(&snapshot.entries, &live.entries);
+                    Ok(SnapshotDiffView::new(listing, diff))
                 },
-                |app, info| app.snapshot_info = Some(info),
-                "Snapshot load failed",
-                "Loading snapshot",
+                |app, view| {
+                    // A second comparison never lands on top of a
+                    // result: the browser closes when this task starts,
+                    // but a stale task finishing late is dropped.
+                    if app.snapshot_diff.is_none() {
+                        app.snapshot_diff = Some(view);
+                    }
+                },
+                "Snapshot comparison failed",
+                "Comparing snapshot",
             );
         }
         SessionAction::Transfer { items } => {
@@ -1906,6 +1937,57 @@ pub(crate) fn dispatch_snapshot_browser_key(key: KeyEvent) -> bool {
     }
 }
 
+/// Handle a key press for the open snapshot diff modal.
+///
+/// App-level, like [`dispatch_snapshot_browser_key`]: it works without an
+/// active session and claims only the keys of
+/// [`keys::KeyScope::SnapshotDiff`] — close (`Esc`/`q`) and the row and
+/// page moves over the change rows.
+pub(crate) fn dispatch_snapshot_diff_key(key: KeyEvent) -> bool {
+    if APP_STATE.state().read().snapshot_diff.is_none() {
+        return false;
+    }
+    let Some(cmd) = keys::lookup(keys::KeyScope::SnapshotDiff, key) else {
+        return false;
+    };
+    // The mutation helpers take the lock themselves, so the lookup above
+    // must not hold a guard while they run.
+    match cmd {
+        Cmd::PanelClose => close_snapshot_diff(),
+        Cmd::NextRow => move_snapshot_diff_selection(1),
+        Cmd::PrevRow => move_snapshot_diff_selection(-1),
+        Cmd::NextPage => move_snapshot_diff_page(true),
+        Cmd::PrevPage => move_snapshot_diff_page(false),
+        Cmd::FirstRow => move_snapshot_diff_edge(false),
+        Cmd::LastRow => move_snapshot_diff_edge(true),
+        _ => return false,
+    }
+    true
+}
+
+/// Page the snapshot diff modal's selection (`forward`) by a fixed step.
+fn move_snapshot_diff_page(forward: bool) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        view.move_page(forward);
+    }
+}
+
+/// Jump the snapshot diff modal's selection to the last row (`last`) or
+/// the first.
+fn move_snapshot_diff_edge(last: bool) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        if last {
+            view.select_last();
+        } else {
+            view.select_first();
+        }
+    }
+}
+
 /// Handle a key press on the welcome screen.
 ///
 /// The welcome screen owns only `n` (open the new-comparison prompt); any
@@ -2282,13 +2364,13 @@ pub(crate) fn load_saved_session(name: String) {
     process_session_action(SessionAction::LoadSession { path });
 }
 
-/// Show the info alert for the snapshot `listing` and close the browser.
+/// Start a comparison of the snapshot `listing` against its live tree
+/// and close the browser.
 ///
-/// Dispatched by the snapshot browser's `Select` on `Enter` (issue #170).
-/// Phase 3 upgrades this entry point to start a comparison against the
-/// snapshot; until then the alert is the whole interaction, so the
-/// browser closes to give the alert its focus.
-pub(crate) fn show_snapshot_info(listing: SnapshotListing) {
+/// Dispatched by the snapshot browser's `Select` on `Enter` (issue #171):
+/// the browser closes so the modal — and later the busy indicator — own
+/// the screen while the live capture runs.
+pub(crate) fn compare_snapshot(listing: SnapshotListing) {
     {
         let state = APP_STATE.state();
         let mut app = state.write();
@@ -2297,14 +2379,38 @@ pub(crate) fn show_snapshot_info(listing: SnapshotListing) {
         }
         app.snapshot_browser = None;
     }
-    process_session_action(SessionAction::ShowSnapshotInfo {
+    process_session_action(SessionAction::CompareSnapshot {
         path: listing.path,
     });
 }
 
-/// Close the snapshot info alert.
-pub(crate) fn close_snapshot_info() {
-    APP_STATE.state().write().snapshot_info = None;
+/// Close the snapshot diff modal.
+pub(crate) fn close_snapshot_diff() {
+    APP_STATE.state().write().snapshot_diff = None;
+}
+
+/// Move the snapshot diff modal's selection by `delta` rows, clamped.
+pub(crate) fn move_snapshot_diff_selection(delta: isize) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        view.move_selection(delta);
+    }
+}
+
+/// Select the given change row in the snapshot diff modal, clamped.
+///
+/// Dispatched by the diff modal's table on a mouse click; clicking the
+/// already-selected row moves nothing.
+pub(crate) fn select_snapshot_diff_row(index: usize) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        let count = view.row_count();
+        if count > 0 {
+            view.selected = index.min(count - 1);
+        }
+    }
 }
 
 /// Toggle or cycle the settings modal entry `item`.
@@ -4401,12 +4507,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn show_snapshot_info_closes_the_browser_and_loads() {
+    async fn compare_snapshot_closes_the_browser_and_reports_failures() {
         use crate::snapshot_model::SnapshotListing;
         let mut app = AppState::new();
         app.snapshot_browser = Some(Vec::new());
         APP_STATE.set(app);
-        show_snapshot_info(SnapshotListing {
+        compare_snapshot(SnapshotListing {
             path: "/snaps/missing.snap".into(),
             id: "11111111-2222-4333-8444-555555555555".into(),
             created_at: chrono::Local::now(),
@@ -4415,26 +4521,99 @@ mod tests {
             labels: Vec::new(),
             entry_count: 0,
         });
-        // The browser closes right away; the info task loads the file in
-        // the background (a missing file surfaces as an error, not the
-        // info alert).
+        // The browser closes right away; the comparison task loads the
+        // file in the background.
         assert_eq!(APP_STATE.state().read().snapshot_browser, None);
         // The load of the missing file fails; its error must not be
-        // mistaken for the info alert.
+        // mistaken for a comparison result.
         wait_for_tasks().await;
         let state = APP_STATE.state();
         let app = state.read();
-        assert_eq!(app.snapshot_info, None);
+        assert!(app.snapshot_diff.is_none());
         assert!(app.error_message.is_some());
     }
 
     #[test]
-    fn close_snapshot_info_clears_the_alert() {
+    fn close_snapshot_diff_clears_the_view() {
         let mut app = AppState::new();
-        app.snapshot_info = Some("Snapshot: x".into());
+        app.snapshot_diff = Some(diff_view(3));
         APP_STATE.set(app);
-        close_snapshot_info();
-        assert_eq!(APP_STATE.state().read().snapshot_info, None);
+        close_snapshot_diff();
+        assert!(APP_STATE.state().read().snapshot_diff.is_none());
+    }
+
+    #[test]
+    fn dispatch_snapshot_diff_key_navigates_and_closes() {
+        let mut app = AppState::new();
+        app.snapshot_diff = Some(diff_view(15));
+        APP_STATE.set(app);
+        // Unbound keys fall through to whatever is behind the modal.
+        assert!(!dispatch_snapshot_diff_key(browser_key(KeyCode::Char('x'))));
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Char('j'))));
+        assert_eq!(selected_diff_row(), 1);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Down)));
+        assert_eq!(selected_diff_row(), 2);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Char('k'))));
+        assert_eq!(selected_diff_row(), 1);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::PageDown)));
+        assert_eq!(
+            selected_diff_row(),
+            1 + crate::snapshot_model::DIFF_PAGE_STEP
+        );
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::PageUp)));
+        assert_eq!(selected_diff_row(), 1);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::End)));
+        assert_eq!(selected_diff_row(), 14);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Home)));
+        assert_eq!(selected_diff_row(), 0);
+        // `Esc` closes the modal; afterwards no key is claimed.
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Esc)));
+        assert!(APP_STATE.state().read().snapshot_diff.is_none());
+        assert!(!dispatch_snapshot_diff_key(browser_key(KeyCode::Char('j'))));
+    }
+
+    /// A diff view with `rows` added-entry change rows for key tests.
+    fn diff_view(rows: usize) -> crate::snapshot_model::SnapshotDiffView {
+        use cocomo_lib::SnapshotEntryStatus;
+
+        use crate::snapshot_model::{
+            SnapshotDiff, SnapshotDiffRow, SnapshotDiffView, SnapshotListing,
+        };
+        SnapshotDiffView::new(
+            SnapshotListing {
+                path: "/snaps/example.snap".into(),
+                id: "11111111-2222-4333-8444-555555555555".into(),
+                created_at: chrono::Local::now(),
+                provider: "file".into(),
+                root: "/srv/data".into(),
+                labels: Vec::new(),
+                entry_count: rows,
+            },
+            SnapshotDiff {
+                rows: (0..rows)
+                    .map(|i| SnapshotDiffRow {
+                        status: SnapshotEntryStatus::Added,
+                        path: format!("{i}.txt"),
+                        snapshot_size: None,
+                        live_size: Some(i as u64),
+                    })
+                    .collect(),
+                counts: crate::snapshot_model::SnapshotDiffCounts {
+                    added: rows,
+                    ..Default::default()
+                },
+            },
+        )
+    }
+
+    fn selected_diff_row() -> usize {
+        APP_STATE
+            .state()
+            .read()
+            .snapshot_diff
+            .as_ref()
+            .unwrap()
+            .selected
     }
 
     /// A press with no modifiers, for the save-name prompt's layer.

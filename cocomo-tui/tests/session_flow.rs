@@ -386,6 +386,35 @@ fn snapshots_menu_item_shows_only_in_the_dir_view() {
 }
 
 #[test]
+fn the_snapshot_diff_scope_owns_its_navigation_keys() {
+    // The read-only diff modal (issue #171) owns its navigation through
+    // the keymap: close, row moves, jumps, and page moves.
+    for code in [KeyCode::Esc, KeyCode::Char('q')] {
+        assert_eq!(
+            lookup(KeyScope::SnapshotDiff, key(code)),
+            Some(Cmd::PanelClose),
+        );
+    }
+    for (code, cmd) in [
+        (KeyCode::Char('j'), Cmd::NextRow),
+        (KeyCode::Down, Cmd::NextRow),
+        (KeyCode::Char('k'), Cmd::PrevRow),
+        (KeyCode::Up, Cmd::PrevRow),
+        (KeyCode::Home, Cmd::FirstRow),
+        (KeyCode::End, Cmd::LastRow),
+        (KeyCode::PageDown, Cmd::NextPage),
+        (KeyCode::PageUp, Cmd::PrevPage),
+    ] {
+        assert_eq!(
+            lookup(KeyScope::SnapshotDiff, key(code)),
+            Some(cmd),
+        );
+    }
+    // Unclaimed keys fall through (the layer swallows them).
+    assert_eq!(lookup(KeyScope::SnapshotDiff, key(KeyCode::Char('x'))), None);
+}
+
+#[test]
 fn save_key_presets_the_tab_title_as_session_name() {
     // Regression for issue #2 (defect 2): pressing `s` on a session entered
     // the save-name prompt with an empty buffer in both the dir and the

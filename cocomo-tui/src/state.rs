@@ -912,9 +912,10 @@ pub enum SessionAction {
     /// Open the app-level snapshot browser and list snapshot files
     /// (issue #170).
     OpenSnapshotBrowser,
-    /// Show a summary of the snapshot the browser selected. Phase 3 will
-    /// upgrade this entry point to start a comparison against it.
-    ShowSnapshotInfo { path: PathBuf },
+    /// Compare the live tree of the snapshot the browser selected against
+    /// it (issue #171): the controller re-captures the snapshot's provider
+    /// and root, classifies the entries, and opens the diff modal.
+    CompareSnapshot { path: PathBuf },
     /// Execute the transfers the dialog confirmed on the selected entry,
     /// then re-run the comparison so the view reflects the change.
     Transfer { items: Vec<TransferItem> },
@@ -2185,12 +2186,14 @@ pub struct AppState {
     /// in a session mode) so it works on the welcome screen, where no
     /// session could carry it.
     pub snapshot_browser: Option<Vec<crate::snapshot_model::SnapshotListing>>,
-    /// The snapshot info alert, shown when the browser selects a snapshot.
+    /// The open snapshot diff modal (issue #171).
     ///
-    /// `None` means no alert is open; `Some` holds the summary text of the
-    /// selected snapshot (issue #170). Phase 3 replaces this alert with
-    /// starting a comparison against the snapshot.
-    pub snapshot_info: Option<String>,
+    /// `None` means no comparison result is displayed; `Some` holds the
+    /// [`SnapshotDiffView`] the modal renders: the compared snapshot's
+    /// listing, the classification result, and the row selection. Like
+    /// [`AppState::snapshot_browser`] it lives at app level so a
+    /// comparison result survives closing the last tab.
+    pub snapshot_diff: Option<crate::snapshot_model::SnapshotDiffView>,
     /// The open new-comparison prompt.
     ///
     /// `None` means the prompt is closed; `Some` holds the two endpoint
@@ -2272,7 +2275,7 @@ impl AppState {
             menu: None,
             session_browser: None,
             snapshot_browser: None,
-            snapshot_info: None,
+            snapshot_diff: None,
             new_session: None,
             show_help: false,
             show_shortcuts: false,
