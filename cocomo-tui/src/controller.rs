@@ -351,9 +351,11 @@ fn resolve_endpoint_ref(
 /// Create a session from a saved config.
 ///
 /// Text-compare configs open as text sessions with their saved rule
-/// toggles; dir-compare configs restore their comparison, display filters
-/// and name filter. Any other session type is GUI-only and reported as
-/// unsupported instead of silently opening the wrong kind of session.
+/// toggles; `TextPatch` configs (issue #94) reuse the same text-compare
+/// view, since the patch commands live in the text session's menu.
+/// Dir-compare configs restore their comparison, display filters and name
+/// filter. Any other session type is GUI-only and reported as unsupported
+/// instead of silently opening the wrong kind of session.
 async fn create_session_from_config(
     config: &SessionConfig,
 ) -> Result<SessionView> {
@@ -376,7 +378,7 @@ async fn create_session_from_config(
     )?;
 
     match config.session_type {
-        LibSessionType::TextCompare => {
+        LibSessionType::TextCompare | LibSessionType::TextPatch => {
             let rules = TextRules::from_settings(&config.settings);
             open_text_session(left, right, rules).await
         }
@@ -3392,6 +3394,24 @@ mod tests {
         // files differ only in whitespace, so there are no differences.
         assert!(text.source.rules.ignore_whitespace);
         assert!(text.text_diff.as_ref().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_session_from_config_opens_text_patch_as_text() {
+        // A saved `TextPatch` config reuses the text-compare view, so the
+        // patch commands are reachable from the session's menu (issue #94).
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        fs_err::write(&left, "alpha\n").unwrap();
+        fs_err::write(&right, "beta\n").unwrap();
+
+        let mut config = text_config(&left, &right);
+        config.session_type = LibSessionType::TextPatch;
+        let session = create_session_from_config(&config).await.unwrap();
+        assert!(session.content.is_text());
+        let text = session.text().unwrap();
+        assert!(!text.text_diff.as_ref().unwrap().is_empty());
     }
 
     #[tokio::test]
