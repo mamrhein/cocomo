@@ -26,49 +26,71 @@ use cocomo_lib::{
     SessionConfig, SessionSettings, SessionType as LibSessionType,
 };
 
-use crate::state::{SessionContent, SessionView};
+use crate::state::{FilterDef, SessionContent, SessionView, file_type_name};
 
 /// Convert a comparison session to a serializable config.
 ///
 /// Folder sessions map to `DirCompare` with their comparison and display
-/// settings; text sessions map to `TextCompare` with their rule toggles
-/// (see [`crate::state::TextRules`]).
+/// settings — including the full session filter in the GUI-compatible
+/// `name_filter`/`filter_rules` fields plus the typed criteria —; text
+/// sessions map to `TextCompare` with their rule toggles (see
+/// [`crate::state::TextRules`]).
 pub(crate) fn session_to_config(session: &SessionView) -> SessionConfig {
     let (session_type, settings) = match &session.content {
-        SessionContent::Dir(dir) => (
-            LibSessionType::DirCompare,
-            SessionSettings {
-                compare_files: dir.compare_content,
-                compare_structure: true,
-                name_filter: session
-                    .ui
-                    .name_filter
-                    .as_ref()
-                    .map(|f| vec![f.pattern.clone()])
-                    .unwrap_or_default(),
-                ignore_whitespace: false,
-                skip_blank_lines: false,
-                skip_comments: false,
-                show_hidden: dir.display.show_hidden,
-                // The per-session copy overrides; `None` fields are
-                // omitted from the TOML so the session keeps following the
-                // global copy defaults.
-                copy_preserve_links: dir.copy_preserve_links,
-                copy_preserve_mode: dir.copy_preserve_mode,
-                copy_preserve_timestamps: dir.copy_preserve_timestamps,
-                // Same for the follow-links override.
-                follow_links: dir.follow_links,
-                // The shown status bits by name, so the TOML stays
-                // human-readable like the old coarse booleans.
-                show_statuses: dir
-                    .display
-                    .show_statuses
-                    .iter()
-                    .map(|bit| bit.bit_name().to_string())
-                    .collect(),
-                ..SessionSettings::default()
-            },
-        ),
+        SessionContent::Dir(dir) => {
+            let empty = FilterDef::default();
+            let def = session
+                .ui
+                .name_filter
+                .as_ref()
+                .map(|f| &f.def)
+                .unwrap_or(&empty);
+            (
+                LibSessionType::DirCompare,
+                SessionSettings {
+                    compare_files: dir.compare_content,
+                    compare_structure: true,
+                    // The quick pattern is the newest (and only) history
+                    // entry the GUI reads back with `last()`; the rule
+                    // tokens go to `filter_rules`, one per entry.
+                    name_filter: if def.pattern.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![def.pattern.clone()]
+                    },
+                    filter_rules: def.rules.clone(),
+                    file_type: file_type_name(def.file_type).to_string(),
+                    ignore_system: def.ignore_system,
+                    size_min: def.size_min,
+                    size_max: def.size_max,
+                    // Dates persist as RFC 3339 strings, like the GUI's
+                    // own settings round trip.
+                    date_after: def.date_after.map(|ts| ts.to_rfc3339()),
+                    date_before: def.date_before.map(|ts| ts.to_rfc3339()),
+                    ignore_whitespace: false,
+                    skip_blank_lines: false,
+                    skip_comments: false,
+                    show_hidden: dir.display.show_hidden,
+                    // The per-session copy overrides; `None` fields are
+                    // omitted from the TOML so the session keeps following
+                    // the global copy defaults.
+                    copy_preserve_links: dir.copy_preserve_links,
+                    copy_preserve_mode: dir.copy_preserve_mode,
+                    copy_preserve_timestamps: dir.copy_preserve_timestamps,
+                    // Same for the follow-links override.
+                    follow_links: dir.follow_links,
+                    // The shown status bits by name, so the TOML stays
+                    // human-readable like the old coarse booleans.
+                    show_statuses: dir
+                        .display
+                        .show_statuses
+                        .iter()
+                        .map(|bit| bit.bit_name().to_string())
+                        .collect(),
+                    ..SessionSettings::default()
+                },
+            )
+        }
         SessionContent::Text(text) => (
             LibSessionType::TextCompare,
             SessionSettings {
@@ -92,7 +114,10 @@ pub(crate) fn session_to_config(session: &SessionView) -> SessionConfig {
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::{Endpoint, Grammar, compare_texts};
+    use chrono::{DateTime, Utc};
+    use cocomo_lib::{
+        Endpoint, Grammar, compare_texts, filter::FileTypeFilter,
+    };
 
     use super::*;
     use crate::state::{TextRules, TextSource};
@@ -195,5 +220,64 @@ mod tests {
             TextRules::from_settings(&loaded.settings),
             TextRules::default()
         );
+    }
+
+    #[test]
+    fn dir_filter_round_trips_through_settings() {
+        // Persistence and GUI compatibility: the filter's tokens land in
+        // the `name_filter`/`filter_rules` fields the GUI reads (quick
+        // pattern as the newest history entry, one rule token per entry)
+        // and the typed criteria in canonical form, so `from_settings`
+        // reads back the identical criteria through the shared TOML.
+        let def = FilterDef {
+            pattern: "*.rs re:archive".into(),
+            rules: vec!["!vendor/*".into()],
+            file_type: FileTypeFilter::Files,
+            ignore_system: true,
+            size_min: Some(10),
+            size_max: Some(9_000),
+            date_after: DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                .map(|ts| ts.with_timezone(&Utc))
+                .ok(),
+            date_before: DateTime::parse_from_rfc3339("2026-06-07T08:09:10Z")
+                .map(|ts| ts.with_timezone(&Utc))
+                .ok(),
+        };
+        let mut session = dir_session();
+        session.ui.name_filter =
+            Some(def.clone().compile().expect("tokens compile"));
+        let config = session_to_config(&session);
+        let loaded =
+            SessionConfig::from_toml(&config.to_toml().unwrap()).unwrap();
+        assert_eq!(loaded.settings.name_filter, ["*.rs re:archive"]);
+        assert_eq!(loaded.settings.filter_rules, ["!vendor/*"]);
+        assert_eq!(loaded.settings.file_type, "files");
+        assert!(loaded.settings.ignore_system);
+        assert_eq!(loaded.settings.size_min, Some(10));
+        assert_eq!(loaded.settings.size_max, Some(9_000));
+        assert_eq!(
+            loaded.settings.date_after.as_deref(),
+            Some("2026-01-02T03:04:05+00:00")
+        );
+        assert_eq!(
+            loaded.settings.date_before.as_deref(),
+            Some("2026-06-07T08:09:10+00:00")
+        );
+        assert_eq!(FilterDef::from_settings(&loaded.settings), def);
+    }
+
+    #[test]
+    fn empty_filter_leaves_the_filter_settings_unset() {
+        // A session without filter must not write any filter fields, so
+        // the TOML stays as a GUI without a filter would leave it.
+        let config = session_to_config(&dir_session());
+        assert!(config.settings.name_filter.is_empty());
+        assert!(config.settings.filter_rules.is_empty());
+        assert_eq!(config.settings.file_type, "all");
+        assert!(!config.settings.ignore_system);
+        assert_eq!(config.settings.size_min, None);
+        assert_eq!(config.settings.size_max, None);
+        assert_eq!(config.settings.date_after, None);
+        assert_eq!(config.settings.date_before, None);
     }
 }

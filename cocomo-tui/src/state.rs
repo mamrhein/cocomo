@@ -23,18 +23,21 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use chrono::{DateTime, Utc};
 pub use cocomo_lib::TextSide;
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, Grammar,
     MergedDiffRow, MergedRowStatus, SessionSettings, SummaryBucket,
     SyncOperation, SyncResult, TextCompareSettings, TextContentEdit, TextDiff,
     TransferAction, TransferItem, WhitespaceMode, compare_texts,
-    filter::DisplayFilters,
+    filter::{
+        DisplayFilters, FileTypeFilter, FilterSet, OtherFilters,
+        compile_filters,
+    },
     report::{ReportConfig, ReportFormat},
     resolve_copy_options, resolve_follow_links,
 };
 use ratatui_kit::{Atom, components::table::TableState};
-use regex::RegexBuilder;
 
 use crate::menu::MenuView;
 
@@ -420,45 +423,194 @@ impl SessionMode {
     }
 }
 
-/// A compiled, case-insensitive regex used as the directory view's name
-/// filter.
+/// A compiled session filter over directory entries.
 ///
-/// The pattern text is kept alongside the compiled form so the filter can
-/// be displayed, edited, persisted, and compared cheaply (`PartialEq`
-/// compares the text only, since `Regex` is not comparable).
+/// `def` keeps the raw tokens and typed criteria so the filter can be
+/// displayed, re-seeded into the filter panel, persisted, and compared
+/// cheaply; `set` is the compiled form that [`Self::def`]'s criteria are
+/// evaluated through.
 #[derive(Clone, Debug)]
-pub struct NamePattern {
-    /// The pattern text as the user entered it.
-    pub pattern: String,
-    /// The case-insensitive compiled form.
-    regex: regex::Regex,
+pub struct SessionFilter {
+    /// The filter criteria in their raw form.
+    pub def: FilterDef,
+    /// The compiled form of `def`.
+    pub set: FilterSet,
 }
 
-impl NamePattern {
-    /// Compile `pattern` into a case-insensitive name filter.
-    pub fn new(pattern: impl Into<String>) -> Result<Self, regex::Error> {
-        let pattern = pattern.into();
-        let regex =
-            RegexBuilder::new(&pattern).case_insensitive(true).build()?;
-        Ok(Self { pattern, regex })
-    }
-
-    /// Returns `true` when `name` matches the pattern.
-    pub fn is_match(&self, name: &str) -> bool {
-        self.regex.is_match(name)
-    }
-}
-
-impl PartialEq for NamePattern {
+impl PartialEq for SessionFilter {
+    /// Compares the raw criteria only, since `FilterSet` is not
+    /// comparable and two compiled forms of equal criteria are equal.
     fn eq(&self, other: &Self) -> bool {
-        self.pattern == other.pattern
+        self.def == other.def
+    }
+}
+
+/// The raw filter criteria of a folder session, mirroring
+/// [`cocomo_lib::session::SessionSettings`] so a filter round-trips
+/// through a saved session without re-parsing.
+///
+/// `pattern` holds the quick-pattern token string; `rules` holds extra
+/// tokens, one per entry, mirroring the GUI's `filter_rules` field. The
+/// GUI and TUI share these settings fields, so the token forms must stay
+/// compatible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilterDef {
+    /// Whitespace-separated filter tokens (see
+    /// [`compile_filters`](cocomo_lib::filter::compile_filters)).
+    pub pattern: String,
+    /// Extra filter tokens, one per entry.
+    pub rules: Vec<String>,
+    /// File-type criterion.
+    pub file_type: FileTypeFilter,
+    /// Hide operating-system metadata entries.
+    pub ignore_system: bool,
+    /// Inclusive minimum size in bytes.
+    pub size_min: Option<u64>,
+    /// Inclusive maximum size in bytes.
+    pub size_max: Option<u64>,
+    /// Inclusive earliest modification date.
+    pub date_after: Option<DateTime<Utc>>,
+    /// Inclusive latest modification date.
+    pub date_before: Option<DateTime<Utc>>,
+}
+
+impl FilterDef {
+    /// Read the filter criteria out of session settings.
+    ///
+    /// The GUI stores the quick pattern as the newest entry of
+    /// [`SessionSettings::name_filter`] (oldest first, the full token
+    /// string per entry) and the filter editor tokens in `filter_rules`,
+    /// so loading follows the same convention. A date string that does
+    /// not parse as RFC 3339 drops that criterion instead of failing
+    /// the load.
+    pub fn from_settings(settings: &SessionSettings) -> Self {
+        let date = |value: &Option<String>| {
+            value
+                .as_deref()
+                .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                .map(|ts| ts.with_timezone(&Utc))
+        };
+        Self {
+            pattern: settings.name_filter.last().cloned().unwrap_or_default(),
+            rules: settings.filter_rules.clone(),
+            file_type: file_type_from_name(&settings.file_type),
+            ignore_system: settings.ignore_system,
+            size_min: settings.size_min,
+            size_max: settings.size_max,
+            date_after: date(&settings.date_after),
+            date_before: date(&settings.date_before),
+        }
+    }
+
+    /// Returns the quick-pattern and rule tokens as one token list.
+    ///
+    /// Tokens never contain whitespace, so joining the pattern and the
+    /// rules with a space and re-splitting it is lossless; the filter
+    /// panel seeds its single field with the result.
+    pub fn tokens(&self) -> String {
+        let mut tokens = self.pattern.clone();
+        for rule in &self.rules {
+            if !tokens.is_empty() {
+                tokens.push(' ');
+            }
+            tokens.push_str(rule);
+        }
+        tokens
+    }
+
+    /// The settings-compatible rules list: the quick-pattern tokens as
+    /// individual entries, kept for the `filter_rules` persistence field.
+    pub fn rule_tokens(&self) -> impl Iterator<Item = String> + '_ {
+        self.pattern
+            .split_whitespace()
+            .chain(self.rules.iter().map(String::as_str))
+            .map(str::to_owned)
+    }
+
+    /// Build the [`OtherFilters`] the criteria select.
+    ///
+    /// The persisted size and date bounds are inclusive; `OtherFilters`
+    /// uses half-open ranges, so the inclusive ends become the next
+    /// value. A `u64::MAX` size or a date at `DateTime::MAX` stays
+    /// open-ended rather than wrapping.
+    fn other_filters(&self) -> OtherFilters {
+        let size_range = match (self.size_min, self.size_max) {
+            (Some(min), Some(max)) => Some(min..max.saturating_add(1)),
+            (Some(min), None) => Some(min..u64::MAX),
+            (None, Some(max)) => Some(0..max.saturating_add(1)),
+            (None, None) => None,
+        };
+        let date_range = match (self.date_after, self.date_before) {
+            (Some(after), Some(before)) => {
+                let end = before
+                    .checked_add_signed(chrono::Duration::nanoseconds(1))
+                    .unwrap_or(before);
+                Some(after..end)
+            }
+            (Some(after), None) => Some(after..DateTime::<Utc>::MAX_UTC),
+            (None, Some(before)) => Some(
+                DateTime::<Utc>::MIN_UTC
+                    ..before
+                        .checked_add_signed(chrono::Duration::nanoseconds(1))
+                        .unwrap_or(before),
+            ),
+            (None, None) => None,
+        };
+        OtherFilters {
+            size_range,
+            date_range,
+            file_type: self.file_type,
+            status: Vec::new(),
+            regular_expression: None,
+            ignore_hidden: false,
+            ignore_system: self.ignore_system,
+        }
+    }
+
+    /// Compile the criteria into a [`SessionFilter`].
+    ///
+    /// Returns `None` when the def carries no criteria at all: an empty
+    /// filter is the absence of a filter, not a filter matching nothing.
+    /// Broken tokens still compile a set carrying
+    /// [`FilterSet::compilation_errors`], so callers can surface them.
+    pub fn compile(&self) -> Option<SessionFilter> {
+        let other = self.other_filters();
+        let set = compile_filters(&self.pattern, &self.rules, other)?;
+        Some(SessionFilter {
+            def: self.clone(),
+            set,
+        })
+    }
+}
+
+/// Map the settings' `file_type` string onto a [`FileTypeFilter`].
+///
+/// The GUI persists the file-type filter as a lowercase string; unknown
+/// values fall back to showing everything, matching the settings default.
+pub(crate) fn file_type_from_name(name: &str) -> FileTypeFilter {
+    match name {
+        "files" => FileTypeFilter::Files,
+        "dirs" => FileTypeFilter::Dirs,
+        "symlinks" => FileTypeFilter::Symlinks,
+        _ => FileTypeFilter::All,
+    }
+}
+
+/// The settings-compatible name for `file_type` (the inverse of
+/// [`file_type_from_name`]).
+pub(crate) fn file_type_name(file_type: FileTypeFilter) -> &'static str {
+    match file_type {
+        FileTypeFilter::All => "all",
+        FileTypeFilter::Files => "files",
+        FileTypeFilter::Dirs => "dirs",
+        FileTypeFilter::Symlinks => "symlinks",
     }
 }
 
 /// Which section of the filter panel owns the keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FilterFocus {
-    /// The regex pattern field.
+    /// The filter token field.
     #[default]
     Pattern,
     /// The "Show items:" checkbox list.
@@ -467,16 +619,16 @@ pub enum FilterFocus {
 
 /// Draft state of the filter panel modal (`f`).
 ///
-/// The fields stay `PartialEq` (neither a compiled `Regex` nor
+/// The fields stay `PartialEq` (neither a compiled [`FilterSet`] nor
 /// [`DisplayFilters`] is comparable); `statuses` and `show_hidden` mirror
 /// the two [`DisplayFilters`] fields they will replace on apply, `chunks`
-/// the text view's chunk show-mask. A text session has no name pattern, so
+/// the text view's chunk show-mask. A text session has no filter tokens, so
 /// its draft leaves `pattern` empty and the panel drops that section. The
-/// panel applies the draft to the session on `Enter`; an invalid regex
+/// panel applies the draft to the session on `Enter`; an invalid token
 /// keeps the panel open with [`Self::error`] set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterDraft {
-    /// Name pattern text.
+    /// Filter token text (see [`compile_filters`] in the library).
     pub pattern: String,
     /// Cursor position within [`Self::pattern`] (character index).
     pub cursor: usize,
@@ -491,7 +643,7 @@ pub struct FilterDraft {
     /// Index of the highlighted checkbox row (into [`FilterRow::rows`])
     /// while [`FilterFocus::Statuses`] owns the keys.
     pub selected: usize,
-    /// Validation message shown in the panel (e.g. an invalid regex).
+    /// Validation message shown in the panel (e.g. a broken `re:` token).
     pub error: Option<String>,
 }
 
@@ -1485,8 +1637,8 @@ pub struct UiState {
     pub selection_anchor: Option<usize>,
     /// Current input mode (owns the save-name buffer and the panel drafts).
     pub mode: SessionMode,
-    /// Active name filter. `None` means no filter.
-    pub name_filter: Option<NamePattern>,
+    /// Active session filter. `None` means no filter.
+    pub name_filter: Option<SessionFilter>,
 }
 
 /// Monotonic counter assigning stable ids to sessions.
@@ -1861,12 +2013,12 @@ impl SessionView {
             return false;
         }
 
-        // Apply the name filter (a case-insensitive regex).
+        // Apply the session filter (compiled name tokens and criteria).
         if self
             .ui
             .name_filter
             .as_ref()
-            .is_some_and(|f| !f.is_match(&entry.name))
+            .is_some_and(|f| !f.set.passes_entry(entry))
         {
             return false;
         }
@@ -2661,15 +2813,81 @@ mod tests {
             .remove(DirEntryStatus::EQUAL);
         assert_eq!(session.visible_rows().len(), 2);
 
-        // The name filter is a case-insensitive regex and combines with
-        // the display filters.
-        session.ui.name_filter = Some(NamePattern::new("^b").unwrap());
+        // The session filter combines with the display filters; `re:^B`
+        // keeps the old starts-with semantics (globs are case-sensitive).
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "re:^B".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
         let names: Vec<&str> = session
             .visible_rows()
             .iter()
             .map(|r| r.entry.name.as_str())
             .collect();
         assert_eq!(names, ["Beta"]);
+    }
+
+    #[test]
+    fn visible_rows_applies_include_and_exclude_tokens() {
+        let mut session = dir_session();
+        session.set_comparison(Some(comparison(&[
+            ("keep.txt", DirEntryStatus::Equal),
+            ("skip.log", DirEntryStatus::Equal),
+            ("notes.txt", DirEntryStatus::Equal),
+        ])));
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "*.txt !skip.*".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("tokens compile"),
+        );
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["keep.txt", "notes.txt"]);
+    }
+
+    #[test]
+    fn filter_def_tokens_stay_lossless() {
+        let def = FilterDef {
+            pattern: "*.txt !skip.*".into(),
+            rules: vec!["re:^a".into()],
+            ..Default::default()
+        };
+        // Tokens never contain whitespace, so joining and re-splitting is
+        // lossless and the panel can seed one field from the whole def.
+        assert_eq!(def.tokens(), "*.txt !skip.* re:^a");
+        let reseeded = FilterDef {
+            pattern: def.tokens(),
+            ..Default::default()
+        };
+        assert!(reseeded.compile().is_some());
+        // An empty def is the absence of a filter, not a filter that
+        // matches nothing.
+        assert!(FilterDef::default().compile().is_none());
+    }
+
+    #[test]
+    fn file_type_names_round_trip() {
+        for file_type in [
+            FileTypeFilter::All,
+            FileTypeFilter::Files,
+            FileTypeFilter::Dirs,
+            FileTypeFilter::Symlinks,
+        ] {
+            assert_eq!(
+                file_type_from_name(file_type_name(file_type)),
+                file_type
+            );
+        }
     }
 
     #[test]
@@ -2790,7 +3008,14 @@ mod tests {
         session.dir_mut().unwrap().display.show_hidden = false;
         assert_eq!(session.visible_summary().unwrap().total, 2);
 
-        session.ui.name_filter = Some(NamePattern::new("alpha").unwrap());
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "alpha".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
         assert_eq!(
             session.visible_summary().unwrap(),
             StatusSummary {
@@ -3004,8 +3229,15 @@ mod tests {
             .collect();
         assert_eq!(names, ["sub", "keep.txt"]);
 
-        // A directory hidden by the name filter hides its whole subtree.
-        session.ui.name_filter = Some(NamePattern::new("keep").unwrap());
+        // A directory hidden by the session filter hides its whole subtree.
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "*keep*".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
         assert!(session.visible_rows().is_empty());
     }
 

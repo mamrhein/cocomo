@@ -110,7 +110,7 @@ pub(super) fn DirCompareView(
                 d.tree_revision,
                 d.display.show_statuses,
                 d.display.show_hidden,
-                s.ui.name_filter.as_ref().map(|f| f.pattern.clone()),
+                s.ui.name_filter.as_ref().map(|f| f.def.tokens()),
             )
         })
     });
@@ -144,8 +144,7 @@ pub(super) fn DirCompareView(
     let mode = session.ui.mode.clone();
     let show_same = dir.shows_equal();
     let display = dir.display.clone();
-    let name_filter =
-        session.ui.name_filter.as_ref().map(|f| f.pattern.clone());
+    let name_filter = session.ui.name_filter.as_ref().map(|f| f.def.tokens());
     let left_path_str = session.core.left.display().to_string();
     let right_path_str = session.core.right.display().to_string();
     let show_help = app.show_help;

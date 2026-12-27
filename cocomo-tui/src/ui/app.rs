@@ -867,7 +867,7 @@ mod render_tests {
         menu::{MenuEntry, MenuView},
         state::{
             APP_STATE, AppState, ApplyPatchDraft, ChunkFilter,
-            ExportPatchDraft, NamePattern, NewSessionDraft, SessionMode,
+            ExportPatchDraft, FilterDef, NewSessionDraft, SessionMode,
             SessionView, TextRules, TextSide, TextSource, TransferOp,
         },
         ui::{frame::SPINNER_FRAMES, theme::cocomo_palette},
@@ -1654,14 +1654,21 @@ mod render_tests {
                 | DirEntryStatus::Unresolvable
                 | DirEntryStatus::ORPHAN;
             dir.display.show_hidden = false;
-            session.ui.name_filter = Some(NamePattern::new("^log").unwrap());
+            session.ui.name_filter = Some(
+                FilterDef {
+                    pattern: "re:^log".into(),
+                    ..Default::default()
+                }
+                .compile()
+                .expect("token compiles"),
+            );
             session.ui.mode = SessionMode::Info;
         }
         let screen = render(app);
         assert!(screen.contains("Comparison: not loaded yet"), "{screen}");
         assert!(screen.contains("Filters: different, orphans"), "{screen}");
         assert!(screen.contains("Hidden items: hidden"), "{screen}");
-        assert!(screen.contains("Name filter: ^log"), "{screen}");
+        assert!(screen.contains("Name filter: re:^log"), "{screen}");
     }
 
     /// Text session over a diff with one changed and one inserted line,

@@ -10,18 +10,23 @@
 //! Filter panel modal: the `f` entry point for all view filters.
 //!
 //! The panel edits a [`FilterDraft`] held by the active session. On a
-//! folder session that is a case-insensitive regex name pattern and the
-//! "Show items:" checkbox list (hidden, same/equal, different with its
-//! newer-side subs, orphan with its side subs); on a text session the
-//! pattern section is dropped — a name pattern has no meaning over diff
-//! rows — and the checkbox list becomes "Show chunks:" with one row per
-//! chunk group. `Tab` cycles which section owns the keys, which on a text
-//! session leaves the list focused; while the pattern has focus its label
-//! carries the `>` pointer, while the checkbox list has focus the pointer
-//! marks the selected row. `Space` toggles that checkbox, `j`/`k` move the
-//! row cursor (the panel's key handling lives in [`crate::keys`]). `Enter`
-//! applies the draft to the session and closes the panel; an invalid regex
-//! keeps it open and shows the compiler message instead.
+//! folder session that is a filter token field and the "Show items:"
+//! checkbox list (hidden, same/equal, different with its newer-side subs,
+//! orphan with its side subs); on a text session the token section is
+//! dropped — a name filter has no meaning over diff rows — and the
+//! checkbox list becomes "Show chunks:" with one row per chunk group.
+//! The field holds a whitespace-separated token list following the
+//! library's grammar: bare tokens are case-sensitive globs (so the
+//! pre-token-filter behaviour of a case-insensitive regex now needs the
+//! `re:` prefix), `name:` takes an exact name, and a `!` prefix excludes
+//! instead of includes. `Tab` cycles which section owns the keys, which
+//! on a text session leaves the list focused; while the token field has
+//! focus its label carries the `>` pointer, while the checkbox list has
+//! focus the pointer marks the selected row. `Space` toggles that
+//! checkbox, `j`/`k` move the row cursor (the panel's key handling lives
+//! in [`crate::keys`]). `Enter` applies the draft to the session and
+//! closes the panel; a broken token keeps it open and shows the compiler
+//! messages instead.
 //!
 //! Like `TransferDialog` the component lives in the App shell and reads
 //! the active session, so one implementation serves every tab of either
@@ -103,9 +108,9 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     };
 
     // Flatten the draft into render values. The text variant drops the
-    // pattern section: a name pattern has no meaning over diff rows.
+    // token section: name filters have no meaning over diff rows.
     let pattern_label = focus_line(
-        "Name pattern:",
+        "Filter tokens:",
         draft.focus == FilterFocus::Pattern,
         &theme,
     );
@@ -168,7 +173,7 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     Text(text: pattern_label)
                     Input(
                         input: input,
-                        placeholder: "regex, e.g. \\.rs$".to_string(),
+                        placeholder: "e.g. *.rs !vendor/*".to_string(),
                         hide_cursor: draft.focus != FilterFocus::Pattern,
                     )
                     // Blank between the pattern field and the checkbox

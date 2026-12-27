@@ -90,6 +90,20 @@ pub struct OtherFilters {
     pub ignore_system: bool,
 }
 
+impl OtherFilters {
+    /// Returns `true` when at least one criterion is set, i.e. the filter
+    /// would exclude some entry.
+    pub fn has_criteria(&self) -> bool {
+        self.size_range.is_some()
+            || self.date_range.is_some()
+            || self.file_type != FileTypeFilter::All
+            || !self.status.is_empty()
+            || self.regular_expression.is_some()
+            || self.ignore_hidden
+            || self.ignore_system
+    }
+}
+
 /// Display filters that toggle visibility without affecting comparison
 /// results.
 #[derive(Clone, Debug)]
@@ -510,6 +524,19 @@ pub fn build_filter(
 /// Compile a quick pattern and filter rules into a name-only
 /// [`FilterSet`].
 ///
+/// Convenience for [`compile_filters`] with default other filters:
+/// status and hidden-entry visibility stay with the caller's own display
+/// filters.
+pub fn compile_name_filters(
+    pattern: &str,
+    rules: &[String],
+) -> Option<FilterSet> {
+    compile_filters(pattern, rules, OtherFilters::default())
+}
+
+/// Compile a quick pattern and filter rules into a [`FilterSet`]
+/// combined with the typed `other` criteria.
+///
 /// The quick pattern is a whitespace-separated list of tokens; each rule
 /// entry carries exactly one token. The token grammar is:
 ///
@@ -522,14 +549,27 @@ pub fn build_filter(
 /// to the remainder (`!re:foo` excludes via regex). Include tokens are
 /// ORed, exclude tokens subtract from them. Tokens that carry no
 /// pattern (`!`, `re:`, `name:`, empty rules) are skipped, and `None` is
-/// returned when neither the pattern nor the rules carry a usable
-/// token. The compiled set keeps default other and display filters:
-/// status and hidden-entry visibility stay with the caller's own display
-/// filters.
-pub fn compile_name_filters(
+/// returned when neither the pattern nor the rules carry a usable token
+/// and `other` carries no criterion. The compiled set keeps all-display
+/// filters: the status and hidden-entry toggles stay with the caller's
+/// own display filters, applied before [`FilterSet::passes_entry`] like
+/// everywhere else.
+pub fn compile_filters(
     pattern: &str,
     rules: &[String],
+    other: OtherFilters,
 ) -> Option<FilterSet> {
+    let name_filters = parse_name_tokens(pattern, rules);
+    if name_filters.is_empty() && !other.has_criteria() {
+        return None;
+    }
+    Some(FilterSet::new(&name_filters, other, DisplayFilters::all()))
+}
+
+/// Split a quick pattern and filter rules into name filters according to
+/// the token grammar of [`compile_filters`]. Patterns are kept raw;
+/// compilation errors only surface when the [`FilterSet`] is built.
+fn parse_name_tokens(pattern: &str, rules: &[String]) -> Vec<NameFilter> {
     let mut name_filters = Vec::new();
     let tokens = pattern
         .split_whitespace()
@@ -563,14 +603,7 @@ pub fn compile_name_filters(
             None => {}
         }
     }
-    if name_filters.is_empty() {
-        return None;
-    }
-    Some(FilterSet::new(
-        &name_filters,
-        OtherFilters::default(),
-        DisplayFilters::all(),
-    ))
+    name_filters
 }
 
 #[cfg(test)]
@@ -1190,5 +1223,59 @@ mod tests {
         assert!(compile_name_filters("re:", &[]).is_none());
         assert!(compile_name_filters("name:", &[]).is_none());
         assert!(compile_name_filters("!", &["".to_string()]).is_none());
+    }
+
+    #[test]
+    fn compile_filters_combines_tokens_with_other_criteria() {
+        let other = OtherFilters {
+            size_range: Some(10..20),
+            ..Default::default()
+        };
+        let fs = compile_filters("*.txt !skip.txt", &[], other).unwrap();
+
+        assert!(fs.passes_entry(&entry(
+            "a.txt",
+            Some(info(10, "2026-01-01T00:00:00Z", false, false)),
+            None,
+        )));
+        // The name tokens still apply alongside the size criterion.
+        assert!(!fs.passes_entry(&entry(
+            "a.bin",
+            Some(info(10, "2026-01-01T00:00:00Z", false, false)),
+            None,
+        )));
+        assert!(!fs.passes_entry(&entry(
+            "skip.txt",
+            Some(info(10, "2026-01-01T00:00:00Z", false, false)),
+            None,
+        )));
+        // The size range end stays exclusive.
+        assert!(!fs.passes_entry(&entry(
+            "a.txt",
+            Some(info(20, "2026-01-01T00:00:00Z", false, false)),
+            None,
+        )));
+    }
+
+    #[test]
+    fn compile_filters_keeps_errors_and_criteria_without_tokens() {
+        // A broken token is a requested filter: Some with an error, so
+        // callers can surface it instead of silently filtering nothing.
+        let fs = compile_filters("re:(", &[], OtherFilters::default())
+            .expect("broken token still compiles a set");
+        assert!(!fs.compilation_errors().is_empty());
+        // No name token but a criterion is still a filter.
+        assert!(
+            compile_filters(
+                "",
+                &[],
+                OtherFilters {
+                    ignore_system: true,
+                    ..Default::default()
+                },
+            )
+            .is_some()
+        );
+        assert!(compile_filters("", &[], OtherFilters::default()).is_none());
     }
 }

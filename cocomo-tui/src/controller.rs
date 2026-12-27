@@ -55,7 +55,7 @@ use crate::{
         SnapshotDiffView, SnapshotListing, classify_entries, sort_listings,
     },
     state::{
-        APP_STATE, AppState, DirView, NamePattern, NewSessionDraft,
+        APP_STATE, AppState, DirView, FilterDef, NewSessionDraft,
         NewSessionFocus, SessionAction, SessionContent, SessionMode,
         SessionView, SettingItem, StatusFilter, TextRules, TextSide,
         TextSource, TransferChoice, TransferMenuState,
@@ -442,16 +442,21 @@ async fn open_dir_session(
         // Same for the follow-links override.
         dir.follow_links = config.settings.follow_links;
     }
-    // Restore the name filter; a saved pattern that no longer compiles is
-    // skipped with a warning instead of failing the whole load.
-    if let Some(raw) = config.settings.name_filter.first() {
-        match NamePattern::new(raw) {
-            Ok(pattern) => session.ui.name_filter = Some(pattern),
-            Err(e) => {
-                report_error(format!(
-                    "Ignoring invalid saved filter `{raw}`: {e}"
-                ));
-            }
+    // Restore the session filter from the quick pattern, the filter
+    // editor rules, and the typed criteria; a saved token that no longer
+    // compiles is skipped with a warning instead of failing the whole
+    // load.
+    let def = FilterDef::from_settings(&config.settings);
+    if let Some(filter) = def.compile() {
+        let errors = filter.set.compilation_errors();
+        if errors.is_empty() {
+            session.ui.name_filter = Some(filter);
+        } else {
+            report_error(format!(
+                "Ignoring invalid saved filter `{}`: {}",
+                def.tokens(),
+                errors.join("; ")
+            ));
         }
     }
 
@@ -2599,29 +2604,42 @@ pub(crate) fn submit_command(input: String) -> bool {
             }
         }
         "filter" => {
-            let pattern = arg.trim();
-            let compiled = if pattern.is_empty() {
+            // The argument is the full filter token list (see the
+            // library's `compile_filters`); an empty argument clears the
+            // filter.
+            let tokens = arg.trim();
+            let def = FilterDef {
+                pattern: tokens.to_string(),
+                ..Default::default()
+            };
+            let filter = if def.tokens().is_empty() {
                 None
             } else {
-                match NamePattern::new(pattern) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        report_error(format!(
-                            "Invalid filter pattern `{pattern}`: {e}"
-                        ));
-                        return true;
+                match def.compile() {
+                    Some(filter) => {
+                        let errors = filter.set.compilation_errors();
+                        if errors.is_empty() {
+                            Some(filter)
+                        } else {
+                            report_error(format!(
+                                "Invalid filter `{tokens}`: {}",
+                                errors.join("; ")
+                            ));
+                            return true;
+                        }
                     }
+                    None => None,
                 }
             };
             if let Some(session) = APP_STATE.state().write().active_mut() {
-                session.ui.name_filter = compiled;
+                session.ui.name_filter = filter;
                 session.set_cursor(Some(0));
             }
         }
         "help" => toggle_help(),
         _ => report_error(format!(
             "Unknown command `{name}`. Available: reload, sync, filter \
-             <pattern>, help"
+             <tokens>, help"
         )),
     }
     true
@@ -3734,6 +3752,119 @@ mod tests {
                 TuiError::UnsupportedSessionType(LibSessionType::DirMerge)
             )),
         }
+    }
+
+    /// Dir-compare config over `left`/`right` with the given filter
+    /// settings; the GUI keeps the filter history in `name_filter`
+    /// (newest entry current) and the editor tokens in `filter_rules`.
+    fn dir_config_with_filter(
+        left: &Path,
+        right: &Path,
+        name_filter: &[&str],
+        filter_rules: &[&str],
+    ) -> SessionConfig {
+        let mut config = dir_config(left, right);
+        config.settings.name_filter =
+            name_filter.iter().map(|t| (*t).to_string()).collect();
+        config.settings.filter_rules =
+            filter_rules.iter().map(|t| (*t).to_string()).collect();
+        config
+    }
+
+    /// Two temp dirs with `keep.rs` on both sides and `skip.txt` as a
+    /// left orphan.
+    fn write_filter_fixture(dir: &Path) {
+        fs_err::create_dir_all(dir.join("left")).unwrap();
+        fs_err::create_dir_all(dir.join("right")).unwrap();
+        fs_err::write(dir.join("left/keep.rs"), "a\n").unwrap();
+        fs_err::write(dir.join("right/keep.rs"), "a\n").unwrap();
+        fs_err::write(dir.join("left/skip.txt"), "b\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_dir_session_restores_filter_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        write_filter_fixture(dir.path());
+        let config = dir_config_with_filter(
+            &dir.path().join("left"),
+            &dir.path().join("right"),
+            &["*.rs"],
+            &["!skip.txt"],
+        );
+
+        let session = create_session_from_config(&config).await.unwrap();
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.pattern, "*.rs");
+        assert_eq!(filter.def.rules, ["!skip.txt"]);
+        assert!(filter.set.compilation_errors().is_empty());
+
+        // The restored tokens are effective: the exclude drops the txt
+        // orphan, the include drops nothing else among the .rs entries.
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["keep.rs"]);
+        assert!(
+            APP_STATE.state().read().error_message.is_none(),
+            "a valid saved filter must not report an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_dir_session_skips_a_broken_token_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        write_filter_fixture(dir.path());
+        // The GUI keeps the current quick pattern as the newest
+        // `name_filter` entry; when it no longer compiles (an invalid
+        // regex behind `re:`), the session still opens, only without the
+        // filter and with a warning.
+        let mut config = dir_config_with_filter(
+            &dir.path().join("left"),
+            &dir.path().join("right"),
+            &["*.rs", "re:("],
+            &[],
+        );
+        config.settings.file_type = "files".into();
+
+        let session = create_session_from_config(&config).await.unwrap();
+        assert!(
+            session.ui.name_filter.is_none(),
+            "a broken saved filter must not be applied"
+        );
+        let error = APP_STATE.state().read().error_message.clone();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|e| e.contains("Ignoring invalid saved filter")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_dir_session_applies_gui_written_tokens() {
+        // GUI token compatibility: patterns saved by the GUI's filter
+        // editor — bare case-sensitive globs with `!` excludes and an
+        // explicit `re:` pattern — load identically in the TUI.
+        let dir = tempfile::tempdir().unwrap();
+        write_filter_fixture(dir.path());
+        let config = dir_config_with_filter(
+            &dir.path().join("left"),
+            &dir.path().join("right"),
+            &["re:keep"],
+            &["!*.txt"],
+        );
+
+        let session = create_session_from_config(&config).await.unwrap();
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert!(filter.set.compilation_errors().is_empty());
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["keep.rs"]);
     }
 
     #[test]

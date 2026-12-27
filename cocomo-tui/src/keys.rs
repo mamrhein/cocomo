@@ -48,10 +48,10 @@ use crate::{
     diff_model::diff_group_starts,
     state::{
         ApplyPatchDraft, ChunkFilter, ExportPatchDraft, FilterDraft,
-        FilterFocus, FilterRow, NamePattern, NewSessionDraft, NewSessionFocus,
-        ReportDraft, ReportFocus, ReportSelection, SessionAction,
-        SessionContent, SessionMode, SessionView, StatusFilter, TextSide,
-        TransferChoice, TransferOp, transferable_sides,
+        FilterFocus, FilterRow, NewSessionDraft, NewSessionFocus, ReportDraft,
+        ReportFocus, ReportSelection, SessionAction, SessionContent,
+        SessionMode, SessionView, StatusFilter, TextSide, TransferChoice,
+        TransferOp, transferable_sides,
     },
 };
 
@@ -1606,8 +1606,8 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
                 draft.statuses = dir.display.show_statuses;
                 draft.show_hidden = dir.display.show_hidden;
                 if let Some(filter) = &session.ui.name_filter {
-                    draft.pattern = filter.pattern.clone();
-                    draft.cursor = filter.pattern.chars().count();
+                    draft.pattern = filter.def.tokens();
+                    draft.cursor = draft.pattern.chars().count();
                 }
             } else if let Some(text) = session.text() {
                 // The text variant has no name pattern — a pattern over
@@ -2360,30 +2360,58 @@ fn handle_report_key(
 
 /// Apply the filter panel draft to the session and close the panel.
 ///
-/// An invalid regex keeps the panel open and surfaces the compiler
-/// message in the draft instead of silently dropping the filter. On a text
-/// session the draft carries only the chunk mask: the pattern section is
-/// absent there, so nothing is compiled and the mask lands on the text
+/// A broken filter token keeps the panel open and surfaces the compiler
+/// messages in the draft instead of silently dropping the filter. The
+/// draft text replaces the token set as a whole; criteria the panel has
+/// no section for (file type, size, dates) are carried over from the
+/// existing filter, and an empty draft clears the filter entirely. On a
+/// text session the draft carries only the chunk mask: the token section
+/// is absent there, so nothing is compiled and the mask lands on the text
 /// view instead of the folder display filters.
 fn apply_filter_draft(session: &mut SessionView) -> SessionAction {
     let text = session.content.is_text();
-    let (compiled, statuses, show_hidden, chunks) = match &session.ui.mode {
-        SessionMode::FilterPanel { draft } => {
-            let compiled = (!text && !draft.pattern.is_empty())
-                .then(|| NamePattern::new(&draft.pattern));
-            (compiled, draft.statuses, draft.show_hidden, draft.chunks)
-        }
+    let (pattern, statuses, show_hidden, chunks) = match &session.ui.mode {
+        SessionMode::FilterPanel { draft } => (
+            draft.pattern.clone(),
+            draft.statuses,
+            draft.show_hidden,
+            draft.chunks,
+        ),
         _ => return SessionAction::None,
     };
-    let name_filter = match compiled {
-        Some(Ok(pattern)) => Some(pattern),
-        Some(Err(e)) => {
-            if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
-                draft.error = Some(format!("Invalid pattern: {e}"));
+    let name_filter = if text {
+        None
+    } else {
+        let mut def = session
+            .ui
+            .name_filter
+            .as_ref()
+            .map(|f| f.def.clone())
+            .unwrap_or_default();
+        def.pattern = pattern;
+        // The draft owns the complete token list — the seed folded any
+        // persisted `filter_rules` entries into it — so the separate
+        // rule entries are replaced, not appended to.
+        def.rules.clear();
+        if def.tokens().is_empty() {
+            None
+        } else {
+            match def.compile() {
+                Some(filter) => {
+                    let errors = filter.set.compilation_errors();
+                    if !errors.is_empty() {
+                        if let SessionMode::FilterPanel { draft } =
+                            &mut session.ui.mode
+                        {
+                            draft.error = Some(errors.join("; "));
+                        }
+                        return SessionAction::None;
+                    }
+                    Some(filter)
+                }
+                None => None,
             }
-            return SessionAction::None;
         }
-        None => None,
     };
     session.ui.mode = SessionMode::Normal;
     if text {
@@ -2707,7 +2735,7 @@ mod tests {
     use ratatui_kit::crossterm::event::KeyEvent;
 
     use super::*;
-    use crate::state::{ChunkStatus, TextRules, TextSource};
+    use crate::state::{ChunkStatus, FilterDef, TextRules, TextSource};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, NONE)
@@ -3484,7 +3512,14 @@ mod tests {
     #[test]
     fn save_mode_carries_its_own_state() {
         let mut session = dir_session();
-        session.ui.name_filter = Some(NamePattern::new("keep me").unwrap());
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "keep*.txt".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
 
         // Save mode owns its name buffer, preset with the tab title; the
         // name filter is untouched.
@@ -3498,8 +3533,8 @@ mod tests {
                     && *cursor == "left vs right".chars().count()
         ));
         assert_eq!(
-            session.ui.name_filter.as_ref().unwrap().pattern,
-            "keep me"
+            session.ui.name_filter.as_ref().unwrap().def.pattern,
+            "keep*.txt"
         );
 
         // Cancelling drops the mode with it.
@@ -4201,7 +4236,7 @@ mod tests {
         assert!(draft.show_hidden);
 
         // Typing edits the pattern buffer while it has focus.
-        for c in "\\.txt".chars() {
+        for c in "*.txt".chars() {
             press(&mut session, KeyCode::Char(c));
         }
         // `Tab` moves the focus to the checkbox list, where typing no
@@ -4222,33 +4257,44 @@ mod tests {
             Some(SessionAction::None)
         );
         assert_eq!(session.ui.mode, SessionMode::Normal);
-        // The pattern is compiled without an enable toggle.
-        assert_eq!(session.ui.name_filter.as_ref().unwrap().pattern, "\\.txt");
-        assert!(
-            session
-                .ui
-                .name_filter
-                .as_ref()
-                .unwrap()
-                .is_match("file.txt")
-        );
-        assert!(!session.ui.name_filter.as_ref().unwrap().is_match("sub"));
+        // The tokens are compiled without an enable toggle.
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.pattern, "*.txt");
+        let file = DirEntry {
+            name: "file.txt".to_string(),
+            status: DirEntryStatus::LeftNewer,
+            left: None,
+            right: None,
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        };
+        let other = DirEntry {
+            name: "sub".to_string(),
+            ..file.clone()
+        };
+        assert!(filter.set.passes_entry(&file));
+        assert!(!filter.set.passes_entry(&other));
         // The checkbox change lands in the session's display filters.
         assert!(!session.dir().unwrap().shows_hidden());
     }
 
     #[test]
-    fn filter_panel_invalid_regex_stays_open_with_error() {
+    fn filter_panel_invalid_token_stays_open_with_error() {
         let mut session = dir_session();
         press(&mut session, KeyCode::Char('f'));
-        press(&mut session, KeyCode::Char('('));
-        // Any non-empty pattern is compiled on apply.
+        // A bare `(` is a valid glob now; the regex grammar is opted into
+        // with the `re:` prefix, where `(` fails to compile.
+        for c in "re:(".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // Any non-empty token list is compiled on apply.
         assert_eq!(
             press(&mut session, KeyCode::Enter),
             Some(SessionAction::None)
         );
         let SessionMode::FilterPanel { draft } = &session.ui.mode else {
-            panic!("panel must stay open on an invalid pattern");
+            panic!("panel must stay open on an invalid token");
         };
         assert!(draft.error.is_some());
         assert!(session.ui.name_filter.is_none());

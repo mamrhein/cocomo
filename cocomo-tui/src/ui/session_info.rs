@@ -156,7 +156,7 @@ fn info_rows(session: &SessionView) -> Vec<Line<'static>> {
             }
         )));
         if let Some(filter) = &session.ui.name_filter {
-            rows.push(row(&format!("Name filter: {}", filter.pattern)));
+            rows.push(row(&format!("Name filter: {}", filter.def.tokens())));
         }
     } else if let Some(text) = session.text() {
         match text.text_diff.as_ref() {

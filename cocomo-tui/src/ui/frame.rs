@@ -179,7 +179,7 @@ pub(super) fn tabs_item_x(
 /// Placeholder text of the command-mode (`:`) input, shared by both
 /// comparison views.
 pub(super) const COMMAND_PLACEHOLDER: &str =
-    "Command (reload, sync, filter <pattern>, help)...";
+    "Command (reload, sync, filter <tokens>, help)...";
 
 /// Props for [`StatusBar`].
 #[derive(Default, Props)]

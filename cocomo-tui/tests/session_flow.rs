@@ -25,8 +25,8 @@ use cocomo_tui::{
     keys::{Cmd, KeyScope, handle_session_key, lookup, run_menu_command},
     menu::{MENUS, MenuEntry, MenuView},
     state::{
-        AppState, NamePattern, NewSessionDraft, NewSessionFocus,
-        SessionAction, SessionMode, SessionView, TextRules, TextSource,
+        AppState, FilterDef, NewSessionDraft, NewSessionFocus, SessionAction,
+        SessionMode, SessionView, TextRules, TextSource,
     },
 };
 use ratatui_kit::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -462,7 +462,14 @@ fn sync_confirm_scope_leaves_navigation_to_the_modal() {
 #[test]
 fn cancel_clears_the_name_filter() {
     let mut session = dir_session();
-    session.ui.name_filter = Some(NamePattern::new("txt").unwrap());
+    session.ui.name_filter = Some(
+        FilterDef {
+            pattern: "*.txt".into(),
+            ..Default::default()
+        }
+        .compile()
+        .expect("glob compiles"),
+    );
 
     assert_eq!(press(&mut session, KeyCode::Esc), Some(SessionAction::None));
     assert_eq!(session.ui.name_filter, None);
@@ -608,8 +615,9 @@ fn filter_panel_flow_from_open_to_applied_filter() {
             if draft.statuses == DirEntryStatus::all() && draft.show_hidden)
     );
 
-    // Type a regex and apply; any non-empty pattern is compiled.
-    for c in "file".chars() {
+    // Type a token and apply; a bare `file` is a case-sensitive glob
+    // that would match no entry, so the substring match needs `re:`.
+    for c in "re:file".chars() {
         press(&mut session, KeyCode::Char(c));
     }
     assert_eq!(
@@ -617,7 +625,10 @@ fn filter_panel_flow_from_open_to_applied_filter() {
         Some(SessionAction::None)
     );
     assert_eq!(session.ui.mode, SessionMode::Normal);
-    assert_eq!(session.ui.name_filter.as_ref().unwrap().pattern, "file");
+    assert_eq!(
+        session.ui.name_filter.as_ref().unwrap().def.pattern,
+        "re:file"
+    );
 
     // The filter is effective: only `file.txt` remains visible.
     let names: Vec<&str> = session
