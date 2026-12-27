@@ -82,6 +82,19 @@ pub(crate) enum TuiError {
         #[source]
         source: Box<Self>,
     },
+
+    /// A patch could not be parsed or applied. The message names the
+    /// patch file; the source carries the parsing or hunk failure.
+    #[error("failed to {action} patch {}: {source}", path.display())]
+    Patch {
+        /// What was attempted, e.g. `apply`.
+        action: &'static str,
+        /// The patch file involved.
+        path: PathBuf,
+        /// The underlying patch error.
+        #[source]
+        source: cocomo_lib::PatchError,
+    },
 }
 
 impl TuiError {

@@ -562,6 +562,35 @@ fn export_patch_flow_from_open_to_export_action() {
 }
 
 #[test]
+fn apply_patch_flow_from_open_to_apply_action() {
+    let mut session = text_session();
+
+    // `P` opens the modal; `Tab` focuses the side selector, `Down` flips
+    // it; `Tab` back to the path input; typing edits the path; `Enter`
+    // dispatches the apply.
+    assert_eq!(
+        press(&mut session, KeyCode::Char('P')),
+        Some(SessionAction::None)
+    );
+    assert!(matches!(session.ui.mode, SessionMode::ApplyPatch { .. }));
+    press(&mut session, KeyCode::Tab);
+    press(&mut session, KeyCode::Down);
+    press(&mut session, KeyCode::Tab);
+    for c in "fixes/one.patch".chars() {
+        press(&mut session, KeyCode::Char(c));
+    }
+    let action = press(&mut session, KeyCode::Enter);
+    let Some(SessionAction::ApplyPatch { side, patch_path }) = action else {
+        panic!("expected ApplyPatch, got {action:?}");
+    };
+    assert_eq!(side, cocomo_lib::TextSide::Right);
+    assert_eq!(patch_path, std::path::PathBuf::from("fixes/one.patch"));
+    // The modal stays open until the controller closes it on success;
+    // the pure key flow only dispatches the action.
+    assert!(matches!(session.ui.mode, SessionMode::ApplyPatch { .. }));
+}
+
+#[test]
 fn swap_sides_mirrors_a_folder_session() {
     let mut session = dir_session();
     session.ui.table_state.select(Some(1));

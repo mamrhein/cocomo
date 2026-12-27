@@ -46,11 +46,11 @@ use ratatui_kit::{
 use crate::{
     diff_model::diff_group_starts,
     state::{
-        ChunkFilter, ExportPatchDraft, FilterDraft, FilterFocus, FilterRow,
-        NamePattern, NewSessionDraft, NewSessionFocus, ReportDraft,
-        ReportFocus, ReportSelection, SessionAction, SessionContent,
-        SessionMode, SessionView, StatusFilter, TextSide, TransferChoice,
-        TransferOp, transferable_sides,
+        ApplyPatchDraft, ChunkFilter, ExportPatchDraft, FilterDraft,
+        FilterFocus, FilterRow, NamePattern, NewSessionDraft, NewSessionFocus,
+        ReportDraft, ReportFocus, ReportSelection, SessionAction,
+        SessionContent, SessionMode, SessionView, StatusFilter, TextSide,
+        TransferChoice, TransferOp, transferable_sides,
     },
 };
 
@@ -225,6 +225,8 @@ pub enum Cmd {
     OpenReport,
     /// Open the export-patch modal (`p`, text sessions; issue #94).
     ExportPatch,
+    /// Open the apply-patch modal (`P`, text sessions; issue #94).
+    ApplyPatch,
     /// Open the session info modal (`I`).
     OpenSessionInfo,
     /// Re-run the current comparison.
@@ -744,6 +746,13 @@ const KEYMAP: &[KeyBinding] = &[
         scope: KeyScope::TextNormal,
         cmd: Cmd::ExportPatch,
         help: Some(("p", "export patch")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('P'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::ApplyPatch,
+        help: Some(("P", "apply patch")),
     },
     // The filter panel opens on a text tab as well, listing the chunk
     // groups instead of the folder statuses.
@@ -1428,6 +1437,9 @@ pub fn handle_session_key(
         SessionMode::ExportPatch { .. } => {
             return handle_export_patch_key(session, key);
         }
+        SessionMode::ApplyPatch { .. } => {
+            return handle_apply_patch_key(session, key);
+        }
         SessionMode::SyncConfirm => {
             return handle_sync_confirm_key(session, key);
         }
@@ -1603,6 +1615,12 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         Cmd::ExportPatch => {
             session.ui.mode = SessionMode::ExportPatch {
                 draft: Box::new(ExportPatchDraft::default()),
+            };
+            SessionAction::None
+        }
+        Cmd::ApplyPatch => {
+            session.ui.mode = SessionMode::ApplyPatch {
+                draft: Box::new(ApplyPatchDraft::default()),
             };
             SessionAction::None
         }
@@ -2398,6 +2416,75 @@ fn export_patch_action(session: &mut SessionView) -> SessionAction {
     }
     SessionAction::ExportPatch {
         destination: PathBuf::from(destination),
+    }
+}
+
+/// Handle a key while the apply-patch modal is open.
+///
+/// `Enter` submits (see [`apply_patch_action`]), `Esc` closes the modal,
+/// `Tab` cycles the focus between the side selector and the path input,
+/// `Up`/`Down` while the selector is focused flip the target side, and
+/// every other editable key edits the path buffer. Keys the modal does not
+/// own fall through to the shell like in the export-patch modal.
+fn handle_apply_patch_key(
+    session: &mut SessionView,
+    key: KeyEvent,
+) -> Option<SessionAction> {
+    if key.code == KeyCode::Enter {
+        return Some(apply_patch_action(session));
+    }
+    if let Some(cmd) = lookup(KeyScope::PatchModal, key) {
+        return Some(match cmd {
+            Cmd::PanelClose => {
+                session.ui.mode = SessionMode::Normal;
+                SessionAction::None
+            }
+            Cmd::PanelFocusNext => {
+                if let SessionMode::ApplyPatch { draft } = &mut session.ui.mode
+                {
+                    draft.focus_path = !draft.focus_path;
+                }
+                SessionAction::None
+            }
+            _ => SessionAction::None,
+        });
+    }
+    if let SessionMode::ApplyPatch { draft } = &mut session.ui.mode {
+        if !draft.focus_path && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            draft.side = draft.side.other();
+            return Some(SessionAction::None);
+        }
+        if draft.focus_path
+            && edit_text(&mut draft.patch_path, &mut draft.cursor, key)
+        {
+            draft.error = None;
+            return Some(SessionAction::None);
+        }
+    }
+    None
+}
+
+/// Build the apply action from the modal draft.
+///
+/// An empty path keeps the modal open with a validation message; otherwise
+/// the controller reads the patch file and applies it to the draft's side.
+fn apply_patch_action(session: &mut SessionView) -> SessionAction {
+    let (side, patch_path) = match &session.ui.mode {
+        SessionMode::ApplyPatch { draft } => {
+            (draft.side, draft.patch_path.trim().to_string())
+        }
+        _ => return SessionAction::None,
+    };
+    if patch_path.is_empty() {
+        if let SessionMode::ApplyPatch { draft } = &mut session.ui.mode {
+            draft.error = Some("Enter a patch file path.".to_string());
+        }
+        return SessionAction::None;
+    }
+    SessionAction::ApplyPatch {
+        side,
+        patch_path: PathBuf::from(patch_path),
     }
 }
 
@@ -3242,6 +3329,8 @@ mod tests {
         assert_eq!(press(&mut session, KeyCode::Char('q')), None);
         // The two-step sync keys `P`/`e` are gone; `S` is the only sync
         // entry point, and the operation is no longer cycled with `m`.
+        // `P` now opens the apply-patch modal, but only in text sessions,
+        // so it stays unbound here.
         assert_eq!(press(&mut session, KeyCode::Char('P')), None);
         assert_eq!(press(&mut session, KeyCode::Char('e')), None);
         assert_eq!(press(&mut session, KeyCode::Char('m')), None);
@@ -4291,6 +4380,105 @@ mod tests {
         };
         assert!(draft.error.is_none());
         assert_eq!(draft.destination, "a");
+    }
+
+    #[test]
+    fn apply_patch_modal_opens_on_capital_p_in_a_text_session() {
+        let mut session = text_session();
+        assert_eq!(
+            press(&mut session, KeyCode::Char('P')),
+            Some(SessionAction::None)
+        );
+        let SessionMode::ApplyPatch { draft } = &session.ui.mode else {
+            panic!("capital P must open the apply-patch modal");
+        };
+        // The draft starts on the left side with the path input focused.
+        assert_eq!(draft.side, TextSide::Left);
+        assert!(draft.focus_path);
+        // `Esc` closes the modal without dispatching anything.
+        assert_eq!(
+            press(&mut session, KeyCode::Esc),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+    }
+
+    #[test]
+    fn apply_patch_modal_tab_cycles_focus_and_arrows_flip_side() {
+        let mut session = text_session();
+        press(&mut session, KeyCode::Char('P'));
+        // `Tab` moves the focus from the path input to the side selector.
+        assert_eq!(
+            press(&mut session, KeyCode::Tab),
+            Some(SessionAction::None)
+        );
+        let SessionMode::ApplyPatch { draft } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert!(!draft.focus_path);
+        // With the selector focused, `Down` flips the target side, and a
+        // typed character does not leak into the path buffer.
+        press(&mut session, KeyCode::Down);
+        let SessionMode::ApplyPatch { draft, .. } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert_eq!(draft.side, TextSide::Right);
+        press(&mut session, KeyCode::Char('x'));
+        let SessionMode::ApplyPatch { draft, .. } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert_eq!(draft.side, TextSide::Right);
+        assert!(draft.patch_path.is_empty());
+        // A second `Tab` focuses the path input again, where text edits
+        // land instead.
+        press(&mut session, KeyCode::Tab);
+        press(&mut session, KeyCode::Char('a'));
+        let SessionMode::ApplyPatch { draft, .. } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert_eq!(draft.patch_path, "a");
+    }
+
+    #[test]
+    fn apply_patch_modal_applies_on_enter_with_a_path() {
+        let mut session = text_session();
+        press(&mut session, KeyCode::Char('P'));
+        for c in "fix.patch".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // The default draft targets the left side.
+        match press(&mut session, KeyCode::Enter) {
+            Some(SessionAction::ApplyPatch { side, patch_path }) => {
+                assert_eq!(side, TextSide::Left);
+                assert_eq!(patch_path, PathBuf::from("fix.patch"));
+            }
+            other => panic!("expected ApplyPatch, got {other:?}"),
+        }
+        // The modal stays open until the controller closes it on
+        // success, like the export-patch modal.
+        assert!(matches!(session.ui.mode, SessionMode::ApplyPatch { .. }));
+    }
+
+    #[test]
+    fn apply_patch_modal_requires_a_path() {
+        let mut session = text_session();
+        press(&mut session, KeyCode::Char('P'));
+        // An empty path keeps the modal open with a message.
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let SessionMode::ApplyPatch { draft } = &session.ui.mode else {
+            panic!("modal must stay open without a path");
+        };
+        assert!(draft.error.is_some());
+        // Typing clears the validation message again.
+        press(&mut session, KeyCode::Char('a'));
+        let SessionMode::ApplyPatch { draft } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert!(draft.error.is_none());
+        assert_eq!(draft.patch_path, "a");
     }
 
     #[test]

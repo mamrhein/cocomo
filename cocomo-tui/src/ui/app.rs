@@ -25,6 +25,7 @@ use ratatui_kit::{
 };
 
 use super::{
+    apply_patch::ApplyPatchModal,
     dir_compare::DirCompareView,
     export_patch::ExportPatchModal,
     filter_panel::FilterPanel,
@@ -624,6 +625,7 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             SettingsModal()
             ReportModal()
             ExportPatchModal()
+            ApplyPatchModal()
             SessionInfoModal()
             // Full keymap reference behind F1 (idea d3). The framework
             // modal owns an exclusive input layer while open and closes on
@@ -855,9 +857,9 @@ mod render_tests {
     use crate::{
         menu::{MenuEntry, MenuView},
         state::{
-            APP_STATE, AppState, ChunkFilter, ExportPatchDraft, NamePattern,
-            NewSessionDraft, SessionMode, SessionView, TextRules, TextSource,
-            TransferOp,
+            APP_STATE, AppState, ApplyPatchDraft, ChunkFilter,
+            ExportPatchDraft, NamePattern, NewSessionDraft, SessionMode,
+            SessionView, TextRules, TextSide, TextSource, TransferOp,
         },
         ui::{frame::SPINNER_FRAMES, theme::cocomo_palette},
     };
@@ -1622,6 +1624,29 @@ mod render_tests {
         assert!(screen.contains("out.patch"), "{screen}");
         assert!(screen.contains("Enter an output path."), "{screen}");
         assert!(screen.contains("Enter"), "{screen}");
+    }
+
+    #[test]
+    fn apply_patch_modal_shows_the_side_and_path_inputs() {
+        let mut app = text_session_state();
+        app.active_mut().unwrap().ui.mode = SessionMode::ApplyPatch {
+            draft: Box::new(ApplyPatchDraft {
+                patch_path: "fix.patch".to_string(),
+                cursor: 9,
+                side: TextSide::Right,
+                focus_path: true,
+                error: Some("Enter a patch file path.".to_string()),
+            }),
+        };
+        let screen = render(app);
+        assert!(screen.contains("Apply patch"), "{screen}");
+        assert!(screen.contains("fix.patch"), "{screen}");
+        // The side selector renders both options with the right side
+        // selected.
+        assert!(screen.contains("left"), "{screen}");
+        assert!(screen.contains("right"), "{screen}");
+        assert!(screen.contains("Enter a patch file path."), "{screen}");
+        assert!(screen.contains("Esc"), "{screen}");
     }
 }
 

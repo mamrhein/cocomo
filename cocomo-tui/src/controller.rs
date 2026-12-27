@@ -31,10 +31,11 @@ use std::{
 use cocomo_lib::{
     CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntryStatus,
     Endpoint, FsError, FsPair, Grammar, NodeFileSystem, NullPrompter,
-    Prompter, Provider, SessionConfig, SessionType as LibSessionType,
-    SyncOperation, SyncResult, SyncRules, TextContentEdit, compare_texts,
-    default_session_dir, execute_transfers,
-    generate_unified_diff_with_settings, list_saved_sessions,
+    PatchResult, Prompter, Provider, SessionConfig,
+    SessionType as LibSessionType, SyncOperation, SyncResult, SyncRules,
+    TextContentEdit, apply_patch, compare_texts, default_session_dir,
+    execute_transfers, generate_unified_diff_with_settings,
+    list_saved_sessions,
     report::generate_report,
     resolve_final_target, resolve_follow_links, sanitize_session_file_name,
     session_file_exists_in,
@@ -52,8 +53,8 @@ use crate::{
     state::{
         APP_STATE, AppState, DirView, NamePattern, NewSessionDraft,
         NewSessionFocus, SessionAction, SessionContent, SessionMode,
-        SessionView, SettingItem, StatusFilter, TextRules, TextSource,
-        TransferChoice, TransferMenuState,
+        SessionView, SettingItem, StatusFilter, TextRules, TextSide,
+        TextSource, TransferChoice, TransferMenuState,
     },
 };
 
@@ -1478,6 +1479,107 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 "Exporting patch",
             );
         }
+        SessionAction::ApplyPatch { side, patch_path } => {
+            let Some(id) = active_text_session_id() else {
+                return;
+            };
+            // A remote target is a precondition failure, not a task
+            // failure: alert right away, before anything is read.
+            let target = {
+                let state = APP_STATE.state();
+                let Some(target) =
+                    state.read().session(id).map(|s| match side {
+                        TextSide::Left => s.core.left.clone(),
+                        TextSide::Right => s.core.right.clone(),
+                    })
+                else {
+                    return;
+                };
+                target
+            };
+            if !target.is_local() {
+                report_error(format!(
+                    "Applying patches to the {} side ({}) is not supported: \
+                     patching is only supported for local files",
+                    side.label(),
+                    target.display(),
+                ));
+                return;
+            }
+            let target_path = target.path().to_path_buf();
+            spawn_task(
+                move |app| {
+                    app.session(id).and_then(TextReloadSnapshot::from_session)
+                },
+                move |snapshot| async move {
+                    let patch_text =
+                        fs_err::tokio::read_to_string(&patch_path)
+                            .await
+                            .map_err(|e| TuiError::io(&patch_path, e))?;
+                    let result = apply_patch(&target_path, &patch_text)
+                        .await
+                        .map_err(|source| TuiError::Patch {
+                            action: "apply",
+                            path: patch_path.clone(),
+                            source,
+                        })?;
+                    if let PatchResult::HunkFailed(_) = &result {
+                        // A failed hunk leaves the file untouched; the
+                        // per-hunk reasons are the message.
+                        report_error(format!("Patch not applied: {result}"));
+                        return Ok(None);
+                    }
+                    // Re-read both sides and recompute the diff so the
+                    // view shows the patched file; this mirrors the
+                    // text-reload path.
+                    let left = read_text_file(
+                        snapshot.left.fs(),
+                        snapshot.left.path(),
+                    )
+                    .await?;
+                    let right = read_text_file(
+                        snapshot.right.fs(),
+                        snapshot.right.path(),
+                    )
+                    .await?;
+                    let settings =
+                        snapshot.rules.compare_settings(&snapshot.grammar);
+                    let text_diff = compare_texts(&left, &right, &settings);
+                    Ok(Some((
+                        result,
+                        TextSource {
+                            left,
+                            right,
+                            rules: snapshot.rules,
+                        },
+                        text_diff,
+                    )))
+                },
+                move |app, outcome| {
+                    let Some((result, source, text_diff)) = outcome else {
+                        return;
+                    };
+                    let Some(s) = app.session_mut(id) else {
+                        return;
+                    };
+                    if let Some(text) = s.text_mut() {
+                        text.source = source;
+                        text.set_text_diff(Some(text_diff));
+                        // Set after the reload: `set_text_diff` clears
+                        // the notice.
+                        text.last_patch_result = Some(result.to_string());
+                    }
+                    // The modal closes only over `ApplyPatch`; a failure
+                    // never reaches here (it reports through the
+                    // `AlertModal`, leaving the draft editable).
+                    if matches!(s.ui.mode, SessionMode::ApplyPatch { .. }) {
+                        s.ui.mode = SessionMode::Normal;
+                    }
+                },
+                "Patch apply failed",
+                "Applying patch",
+            );
+        }
         SessionAction::None => {}
     }
 }
@@ -1792,6 +1894,23 @@ pub(crate) fn dispatch_export_patch_key(key: KeyEvent) -> bool {
         |s| matches!(s.ui.mode, SessionMode::ExportPatch { .. }),
         key,
     )
+}
+
+/// Handle a key press for the open apply-patch modal (Phase 2 of
+/// issue #94).
+pub(crate) fn dispatch_apply_patch_key(key: KeyEvent) -> bool {
+    dispatch_key(|s| matches!(s.ui.mode, SessionMode::ApplyPatch { .. }), key)
+}
+
+/// Record the side chosen in the open apply-patch modal draft; the
+/// selector's `on_select` handler dispatches this on a mouse click, while
+/// the keyboard flip lives in the key handler.
+pub(crate) fn select_patch_side(side: TextSide) {
+    if let Some(session) = APP_STATE.state().write().active_mut()
+        && let SessionMode::ApplyPatch { draft } = &mut session.ui.mode
+    {
+        draft.side = side;
+    }
 }
 
 /// Handle a key press for the open sync approval modal.
@@ -3461,6 +3580,120 @@ mod tests {
             text.last_patch_result.as_deref(),
             Some("No differences to export.")
         );
+    }
+
+    /// A one-hunk patch taking `left`'s content to `right`'s.
+    const CLEAN_PATCH: &str = "\
+--- a/a.txt
++++ b/a.txt
+@@ -1,3 +1,3 @@
+ alpha
+-beta
++BETA
+ gamma
+";
+
+    #[tokio::test]
+    async fn apply_patch_applies_a_clean_patch_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        fs_err::write(&left, "alpha\nbeta\ngamma\n").unwrap();
+        fs_err::write(&right, "alpha\nBETA\ngamma\n").unwrap();
+        let session = run_text_comparison(
+            Endpoint::local(left.clone()),
+            Endpoint::local(right),
+        )
+        .await
+        .unwrap();
+        let id = session.core.id;
+        let mut app = AppState::new();
+        app.add_session(session);
+        APP_STATE.set(app);
+
+        let patch_path = dir.path().join("fix.patch");
+        fs_err::write(&patch_path, CLEAN_PATCH).unwrap();
+        process_session_action(SessionAction::ApplyPatch {
+            side: TextSide::Left,
+            patch_path,
+        });
+        wait_for_tasks().await;
+
+        // The file on disk holds the patched content.
+        assert_eq!(
+            fs_err::read_to_string(&left).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
+        let state = APP_STATE.state();
+        let app = state.read();
+        let text = app.session(id).unwrap().text().unwrap();
+        // The view re-read both sides: the diff is now empty and the
+        // success notice survived the reload (`set_text_diff` clears it,
+        // so the controller sets it afterwards).
+        assert_eq!(text.source.left, "alpha\nBETA\ngamma\n");
+        assert!(
+            text.text_diff.as_ref().unwrap().is_empty(),
+            "the diff must be recomputed after patching"
+        );
+        assert_eq!(
+            text.last_patch_result.as_deref(),
+            Some("patch applied cleanly")
+        );
+        // The modal closes once the patch is applied.
+        assert_eq!(app.session(id).unwrap().ui.mode, SessionMode::Normal);
+        assert!(app.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn apply_patch_reports_a_mismatched_hunk_without_touching_the_file()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        fs_err::write(&left, "alpha\nbeta\ngamma\n").unwrap();
+        fs_err::write(&right, "alpha\nBETA\ngamma\n").unwrap();
+        let session = run_text_comparison(
+            Endpoint::local(left.clone()),
+            Endpoint::local(right),
+        )
+        .await
+        .unwrap();
+        let id = session.core.id;
+        let mut app = AppState::new();
+        app.add_session(session);
+        APP_STATE.set(app);
+
+        // The context lines name a file shape the target does not have.
+        let patch_path = dir.path().join("bad.patch");
+        fs_err::write(
+            &patch_path,
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n \
+             zeta\n-beta\n+BETA\n eta\n",
+        )
+        .unwrap();
+        process_session_action(SessionAction::ApplyPatch {
+            side: TextSide::Left,
+            patch_path,
+        });
+        wait_for_tasks().await;
+
+        // The target file is untouched and the alert names the failure.
+        assert_eq!(
+            fs_err::read_to_string(&left).unwrap(),
+            "alpha\nbeta\ngamma\n"
+        );
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert!(
+            app.error_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Patch not applied:")),
+            "{:?}",
+            app.error_message
+        );
+        let text = app.session(id).unwrap().text().unwrap();
+        assert_eq!(text.source.left, "alpha\nbeta\ngamma\n");
+        assert!(text.last_patch_result.is_none());
     }
 
     #[tokio::test]

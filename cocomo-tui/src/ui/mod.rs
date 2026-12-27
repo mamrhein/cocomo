@@ -51,6 +51,7 @@ pub(crate) fn mouse_enabled() -> bool {
 }
 
 pub(crate) mod app;
+mod apply_patch;
 mod diff_list;
 mod dir_compare;
 mod export_patch;

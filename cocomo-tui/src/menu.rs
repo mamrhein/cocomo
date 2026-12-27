@@ -263,6 +263,7 @@ pub const MENUS: &[MenuDef] = &[
             MenuEntry::Separator,
             item("Report\u{2026}", Cmd::OpenReport, MenuViews::DIR),
             item("Export patch\u{2026}", Cmd::ExportPatch, MenuViews::TEXT),
+            item("Apply patch\u{2026}", Cmd::ApplyPatch, MenuViews::TEXT),
             item("Info\u{2026}", Cmd::OpenSessionInfo, MenuViews::SESSION),
             MenuEntry::Separator,
             item("Close tab", Cmd::CloseTab, MenuViews::ALL),
@@ -1011,6 +1012,19 @@ mod tests {
                 .available(Some(MenuView::Dir), &TransferMenuState::default())
         );
         assert!(!export_patch.available(None, &TransferMenuState::default()));
+        // Apply patch mirrors the export item's availability exactly.
+        let apply_patch = leaf(sessions.entries, Cmd::ApplyPatch);
+        assert!(
+            apply_patch.available(
+                Some(MenuView::Text),
+                &TransferMenuState::default()
+            )
+        );
+        assert!(
+            !apply_patch
+                .available(Some(MenuView::Dir), &TransferMenuState::default())
+        );
+        assert!(!apply_patch.available(None, &TransferMenuState::default()));
         // Swap sides, reload, save, the settings dialog, the info modal,
         // and close-all run in either session view but stay dimmed on the
         // welcome screen (where there is nothing to save, configure, or

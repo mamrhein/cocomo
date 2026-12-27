@@ -64,6 +64,10 @@ pub enum SessionMode {
     /// draft in a box. Like [`SessionMode::Report`], it owns the text input
     /// through the shared patch-modal scope.
     ExportPatch { draft: Box<ExportPatchDraft> },
+    /// The apply-patch modal (`P`, text sessions) is open, holding its
+    /// draft in a box. Like [`SessionMode::ExportPatch`], it owns the text
+    /// input through the shared patch-modal scope.
+    ApplyPatch { draft: Box<ApplyPatchDraft> },
     /// The user is typing a search pattern (`/`); submitting jumps to the
     /// next matching row.
     Search { query: String },
@@ -628,6 +632,42 @@ pub struct ExportPatchDraft {
     pub error: Option<String>,
 }
 
+/// The state of the apply-patch modal (`P`, text sessions).
+///
+/// Like [`ExportPatchDraft`] the fields are primitives so the draft stays
+/// `PartialEq`; the patch is read from disk only when the modal is
+/// submitted. `side` names the session endpoint whose file the patch
+/// applies to, and `focus_path` decides which of the modal's two controls
+/// owns the keyboard (Tab cycles them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApplyPatchDraft {
+    /// Patch file path text.
+    pub patch_path: String,
+    /// Cursor position within [`Self::patch_path`] (character index).
+    pub cursor: usize,
+    /// Which session side the patch applies to.
+    pub side: TextSide,
+    /// Whether the path input (`true`) or the side selector (`false`)
+    /// holds the keyboard.
+    pub focus_path: bool,
+    /// Validation message shown in the modal (e.g. a missing path).
+    pub error: Option<String>,
+}
+
+impl Default for ApplyPatchDraft {
+    /// Opens with the left side selected and the path input focused, so
+    /// a pasted path can be confirmed with `Enter` right away.
+    fn default() -> Self {
+        Self {
+            patch_path: String::new(),
+            cursor: 0,
+            side: TextSide::Left,
+            focus_path: true,
+            error: None,
+        }
+    }
+}
+
 /// The entry-status class a visibility toggle affects.
 ///
 /// Used by [`crate::keys::Cmd::ToggleStatusFilter`] and the filter panel's
@@ -880,6 +920,10 @@ pub enum SessionAction {
     /// sources and write it to `destination`; the export-patch modal
     /// dispatches this on `Enter` (issue #94).
     ExportPatch { destination: PathBuf },
+    /// Apply the unified diff stored in `patch_path` to the `side`
+    /// endpoint's file of the active text session; the apply-patch modal
+    /// dispatches this on `Enter` (issue #94).
+    ApplyPatch { side: TextSide, patch_path: PathBuf },
     /// No action required.
     None,
 }
