@@ -27,10 +27,7 @@ use cocomo_lib::{
     SessionConfig, SessionSettings, SessionType, TransferAction, TransferItem,
     compare_content_pair_node, compare_defaults, compare_directories_node,
     compare_directories_pair_node, copy_defaults, execute_transfers,
-    filter::{
-        DisplayFilters as LibDisplayFilters, FilterSet, NameFilter,
-        OtherFilters, Pattern,
-    },
+    filter::{FilterSet, compile_name_filters},
     resolve_copy_options, resolve_final_target, resolve_follow_links,
 };
 use gpui::{App, Context, FocusHandle, SharedString};
@@ -451,43 +448,6 @@ fn entry_visible(
         }
         _ => true,
     }
-}
-
-/// Compile the toolbar's quick pattern and the filter editor's rules
-/// into a single [`FilterSet`].
-///
-/// The quick pattern is a whitespace-separated list of glob tokens; each
-/// rule entry carries exactly one token (the editor keeps rules apart
-/// from each other). A token prefixed with `!` excludes matching names;
-/// every other token includes them (include tokens are ORed, excludes
-/// subtract from them). Returns `None` when neither carries a token.
-fn compile_name_filter(pattern: &str, rules: &[String]) -> Option<FilterSet> {
-    let mut name_filters = Vec::new();
-    let tokens = pattern
-        .split_whitespace()
-        .chain(rules.iter().map(String::as_str));
-    for token in tokens {
-        if let Some(exclude) = token.strip_prefix('!') {
-            if !exclude.is_empty() {
-                name_filters.push(NameFilter::Exclude(Pattern::Glob(
-                    exclude.to_string(),
-                )));
-            }
-        } else {
-            name_filters
-                .push(NameFilter::Include(Pattern::Glob(token.to_string())));
-        }
-    }
-    if name_filters.is_empty() {
-        return None;
-    }
-    // Status and hidden-entry visibility stay with the GUI's own display
-    // filters; the compiled set only carries the name patterns.
-    Some(FilterSet::new(
-        &name_filters,
-        OtherFilters::default(),
-        LibDisplayFilters::all(),
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,7 +1305,7 @@ impl AppState {
     ) -> Self {
         let history = initial_history(&left, &right);
         let filter_current = config.settings.name_filter.last().cloned();
-        let name_filter = compile_name_filter(
+        let name_filter = compile_name_filters(
             filter_current.as_deref().unwrap_or(""),
             &config.settings.filter_rules,
         );
@@ -3399,7 +3359,7 @@ impl AppState {
     fn recompile_name_filter(&mut self, cx: &mut Context<Self>) {
         let pattern = self.filter_current.clone().unwrap_or_default();
         self.name_filter =
-            compile_name_filter(&pattern, &self.settings.filter_rules);
+            compile_name_filters(&pattern, &self.settings.filter_rules);
         if let Some(filter) = &self.name_filter
             && !filter.compilation_errors().is_empty()
         {
@@ -4028,7 +3988,7 @@ mod tests {
     #[test]
     fn name_filter_include_token_shows_only_matches() {
         let entries = sample_entries();
-        let filter = compile_name_filter("charlie*", &[]).unwrap();
+        let filter = compile_name_filters("charlie*", &[]).unwrap();
         let order = compute_display_order(
             &entries,
             SortKey::Name,
@@ -4042,7 +4002,7 @@ mod tests {
     #[test]
     fn name_filter_combines_include_and_exclude_tokens() {
         let entries = sample_entries();
-        let filter = compile_name_filter("*.txt !delta*", &[]).unwrap();
+        let filter = compile_name_filters("*.txt !delta*", &[]).unwrap();
         let order = compute_display_order(
             &entries,
             SortKey::Name,
@@ -4065,7 +4025,7 @@ mod tests {
             Some(dir_info("sub")),
             Some(dir_info("sub")),
         ));
-        let filter = compile_name_filter("*.rs", &[]).unwrap();
+        let filter = compile_name_filters("*.rs", &[]).unwrap();
         let order = compute_display_order(
             &entries,
             SortKey::Name,
@@ -4080,16 +4040,16 @@ mod tests {
 
     #[test]
     fn compile_name_filter_returns_none_without_tokens() {
-        assert!(compile_name_filter("", &[]).is_none());
-        assert!(compile_name_filter("   ", &[]).is_none());
-        assert!(compile_name_filter("!", &[]).is_none());
+        assert!(compile_name_filters("", &[]).is_none());
+        assert!(compile_name_filters("   ", &[]).is_none());
+        assert!(compile_name_filters("!", &[]).is_none());
     }
 
     #[test]
     fn compile_name_filter_merges_editor_rules_with_the_quick_pattern() {
         // The include rule `charlie*` joins the quick pattern's
         // includes; the exclude rule drops delta from the result.
-        let filter = compile_name_filter(
+        let filter = compile_name_filters(
             "delta*",
             &["charlie*".to_string(), "!delta.txt".to_string()],
         )
@@ -4097,6 +4057,19 @@ mod tests {
         assert!(filter.passes("charlie.txt", &DirEntryStatus::LeftOrphan));
         assert!(!filter.passes("delta.txt", &DirEntryStatus::RightNewer));
         assert!(!filter.passes("Alpha.txt", &DirEntryStatus::Same));
+    }
+
+    #[test]
+    fn compile_name_filters_prefixed_grammar() {
+        // The shared token grammar is available in the toolbar: `re:`
+        // matches via regex, `name:` matches the exact name.
+        let filter = compile_name_filters(r"re:^alpha", &[]).unwrap();
+        assert!(filter.passes("alpha.txt", &DirEntryStatus::Same));
+        assert!(!filter.passes("beta.txt", &DirEntryStatus::Same));
+
+        let filter = compile_name_filters("name:delta*.txt", &[]).unwrap();
+        assert!(filter.passes("delta*.txt", &DirEntryStatus::Same));
+        assert!(!filter.passes("delta1.txt", &DirEntryStatus::Same));
     }
 
     #[test]

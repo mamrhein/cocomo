@@ -214,6 +214,35 @@ pub struct SessionSettings {
     /// global default.
     #[serde(default)]
     pub copy_preserve_timestamps: Option<bool>,
+    /// Filter by file type: `all`, `files`, `dirs`, or `symlinks`. Kept
+    /// as a string so the TOML stays human-readable like
+    /// [`show_statuses`](Self::show_statuses).
+    #[serde(default = "default_file_type")]
+    pub file_type: String,
+    /// Hide operating-system metadata entries, see
+    /// [`is_system_name`](crate::filter::is_system_name).
+    #[serde(default)]
+    pub ignore_system: bool,
+    /// Only show entries whose size in bytes is at least this value.
+    /// `None` leaves sizes unfiltered.
+    #[serde(default)]
+    pub size_min: Option<u64>,
+    /// Only show entries whose size in bytes is below this value.
+    /// `None` leaves sizes unfiltered.
+    #[serde(default)]
+    pub size_max: Option<u64>,
+    /// Only show entries modified at or after this RFC 3339 timestamp.
+    /// `None` leaves dates unfiltered.
+    #[serde(default)]
+    pub date_after: Option<String>,
+    /// Only show entries modified before this RFC 3339 timestamp.
+    /// `None` leaves dates unfiltered.
+    #[serde(default)]
+    pub date_before: Option<String>,
+    /// Regular expression the file content must match to show the entry.
+    /// `None` disables content filtering.
+    #[serde(default)]
+    pub content_filter: Option<String>,
 }
 
 impl Default for SessionSettings {
@@ -234,6 +263,13 @@ impl Default for SessionSettings {
             copy_preserve_links: None,
             copy_preserve_mode: None,
             copy_preserve_timestamps: None,
+            file_type: default_file_type(),
+            ignore_system: false,
+            size_min: None,
+            size_max: None,
+            date_after: None,
+            date_before: None,
+            content_filter: None,
         }
     }
 }
@@ -263,6 +299,10 @@ pub struct ColorOverrides {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_file_type() -> String {
+    "all".to_string()
 }
 
 /// Resolve the effective copy options for a session.
@@ -904,6 +944,74 @@ mod tests {
             settings.show_statuses,
             DirEntryStatus::all_bit_names().map(str::to_string).to_vec()
         );
+        assert_eq!(settings.file_type, "all");
+        assert!(!settings.ignore_system);
+        assert_eq!(settings.size_min, None);
+        assert_eq!(settings.size_max, None);
+        assert_eq!(settings.date_after, None);
+        assert_eq!(settings.date_before, None);
+        assert_eq!(settings.content_filter, None);
+    }
+
+    #[test]
+    fn session_settings_old_toml_loads_with_filter_defaults() {
+        // Session files written before the filter fields existed must
+        // keep loading; every new field falls back to its default.
+        let toml_str = "\
+name = \"Old\"
+type = \"DirCompare\"
+
+[left]
+provider = \"local\"
+path = \"/x\"
+
+[right]
+provider = \"local\"
+path = \"/y\"
+";
+        let loaded = SessionConfig::from_toml(toml_str).unwrap();
+        assert_eq!(loaded.settings.file_type, "all");
+        assert!(!loaded.settings.ignore_system);
+        assert_eq!(loaded.settings.size_min, None);
+        assert_eq!(loaded.settings.size_max, None);
+        assert_eq!(loaded.settings.date_after, None);
+        assert_eq!(loaded.settings.date_before, None);
+        assert_eq!(loaded.settings.content_filter, None);
+    }
+
+    #[test]
+    fn session_settings_filter_round_trip() {
+        let config = SessionConfig {
+            name: "Filtered".to_string(),
+            session_type: SessionType::DirCompare,
+            left: ProviderRef {
+                provider: "local".to_string(),
+                path: PathBuf::from("/x"),
+                profile: None,
+            },
+            right: ProviderRef {
+                provider: "local".to_string(),
+                path: PathBuf::from("/y"),
+                profile: None,
+            },
+            center: None,
+            settings: SessionSettings {
+                file_type: "files".to_string(),
+                ignore_system: true,
+                size_min: Some(1024),
+                size_max: Some(1048576),
+                date_after: Some("2026-01-01T00:00:00+00:00".to_string()),
+                date_before: Some("2026-07-01T00:00:00+00:00".to_string()),
+                content_filter: Some("TODO".to_string()),
+                ..SessionSettings::default()
+            },
+        };
+
+        let toml_str = config.to_toml().unwrap();
+        assert!(toml_str.contains("file_type = \"files\""));
+        assert!(toml_str.contains("ignore_system = true"));
+        let loaded = SessionConfig::from_toml(&toml_str).unwrap();
+        assert_eq!(loaded.settings, config.settings);
     }
 
     #[test]

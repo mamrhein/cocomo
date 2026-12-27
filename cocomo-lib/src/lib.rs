@@ -119,7 +119,9 @@ pub use hash::{
     ContentCache, ContentCacheConfig, ContentId, hash_and_cache_node,
     hash_bytes, hash_file_node,
 };
-pub use human::{format_date, format_size, sanitize_name};
+pub use human::{
+    ParseSizeError, format_date, format_size, parse_size, sanitize_name,
+};
 pub use identity::{DirId, FileId, FileSystemId, NodeId};
 pub use local::LocalFs;
 pub use merge::{MergeKind, MergeResult, MergeSection, merge_texts};
