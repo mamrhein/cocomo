@@ -909,6 +909,12 @@ pub enum SessionAction {
     OpenSessionBrowser,
     /// Load a session config from a file.
     LoadSession { path: PathBuf },
+    /// Open the app-level snapshot browser and list snapshot files
+    /// (issue #170).
+    OpenSnapshotBrowser,
+    /// Show a summary of the snapshot the browser selected. Phase 3 will
+    /// upgrade this entry point to start a comparison against it.
+    ShowSnapshotInfo { path: PathBuf },
     /// Execute the transfers the dialog confirmed on the selected entry,
     /// then re-run the comparison so the view reflects the change.
     Transfer { items: Vec<TransferItem> },
@@ -2171,6 +2177,20 @@ pub struct AppState {
     /// The browser lives at app level (not in a session mode) so it works
     /// on the welcome screen, where no session could carry it.
     pub session_browser: Option<Vec<String>>,
+    /// The open snapshot browser modal.
+    ///
+    /// `None` means the browser is closed; `Some` holds the snapshot
+    /// listings the browser shows, empty until the listing task fills
+    /// them. Like [`AppState::session_browser`] it lives at app level (not
+    /// in a session mode) so it works on the welcome screen, where no
+    /// session could carry it.
+    pub snapshot_browser: Option<Vec<crate::snapshot_model::SnapshotListing>>,
+    /// The snapshot info alert, shown when the browser selects a snapshot.
+    ///
+    /// `None` means no alert is open; `Some` holds the summary text of the
+    /// selected snapshot (issue #170). Phase 3 replaces this alert with
+    /// starting a comparison against the snapshot.
+    pub snapshot_info: Option<String>,
     /// The open new-comparison prompt.
     ///
     /// `None` means the prompt is closed; `Some` holds the two endpoint
@@ -2251,6 +2271,8 @@ impl AppState {
             active_tab: 0,
             menu: None,
             session_browser: None,
+            snapshot_browser: None,
+            snapshot_info: None,
             new_session: None,
             show_help: false,
             show_shortcuts: false,

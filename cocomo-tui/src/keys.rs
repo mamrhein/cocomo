@@ -16,6 +16,7 @@
 //! bindings to the two session views, [`KeyScope::Menu`] to an open menu
 //! dropdown, [`KeyScope::Dialog`] to the open
 //! transfer dialog, [`KeyScope::FilterPanel`], [`KeyScope::SessionBrowser`],
+//! [`KeyScope::SnapshotBrowser`],
 //! [`KeyScope::Settings`] and [`KeyScope::Report`] to the modal panels,
 //! [`KeyScope::SyncConfirm`] to the sync approval modal,
 //! [`KeyScope::SaveOverwrite`] to the save-overwrite prompt,
@@ -95,6 +96,9 @@ pub enum KeyScope {
     /// The session browser modal is open. `j`/`k`/`Enter` are owned by its
     /// `OptionList` child and deliberately not listed.
     SessionBrowser,
+    /// The snapshot browser modal is open. `j`/`k`/`Enter` are owned by
+    /// its `OptionList` child and deliberately not listed.
+    SnapshotBrowser,
     /// The new-comparison prompt is open. `Tab` switches the focused
     /// buffer; the editing keys belong to the focused `Input` and are
     /// deliberately not listed.
@@ -219,6 +223,8 @@ pub enum Cmd {
     StartSaveSession,
     /// Open the session browser modal and list saved sessions (`O`).
     OpenSessionBrowser,
+    /// Open the snapshot browser modal and list snapshot files (`b`).
+    OpenSnapshotBrowser,
     /// Open the settings modal (`,`).
     OpenSettings,
     /// Open the report modal (`R`).
@@ -543,6 +549,13 @@ const KEYMAP: &[KeyBinding] = &[
         scope: KeyScope::DirNormal,
         cmd: Cmd::CaptureSnapshot,
         help: Some(("t", "snapshot")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('b'),
+        modifiers: NONE,
+        scope: KeyScope::DirNormal,
+        cmd: Cmd::OpenSnapshotBrowser,
+        help: Some(("b", "snapshots")),
     },
     KeyBinding {
         key: KeyCode::Char('s'),
@@ -890,6 +903,14 @@ const KEYMAP: &[KeyBinding] = &[
         modifiers: NONE,
         scope: KeyScope::SessionBrowser,
         cmd: Cmd::SessionNew,
+        help: None,
+    },
+    // -- Snapshot browser modal. --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotBrowser,
+        cmd: Cmd::PanelClose,
         help: None,
     },
     // -- New-comparison prompt (its own input layer; the focused `Input`
@@ -1611,6 +1632,11 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             // session untouched; the controller opens it and lists the
             // saved sessions.
             SessionAction::OpenSessionBrowser
+        }
+        Cmd::OpenSnapshotBrowser => {
+            // The snapshot browser lives at app level too; the controller
+            // opens it and lists the snapshot files.
+            SessionAction::OpenSnapshotBrowser
         }
         Cmd::OpenSettings => {
             session.ui.mode = SessionMode::Settings;

@@ -40,6 +40,7 @@ use super::{
     session_browser::SessionBrowser,
     session_info::SessionInfoModal,
     settings_modal::SettingsModal,
+    snapshot_browser::SnapshotBrowser,
     sync_confirm::SyncConfirmModal,
     tab_bar::TabBar,
     text_confirm::TextConfirmModal,
@@ -533,6 +534,11 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // message (see `error_dialog_size`).
     let (error_width, error_height) =
         error_dialog_size(error_message.as_ref(), cols);
+    // Snapshot info alert text (cloned for the same reason); sized with the
+    // same helper as the error alert.
+    let snapshot_info = app.snapshot_info.clone();
+    let (snapshot_info_width, snapshot_info_height) =
+        error_dialog_size(snapshot_info.as_ref(), cols);
     let show_shortcuts = app.show_shortcuts;
     let quit_armed = app.quit_armed;
 
@@ -622,6 +628,22 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // open at a time).
             FilterPanel()
             SessionBrowser()
+            // Snapshot browser (issue #170) and its info alert, both
+            // driven by app-level slots so they also work on the welcome
+            // screen. The alert stacks over the browser, which the
+            // browser closes itself on selection.
+            SnapshotBrowser()
+            AlertModal(
+                open: snapshot_info.is_some(),
+                width: Constraint::Length(snapshot_info_width),
+                height: Constraint::Length(snapshot_info_height),
+                title: Line::from(" Snapshot "),
+                message: snapshot_info.unwrap_or_default(),
+                close_hint: Line::from("Enter / Esc").centered(),
+                on_close: move |_: ()| {
+                    controller::close_snapshot_info();
+                },
+            )
             SettingsModal()
             ReportModal()
             ExportPatchModal()
@@ -1421,6 +1443,68 @@ mod render_tests {
         let screen = render(app);
         assert!(screen.contains("No saved sessions yet."), "{screen}");
         assert!(!screen.contains('\u{25b8}'), "{screen}");
+    }
+
+    /// A listing with a fixed timestamp for render assertions.
+    fn snapshot_listing(root: &str) -> crate::snapshot_model::SnapshotListing {
+        use chrono::{Local, TimeZone};
+        crate::snapshot_model::SnapshotListing {
+            path: format!("/snaps/{root}.snap").into(),
+            id: "11111111-2222-4333-8444-555555555555".into(),
+            created_at: Local
+                .with_ymd_and_hms(2026, 12, 20, 9, 30, 0)
+                .unwrap(),
+            provider: "file".into(),
+            root: root.into(),
+            labels: vec!["before-deploy".into()],
+            entry_count: 7,
+        }
+    }
+
+    #[test]
+    fn snapshot_browser_lists_the_snapshots_newest_first() {
+        let mut app = AppState::new();
+        let mut older = snapshot_listing("/srv/older");
+        older.created_at -= chrono::Duration::hours(24);
+        app.snapshot_browser =
+            Some(vec![snapshot_listing("/srv/newer"), older]);
+        let screen = render(app);
+        assert!(screen.contains("Snapshots"), "{screen}");
+        assert!(screen.contains("/srv/newer"), "{screen}");
+        assert!(screen.contains("/srv/older"), "{screen}");
+        // The rows carry the short id and the hint column; the first row
+        // is the newest, seeded with the cursor.
+        let newer_row = row_with(&screen, "/srv/newer");
+        assert!(newer_row.contains("11111111"), "{newer_row}");
+        assert!(newer_row.contains('\u{25b8}'), "{newer_row}");
+        assert!(newer_row.contains("file \u{b7} 7 items"), "{newer_row}");
+        assert!(screen.contains("Enter info"), "{screen}");
+        assert!(screen.contains("Esc cancel"), "{screen}");
+    }
+
+    #[test]
+    fn snapshot_browser_placeholders_while_the_list_is_empty() {
+        // Like the session browser the listing arrives asynchronously, so
+        // the modal opens with a placeholder and no cursor row.
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        let screen = render(app);
+        assert!(screen.contains("No snapshots yet"), "{screen}");
+        assert!(!screen.contains('\u{25b8}'), "{screen}");
+    }
+
+    #[test]
+    fn snapshot_info_alert_shows_the_summary() {
+        let mut app = AppState::new();
+        app.snapshot_info = Some(snapshot_listing("/srv/data").info_text());
+        let screen = render(app);
+        assert!(screen.contains("Snapshot"), "{screen}");
+        assert!(
+            screen.contains("11111111-2222-4333-8444-555555555555"),
+            "{screen}"
+        );
+        assert!(screen.contains("/srv/data"), "{screen}");
+        assert!(screen.contains("before-deploy"), "{screen}");
     }
 
     #[test]

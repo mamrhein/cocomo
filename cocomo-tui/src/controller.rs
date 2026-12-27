@@ -32,11 +32,11 @@ use cocomo_lib::{
     CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntryStatus,
     Endpoint, FsError, FsPair, Grammar, NodeFileSystem, NullPrompter,
     PatchResult, Prompter, Provider, ProviderId, SessionConfig,
-    SessionType as LibSessionType, SnapshotManager, SyncOperation, SyncResult,
-    SyncRules, TextContentEdit, apply_patch, capture_snapshot_node,
-    compare_texts, default_session_dir, default_snapshot_dir,
-    execute_transfers, generate_unified_diff_with_settings,
-    list_saved_sessions,
+    SessionType as LibSessionType, Snapshot, SnapshotManager, SyncOperation,
+    SyncResult, SyncRules, TextContentEdit, apply_patch,
+    capture_snapshot_node, compare_texts, default_session_dir,
+    default_snapshot_dir, execute_transfers,
+    generate_unified_diff_with_settings, list_saved_sessions,
     report::generate_report,
     resolve_final_target, resolve_follow_links, sanitize_session_file_name,
     session_file_exists_in,
@@ -51,6 +51,7 @@ use crate::{
     keys::{self, Cmd, dialog_choice, handle_session_key, navigate},
     menu::{self, MenuEntry, MenuState},
     session_store::session_to_config,
+    snapshot_model::{SnapshotListing, sort_listings},
     state::{
         APP_STATE, AppState, DirView, NamePattern, NewSessionDraft,
         NewSessionFocus, SessionAction, SessionContent, SessionMode,
@@ -1329,6 +1330,92 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 "Loading session",
             );
         }
+        SessionAction::OpenSnapshotBrowser => {
+            // Same app-level open as the session browser: drop any open
+            // session modal so the two browsers never coexist, then fill
+            // the list asynchronously.
+            {
+                let state = APP_STATE.state();
+                let mut app = state.write();
+                if let Some(session) = app.active_mut()
+                    && !matches!(session.ui.mode, SessionMode::Normal)
+                {
+                    session.ui.mode = SessionMode::Normal;
+                }
+                app.snapshot_browser = Some(Vec::new());
+            }
+            spawn_task(
+                |_| Some(()),
+                |_| async move {
+                    let manager = SnapshotManager::new(default_snapshot_dir());
+                    let mut files = manager.list_snapshot_files().await?;
+                    // read_dir order is unspecified; sorting by file name
+                    // gives equal-timestamp listings a stable order before
+                    // `sort_listings` sorts by time.
+                    files.sort();
+                    let mut listings = Vec::with_capacity(files.len());
+                    let mut corrupt = Vec::new();
+                    for path in files {
+                        match Snapshot::load_from_file(&path).await {
+                            Ok(snapshot) => listings
+                                .push(SnapshotListing::new(path, &snapshot)),
+                            Err(_) => corrupt.push(path),
+                        }
+                    }
+                    sort_listings(&mut listings);
+                    Ok((listings, corrupt))
+                },
+                |app, (listings, corrupt)| {
+                    // Only apply the listing while the browser is still
+                    // open; the list lives in the app-level state.
+                    if let Some(list) = &mut app.snapshot_browser {
+                        *list = listings;
+                    }
+                    // A snapshot file that fails to load is usually a
+                    // hand-edited or half-written `.snap`; report it once
+                    // so the user knows why a row is missing, without
+                    // hiding the listings that did load.
+                    if !corrupt.is_empty() {
+                        let plural = if corrupt.len() == 1 { "" } else { "s" };
+                        let names = corrupt
+                            .iter()
+                            .take(3)
+                            .map(|p| {
+                                p.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let suffix = if corrupt.len() > 3 {
+                            format!(", and {} more", corrupt.len() - 3)
+                        } else {
+                            String::new()
+                        };
+                        app.error_message = Some(format!(
+                            "Skipped {} unreadable snapshot file{plural}: \
+                             {names}{suffix}",
+                            corrupt.len(),
+                        ));
+                    }
+                },
+                "Failed to list snapshots",
+                "Listing snapshots",
+            );
+        }
+        SessionAction::ShowSnapshotInfo { path } => {
+            spawn_task(
+                |_| Some(()),
+                move |_| async move {
+                    let snapshot = Snapshot::load_from_file(&path).await?;
+                    Ok(SnapshotListing::new(path, &snapshot).info_text())
+                },
+                |app, info| app.snapshot_info = Some(info),
+                "Snapshot load failed",
+                "Loading snapshot",
+            );
+        }
         SessionAction::Transfer { items } => {
             let Some(id) = active_session_id() else {
                 return;
@@ -1797,6 +1884,28 @@ pub(crate) fn dispatch_browser_key(key: KeyEvent) -> bool {
     }
 }
 
+/// Handle a key press for the open snapshot browser modal.
+///
+/// App-level, like [`dispatch_browser_key`]: the browser owns only `Esc`,
+/// which closes it; `j`/`k`/`Enter` belong to its `OptionList` child.
+pub(crate) fn dispatch_snapshot_browser_key(key: KeyEvent) -> bool {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if app.snapshot_browser.is_none() {
+        return false;
+    }
+    let Some(cmd) = keys::lookup(keys::KeyScope::SnapshotBrowser, key) else {
+        return false;
+    };
+    match cmd {
+        Cmd::PanelClose => {
+            app.snapshot_browser = None;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Handle a key press on the welcome screen.
 ///
 /// The welcome screen owns only `n` (open the new-comparison prompt); any
@@ -2171,6 +2280,31 @@ pub(crate) fn load_saved_session(name: String) {
         default_session_dir().join(format!("{name}.toml"))
     };
     process_session_action(SessionAction::LoadSession { path });
+}
+
+/// Show the info alert for the snapshot `listing` and close the browser.
+///
+/// Dispatched by the snapshot browser's `Select` on `Enter` (issue #170).
+/// Phase 3 upgrades this entry point to start a comparison against the
+/// snapshot; until then the alert is the whole interaction, so the
+/// browser closes to give the alert its focus.
+pub(crate) fn show_snapshot_info(listing: SnapshotListing) {
+    {
+        let state = APP_STATE.state();
+        let mut app = state.write();
+        if app.snapshot_browser.is_none() {
+            return;
+        }
+        app.snapshot_browser = None;
+    }
+    process_session_action(SessionAction::ShowSnapshotInfo {
+        path: listing.path,
+    });
+}
+
+/// Close the snapshot info alert.
+pub(crate) fn close_snapshot_info() {
+    APP_STATE.state().write().snapshot_info = None;
 }
 
 /// Toggle or cycle the settings modal entry `item`.
@@ -4150,6 +4284,30 @@ mod tests {
         assert!(!draft.resolving);
     }
 
+    #[tokio::test]
+    async fn confirm_menu_item_opens_the_snapshot_browser() {
+        APP_STATE.set(dir_app_state());
+        open_menu(menu_index("Session"));
+        let sessions = menu::menu_at(menu_index("Session")).unwrap();
+        let snapshots = sessions
+            .entries
+            .iter()
+            .position(|e| e.cmd() == Some(Cmd::OpenSnapshotBrowser))
+            .unwrap();
+        let steps = (0..=snapshots)
+            .filter(|&i| sessions.entries[i].selectable())
+            .count()
+            - 1;
+        move_menu_item(steps as isize);
+        assert_eq!(confirm_menu_item(), MenuOutcome::Handled);
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert_eq!(app.menu, None);
+        // The browser opened at app level; the listing task may already
+        // have filled it, so only the open slot is asserted.
+        assert!(app.snapshot_browser.is_some());
+    }
+
     #[test]
     fn confirm_menu_item_skips_report_without_a_session() {
         APP_STATE.set(AppState::new());
@@ -4215,6 +4373,68 @@ mod tests {
             SessionMode::SaveSession { name, cursor }
                 if name == "left vs right" && *cursor == 13
         ));
+    }
+
+    #[test]
+    fn dispatch_snapshot_browser_key_closes_on_esc_without_a_session() {
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        APP_STATE.set(app);
+        // `Esc` closes the browser even on the welcome screen.
+        assert!(dispatch_snapshot_browser_key(browser_key(KeyCode::Esc)));
+        assert_eq!(APP_STATE.state().read().snapshot_browser, None);
+        // With the browser closed, no key is claimed.
+        assert!(!dispatch_snapshot_browser_key(browser_key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn dispatch_snapshot_browser_key_leaves_navigation_to_the_list() {
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        APP_STATE.set(app);
+        // `j`/`k`/`Enter` belong to the browser's `OptionList` child, so
+        // the dispatch must not claim them and the browser stays open.
+        for code in [KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Enter] {
+            assert!(!dispatch_snapshot_browser_key(browser_key(code)));
+        }
+        assert!(APP_STATE.state().read().snapshot_browser.is_some());
+    }
+
+    #[tokio::test]
+    async fn show_snapshot_info_closes_the_browser_and_loads() {
+        use crate::snapshot_model::SnapshotListing;
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        APP_STATE.set(app);
+        show_snapshot_info(SnapshotListing {
+            path: "/snaps/missing.snap".into(),
+            id: "11111111-2222-4333-8444-555555555555".into(),
+            created_at: chrono::Local::now(),
+            provider: "file".into(),
+            root: "/srv/data".into(),
+            labels: Vec::new(),
+            entry_count: 0,
+        });
+        // The browser closes right away; the info task loads the file in
+        // the background (a missing file surfaces as an error, not the
+        // info alert).
+        assert_eq!(APP_STATE.state().read().snapshot_browser, None);
+        // The load of the missing file fails; its error must not be
+        // mistaken for the info alert.
+        wait_for_tasks().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert_eq!(app.snapshot_info, None);
+        assert!(app.error_message.is_some());
+    }
+
+    #[test]
+    fn close_snapshot_info_clears_the_alert() {
+        let mut app = AppState::new();
+        app.snapshot_info = Some("Snapshot: x".into());
+        APP_STATE.set(app);
+        close_snapshot_info();
+        assert_eq!(APP_STATE.state().read().snapshot_info, None);
     }
 
     /// A press with no modifiers, for the save-name prompt's layer.

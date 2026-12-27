@@ -714,14 +714,18 @@ mod tests {
         // and dimmed on the welcome screen.
         assert_eq!(buf[(rect.x + 3, rect.y + 9)].symbol(), "C");
         assert_eq!(cell(3, 9).fg, Some(cocomo_palette().fg_dim));
-        // The "Go up" row (tenth entry) is directory-only and dimmed
+        // The "Snapshots…" row (tenth entry) is directory-only and dimmed
         // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 10)].symbol(), "G");
+        assert_eq!(buf[(rect.x + 3, rect.y + 10)].symbol(), "S");
         assert_eq!(cell(3, 10).fg, Some(cocomo_palette().fg_dim));
-        // The "Report…" row (twelfth entry) is directory-only and dimmed
+        // The "Go up" row (eleventh entry) is directory-only and dimmed
         // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 12)].symbol(), "R");
-        assert_eq!(cell(3, 12).fg, Some(cocomo_palette().fg_dim));
+        assert_eq!(buf[(rect.x + 3, rect.y + 11)].symbol(), "G");
+        assert_eq!(cell(3, 11).fg, Some(cocomo_palette().fg_dim));
+        // The "Report…" row (thirteenth entry) is directory-only and
+        // dimmed on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 13)].symbol(), "R");
+        assert_eq!(cell(3, 13).fg, Some(cocomo_palette().fg_dim));
         // The box is drawn closed on the right, i.e. it is wide enough for
         // its longest label.
         assert_eq!(

@@ -337,6 +337,55 @@ fn capture_snapshot_menu_item_shows_only_in_the_dir_view() {
 }
 
 #[test]
+fn the_b_key_opens_the_snapshot_browser() {
+    assert_eq!(
+        lookup(KeyScope::DirNormal, key(KeyCode::Char('b'))),
+        Some(Cmd::OpenSnapshotBrowser),
+    );
+    let mut session = dir_session();
+    assert_eq!(
+        press(&mut session, KeyCode::Char('b')),
+        Some(SessionAction::OpenSnapshotBrowser),
+    );
+    // The command is scoped to the directory view: the text view keeps
+    // `b` free.
+    assert_eq!(lookup(KeyScope::TextNormal, key(KeyCode::Char('b'))), None);
+    let mut text = text_session();
+    assert_eq!(press(&mut text, KeyCode::Char('b')), None);
+}
+
+#[test]
+fn the_snapshot_browser_scope_owns_only_esc() {
+    // `Esc` closes the browser; the `OptionList` child owns `j`/`k`/
+    // `Enter`, so the scope must not claim them.
+    assert_eq!(
+        lookup(KeyScope::SnapshotBrowser, key(KeyCode::Esc)),
+        Some(Cmd::PanelClose),
+    );
+    for code in [KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Enter] {
+        assert_eq!(lookup(KeyScope::SnapshotBrowser, key(code)), None);
+    }
+}
+
+#[test]
+fn snapshots_menu_item_shows_only_in_the_dir_view() {
+    let item = MENUS
+        .iter()
+        .flat_map(|menu| menu.entries.iter())
+        .find_map(|entry| match entry {
+            MenuEntry::Item(item) if item.cmd == Cmd::OpenSnapshotBrowser => {
+                Some(*item)
+            }
+            _ => None,
+        })
+        .expect("a menu carries the snapshots item");
+    assert_eq!(item.label, "Snapshots\u{2026}");
+    assert!(item.views.contains(MenuView::Dir));
+    assert!(!item.views.contains(MenuView::Text));
+    assert!(!item.views.contains(MenuView::Welcome));
+}
+
+#[test]
 fn save_key_presets_the_tab_title_as_session_name() {
     // Regression for issue #2 (defect 2): pressing `s` on a session entered
     // the save-name prompt with an empty buffer in both the dir and the

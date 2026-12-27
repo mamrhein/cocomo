@@ -12,6 +12,7 @@ categories.workspace = true
 [dependencies]
 anyhow.workspace = true
 bitflags = "2"
+chrono.workspace = true
 clap.workspace = true
 cocomo-lib.workspace = true
 dirs.workspace = true

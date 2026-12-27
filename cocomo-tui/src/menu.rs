@@ -264,6 +264,11 @@ pub const MENUS: &[MenuDef] = &[
                 Cmd::CaptureSnapshot,
                 MenuViews::DIR,
             ),
+            item(
+                "Snapshots\u{2026}",
+                Cmd::OpenSnapshotBrowser,
+                MenuViews::DIR,
+            ),
             item("Go up", Cmd::GoUp, MenuViews::DIR),
             MenuEntry::Separator,
             item("Report\u{2026}", Cmd::OpenReport, MenuViews::DIR),

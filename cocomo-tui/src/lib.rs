@@ -33,6 +33,7 @@
 pub mod diff_model;
 pub mod keys;
 pub mod menu;
+pub mod snapshot_model;
 pub mod state;
 
 pub(crate) mod cli;
