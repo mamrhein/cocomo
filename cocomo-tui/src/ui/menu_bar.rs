@@ -710,14 +710,18 @@ mod tests {
         // The "Reload" row (eighth entry) also needs a session.
         assert_eq!(buf[(rect.x + 3, rect.y + 8)].symbol(), "R");
         assert_eq!(cell(3, 8).fg, Some(cocomo_palette().fg_dim));
-        // The "Go up" row (ninth entry) is directory-only and dimmed
-        // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 9)].symbol(), "G");
+        // The "Capture snapshot…" row (ninth entry) is directory-only
+        // and dimmed on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 9)].symbol(), "C");
         assert_eq!(cell(3, 9).fg, Some(cocomo_palette().fg_dim));
-        // The "Report…" row (eleventh entry) is directory-only and dimmed
+        // The "Go up" row (tenth entry) is directory-only and dimmed
         // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 11)].symbol(), "R");
-        assert_eq!(cell(3, 11).fg, Some(cocomo_palette().fg_dim));
+        assert_eq!(buf[(rect.x + 3, rect.y + 10)].symbol(), "G");
+        assert_eq!(cell(3, 10).fg, Some(cocomo_palette().fg_dim));
+        // The "Report…" row (twelfth entry) is directory-only and dimmed
+        // on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 12)].symbol(), "R");
+        assert_eq!(cell(3, 12).fg, Some(cocomo_palette().fg_dim));
         // The box is drawn closed on the right, i.e. it is wide enough for
         // its longest label.
         assert_eq!(

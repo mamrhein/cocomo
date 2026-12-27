@@ -23,6 +23,7 @@ use cocomo_lib::{
 };
 use cocomo_tui::{
     keys::{Cmd, KeyScope, handle_session_key, lookup, run_menu_command},
+    menu::{MENUS, MenuEntry, MenuView},
     state::{
         AppState, NamePattern, NewSessionDraft, NewSessionFocus,
         SessionAction, SessionMode, SessionView, TextRules, TextSource,
@@ -297,6 +298,42 @@ fn session_keys_report_their_controller_actions() {
         press(&mut session, KeyCode::Backspace),
         Some(SessionAction::GoUp)
     );
+}
+
+#[test]
+fn the_t_key_requests_a_snapshot_capture() {
+    assert_eq!(
+        lookup(KeyScope::DirNormal, key(KeyCode::Char('t'))),
+        Some(Cmd::CaptureSnapshot),
+    );
+    let mut session = dir_session();
+    assert_eq!(
+        press(&mut session, KeyCode::Char('t')),
+        Some(SessionAction::CaptureSnapshot),
+    );
+    // The command is scoped to the directory view: the text view keeps
+    // `t` free.
+    assert_eq!(lookup(KeyScope::TextNormal, key(KeyCode::Char('t'))), None);
+    let mut text = text_session();
+    assert_eq!(press(&mut text, KeyCode::Char('t')), None);
+}
+
+#[test]
+fn capture_snapshot_menu_item_shows_only_in_the_dir_view() {
+    let item = MENUS
+        .iter()
+        .flat_map(|menu| menu.entries.iter())
+        .find_map(|entry| match entry {
+            MenuEntry::Item(item) if item.cmd == Cmd::CaptureSnapshot => {
+                Some(*item)
+            }
+            _ => None,
+        })
+        .expect("a menu carries the capture-snapshot item");
+    assert_eq!(item.label, "Capture snapshot\u{2026}");
+    assert!(item.views.contains(MenuView::Dir));
+    assert!(!item.views.contains(MenuView::Text));
+    assert!(!item.views.contains(MenuView::Welcome));
 }
 
 #[test]

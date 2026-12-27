@@ -259,6 +259,11 @@ pub const MENUS: &[MenuDef] = &[
             MenuEntry::Separator,
             item("Swap sides", Cmd::SwapSides, MenuViews::SESSION),
             item("Reload", Cmd::Reload, MenuViews::SESSION),
+            item(
+                "Capture snapshot\u{2026}",
+                Cmd::CaptureSnapshot,
+                MenuViews::DIR,
+            ),
             item("Go up", Cmd::GoUp, MenuViews::DIR),
             MenuEntry::Separator,
             item("Report\u{2026}", Cmd::OpenReport, MenuViews::DIR),

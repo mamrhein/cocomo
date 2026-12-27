@@ -158,7 +158,7 @@ pub use session::{
 pub use sftp::{SftpConfig, SftpDirId, SftpFileId, SftpFs, SftpNodeId};
 pub use snapshot::{
     ProviderId, Snapshot, SnapshotEntry, SnapshotEntryStatus, SnapshotManager,
-    capture_snapshot_node, entry_matches_node,
+    capture_snapshot_node, default_snapshot_dir, entry_matches_node,
 };
 pub use sync::{
     NameConflict, SyncOperation, SyncResult, SyncRules, plan_sync,

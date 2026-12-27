@@ -31,9 +31,10 @@ use std::{
 use cocomo_lib::{
     CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntryStatus,
     Endpoint, FsError, FsPair, Grammar, NodeFileSystem, NullPrompter,
-    PatchResult, Prompter, Provider, SessionConfig,
-    SessionType as LibSessionType, SyncOperation, SyncResult, SyncRules,
-    TextContentEdit, apply_patch, compare_texts, default_session_dir,
+    PatchResult, Prompter, Provider, ProviderId, SessionConfig,
+    SessionType as LibSessionType, SnapshotManager, SyncOperation, SyncResult,
+    SyncRules, TextContentEdit, apply_patch, capture_snapshot_node,
+    compare_texts, default_session_dir, default_snapshot_dir,
     execute_transfers, generate_unified_diff_with_settings,
     list_saved_sessions,
     report::generate_report,
@@ -464,6 +465,14 @@ fn report_error(msg: impl Into<String>) {
 /// therefore which nodes of which providers — the failure happened between.
 pub(crate) fn endpoints_label(left: &Endpoint, right: &Endpoint) -> String {
     format!("[left: {} | right: {}]", left.url(), right.url())
+}
+
+/// The snapshot identity of an endpoint: its provider scheme plus the
+/// profile its credentials resolved from, i.e. the `(scheme, profile)`
+/// pair [`ProviderId`] uses to reference providers from a snapshot file.
+fn snapshot_provider_id(endpoint: &Endpoint) -> ProviderId {
+    let reference = endpoint.to_provider_ref();
+    ProviderId::new(reference.provider, reference.profile)
 }
 
 /// Return the stable id of the active directory-comparison session, if any.
@@ -1101,12 +1110,71 @@ pub(crate) fn process_session_action(action: SessionAction) {
                         // Store the notice after the table swap: replacing
                         // the comparison clears the previous run's notice.
                         if let Some(dir) = s.dir_mut() {
-                            dir.sync_notice = notice;
+                            dir.operation_notice = notice;
                         }
                     }
                 },
                 "Sync execution failed",
                 "Syncing",
+            );
+        }
+        SessionAction::CaptureSnapshot => {
+            let Some(id) = active_dir_session_id() else {
+                return;
+            };
+            spawn_task(
+                move |app| {
+                    app.session(id).map(|s| {
+                        (
+                            s.core.name.clone(),
+                            s.core.left.clone(),
+                            s.core.right.clone(),
+                        )
+                    })
+                },
+                move |(name, left, right)| async move {
+                    let endpoints = endpoints_label(&left, &right);
+                    let manager = SnapshotManager::new(default_snapshot_dir());
+                    // One snapshot file per side; the file name is the
+                    // snapshot UUID, so the session identity is recorded
+                    // in the snapshot's labels instead.
+                    let mut counts = Vec::with_capacity(2);
+                    for (side, endpoint) in
+                        [("left", &left), ("right", &right)]
+                    {
+                        let mut snapshot = capture_snapshot_node(
+                            endpoint.fs(),
+                            snapshot_provider_id(endpoint),
+                            endpoint.path(),
+                        )
+                        .await
+                        .map_err(|e| {
+                            TuiError::from(e).with_context(endpoints.clone())
+                        })?;
+                        snapshot.labels = vec![format!("{name} ({side})")];
+                        let entries = snapshot.entry_count();
+                        manager.save_snapshot(&snapshot).await.map_err(
+                            |e| {
+                                TuiError::from(e)
+                                    .with_context(endpoints.clone())
+                            },
+                        )?;
+                        counts.push(entries);
+                    }
+                    Ok(format!(
+                        "snapshot captured: {} + {} entries",
+                        counts[0], counts[1],
+                    ))
+                },
+                move |app, notice| {
+                    if let Some(s) = app.session_mut(id)
+                        && let Some(dir) = s.dir_mut()
+                    {
+                        dir.operation_notice = Some(notice);
+                    }
+                },
+                "Snapshot capture failed",
+                "Capturing snapshot",
             );
         }
         SessionAction::ExecuteTextOp => {

@@ -160,7 +160,7 @@ pub(super) fn DirCompareView(
         )
     });
     let comparison_is_none = dir.comparison.is_none();
-    let sync_notice = dir.sync_notice.clone();
+    let operation_notice = dir.operation_notice.clone();
     let busy_label = app.busy_label();
 
     drop(app);
@@ -173,10 +173,12 @@ pub(super) fn DirCompareView(
         comparison_stats.unwrap_or_else(|| "No data".to_string()),
     ));
 
-    // The skip notice of the last sync run leads the bar until a fresh
-    // comparison drops it; the skipped entries are absent from the table,
-    // so the bar is the only place explaining why they were not synced.
-    if let Some(notice) = sync_notice {
+    // The completion notice of the last directory operation (a sync's
+    // skip notice, a snapshot capture's entry counts) leads the bar until
+    // a fresh comparison drops it; a sync's skipped entries are absent
+    // from the table, so the bar is the only place explaining why they
+    // were not synced.
+    if let Some(notice) = operation_notice {
         let mut spans =
             vec![Span::styled(notice, theme.sync_status), Span::raw("  |  ")];
         spans.append(&mut status_bar_line.spans);

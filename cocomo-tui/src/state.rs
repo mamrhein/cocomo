@@ -891,6 +891,9 @@ pub enum SessionAction {
     /// Execute the planned sync; dispatched when the confirmation modal is
     /// approved.
     ExecuteSync,
+    /// Capture point-in-time snapshots of both endpoints of the active
+    /// directory session into the default snapshot directory (issue #95).
+    CaptureSnapshot,
     /// Write the pending content-level edit of the active text session
     /// back to its files; dispatched when the content-edit confirmation
     /// modal is approved (issue #114).
@@ -1018,13 +1021,13 @@ pub struct DirView {
     /// drives the `sync` command-line command, and is snapshotted by the
     /// execute task).
     pub sync_operation: SyncOperation,
-    /// Completion notice of the last executed sync, shown in the status
-    /// bar.
+    /// Completion notice of the last directory operation (sync, snapshot
+    /// capture), shown in the status bar.
     ///
-    /// Set only when the run left entries untouched because the target
-    /// side alone was newer; a run that skipped nothing and any fresh
-    /// comparison reset it to `None`.
-    pub sync_notice: Option<String>,
+    /// A sync sets it only when the run left entries untouched because the
+    /// target side alone was newer; a run that skipped nothing and any
+    /// fresh comparison reset it to `None`.
+    pub operation_notice: Option<String>,
     /// Per-session override of the global "Follow links" comparison
     /// default. `None` inherits the global default.
     pub follow_links: Option<bool>,
@@ -1367,7 +1370,7 @@ pub struct TextDiffView {
     /// issue #94), shown once in the status bar. Cleared whenever the
     /// diff is replaced, so a stale notice never outlives the diff it
     /// describes; unlike the error path, which reports through the
-    /// `AlertModal`. Modeled on [`DirView::sync_notice`].
+    /// `AlertModal`. Modeled on [`DirView::operation_notice`].
     pub last_patch_result: Option<String>,
 }
 
@@ -1514,7 +1517,7 @@ impl SessionView {
                 display: DisplayFilters::all(),
                 pending_sync: None,
                 sync_operation: SyncOperation::default(),
-                sync_notice: None,
+                operation_notice: None,
                 follow_links: None,
                 copy_preserve_links: None,
                 copy_preserve_mode: None,
@@ -1612,7 +1615,7 @@ impl SessionView {
             dir.pending_sync = None;
             // The notice describes what a previous sync did to the old
             // table; once the table is re-derived it no longer applies.
-            dir.sync_notice = None;
+            dir.operation_notice = None;
             self.set_cursor(Some(0));
         }
     }
@@ -2528,20 +2531,20 @@ mod tests {
     }
 
     #[test]
-    fn set_comparison_clears_the_sync_notice() {
+    fn set_comparison_clears_the_operation_notice() {
         let mut session = dir_session();
-        session.dir_mut().unwrap().sync_notice =
+        session.dir_mut().unwrap().operation_notice =
             Some("sync skipped: 2 newer on target".to_string());
 
         // Any fresh comparison invalidates the notice of the previous
         // sync run, whichever path replaces the table.
         session.set_comparison(Some(comparison(&[])));
-        assert_eq!(session.dir().unwrap().sync_notice, None);
+        assert_eq!(session.dir().unwrap().operation_notice, None);
 
-        session.dir_mut().unwrap().sync_notice =
+        session.dir_mut().unwrap().operation_notice =
             Some("sync skipped: 2 newer on target".to_string());
         session.set_comparison_keeping_selection(comparison(&[]));
-        assert_eq!(session.dir().unwrap().sync_notice, None);
+        assert_eq!(session.dir().unwrap().operation_notice, None);
     }
 
     #[test]

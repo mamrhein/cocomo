@@ -231,6 +231,9 @@ pub enum Cmd {
     OpenSessionInfo,
     /// Re-run the current comparison.
     Reload,
+    /// Capture snapshots of both session endpoints into the default
+    /// snapshot directory (`t`, Session menu; issue #95).
+    CaptureSnapshot,
     /// Exchange the left and right sides of the session (`X`).
     SwapSides,
     /// Open the selected entry in a new session.
@@ -533,6 +536,13 @@ const KEYMAP: &[KeyBinding] = &[
         scope: KeyScope::DirNormal,
         cmd: Cmd::Reload,
         help: Some(("r", "reload")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('t'),
+        modifiers: NONE,
+        scope: KeyScope::DirNormal,
+        cmd: Cmd::CaptureSnapshot,
+        help: Some(("t", "snapshot")),
     },
     KeyBinding {
         key: KeyCode::Char('s'),
@@ -1629,6 +1639,7 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             SessionAction::None
         }
         Cmd::Reload => SessionAction::Reload,
+        Cmd::CaptureSnapshot => SessionAction::CaptureSnapshot,
         Cmd::SwapSides => {
             swap_sides(session);
             SessionAction::None
