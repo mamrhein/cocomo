@@ -33,7 +33,8 @@ use cocomo_lib::{
     Endpoint, FsError, FsPair, Grammar, NodeFileSystem, NullPrompter,
     Prompter, Provider, SessionConfig, SessionType as LibSessionType,
     SyncOperation, SyncResult, SyncRules, TextContentEdit, compare_texts,
-    default_session_dir, execute_transfers, list_saved_sessions,
+    default_session_dir, execute_transfers,
+    generate_unified_diff_with_settings, list_saved_sessions,
     report::generate_report,
     resolve_final_target, resolve_follow_links, sanitize_session_file_name,
     session_file_exists_in,
@@ -1406,8 +1407,95 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 "Generating report",
             );
         }
+        SessionAction::ExportPatch { destination } => {
+            let Some(id) = active_text_session_id() else {
+                return;
+            };
+            spawn_task(
+                move |app| {
+                    let session = app.session(id)?;
+                    let text = session.text()?;
+                    // Snapshot the retained sources and rules rather than
+                    // re-reading the files: the export must show exactly
+                    // the comparison the view displays.
+                    Some(PatchExportSnapshot {
+                        left_path: session.core.left.display(),
+                        right_path: session.core.right.display(),
+                        source: text.source.clone(),
+                        grammar: text.grammar.clone(),
+                    })
+                },
+                move |snapshot| async move {
+                    let settings = snapshot
+                        .source
+                        .rules
+                        .compare_settings(&snapshot.grammar);
+                    let diff = generate_unified_diff_with_settings(
+                        &snapshot.left_path,
+                        &snapshot.right_path,
+                        &snapshot.source.left,
+                        &snapshot.source.right,
+                        &settings,
+                    );
+                    if diff.is_empty() {
+                        return Ok(PatchExportOutcome::Identical);
+                    }
+                    fs_err::tokio::write(&destination, &diff)
+                        .await
+                        .map_err(|e| TuiError::io(&destination, e))?;
+                    Ok(PatchExportOutcome::Written {
+                        destination,
+                        lines: diff.lines().count(),
+                    })
+                },
+                move |app, outcome| {
+                    // The modal closes only over `ExportPatch`; a failure
+                    // never reaches here (it reports through the
+                    // `AlertModal`, leaving the draft editable).
+                    if let Some(s) = app.session_mut(id) {
+                        if let Some(text) = s.text_mut() {
+                            text.last_patch_result = Some(match &outcome {
+                                PatchExportOutcome::Written {
+                                    destination,
+                                    lines,
+                                } => format!(
+                                    "Patch ({} lines) written to {}",
+                                    lines,
+                                    destination.display(),
+                                ),
+                                PatchExportOutcome::Identical => {
+                                    "No differences to export.".to_string()
+                                }
+                            });
+                        }
+                        if matches!(s.ui.mode, SessionMode::ExportPatch { .. })
+                        {
+                            s.ui.mode = SessionMode::Normal;
+                        }
+                    }
+                },
+                "Patch export failed",
+                "Exporting patch",
+            );
+        }
         SessionAction::None => {}
     }
+}
+
+/// The inputs of a pending patch export (Phase 1 of issue #94), captured
+/// under one read lock when the export-patch modal is submitted.
+struct PatchExportSnapshot {
+    left_path: String,
+    right_path: String,
+    source: TextSource,
+    grammar: Grammar,
+}
+
+/// How a patch export ended: written to disk, or nothing to write because
+/// the comparison reports no differences.
+enum PatchExportOutcome {
+    Written { destination: PathBuf, lines: usize },
+    Identical,
 }
 
 /// Outcome of a save task: the file was written, or the name clashed with
@@ -1695,6 +1783,15 @@ pub(crate) fn dispatch_info_key(key: KeyEvent) -> bool {
 /// Handle a key press for the open report modal.
 pub(crate) fn dispatch_report_key(key: KeyEvent) -> bool {
     dispatch_key(|s| matches!(s.ui.mode, SessionMode::Report { .. }), key)
+}
+
+/// Handle a key press for the open export-patch modal (Phase 1 of
+/// issue #94).
+pub(crate) fn dispatch_export_patch_key(key: KeyEvent) -> bool {
+    dispatch_key(
+        |s| matches!(s.ui.mode, SessionMode::ExportPatch { .. }),
+        key,
+    )
 }
 
 /// Handle a key press for the open sync approval modal.
@@ -3278,6 +3375,92 @@ mod tests {
         assert_eq!(text.source.right, "gamma\n");
         // With equal contents the fresh diff holds no differences.
         assert!(text.text_diff.as_ref().unwrap().is_empty());
+    }
+
+    /// Wait for the spawned tasks to write their results back.
+    async fn wait_for_tasks() {
+        for _ in 0..500 {
+            if APP_STATE.state().read().pending_tasks.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("pending tasks did not finish");
+    }
+
+    #[tokio::test]
+    async fn export_patch_writes_a_unified_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        fs_err::write(&left, "alpha\nbeta\ngamma\n").unwrap();
+        fs_err::write(&right, "alpha\nBETA\ngamma\n").unwrap();
+        let session =
+            run_text_comparison(Endpoint::local(left), Endpoint::local(right))
+                .await
+                .unwrap();
+        let id = session.core.id;
+        let mut app = AppState::new();
+        app.add_session(session);
+        APP_STATE.set(app);
+
+        let destination = dir.path().join("out.patch");
+        process_session_action(SessionAction::ExportPatch {
+            destination: destination.clone(),
+        });
+        wait_for_tasks().await;
+
+        let patch = fs_err::read_to_string(&destination).unwrap();
+        assert!(patch.contains("---"), "missing the left header");
+        assert!(patch.contains("+++"), "missing the right header");
+        assert!(patch.contains("@@"), "missing a hunk header");
+        assert!(patch.contains("-beta\n"), "missing the removed line");
+        assert!(patch.contains("+BETA\n"), "missing the added line");
+        let state = APP_STATE.state();
+        let app = state.read();
+        let text = app.session(id).unwrap().text().unwrap();
+        let notice = text.last_patch_result.clone().unwrap();
+        assert!(
+            notice.starts_with("Patch ("),
+            "unexpected notice {notice:?}"
+        );
+        // The modal closes once the patch is written.
+        assert_eq!(app.session(id).unwrap().ui.mode, SessionMode::Normal);
+    }
+
+    #[tokio::test]
+    async fn export_patch_reports_identical_files_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("a.txt");
+        let right = dir.path().join("b.txt");
+        fs_err::write(&left, "alpha\n").unwrap();
+        fs_err::write(&right, "alpha\n").unwrap();
+        let session =
+            run_text_comparison(Endpoint::local(left), Endpoint::local(right))
+                .await
+                .unwrap();
+        let id = session.core.id;
+        let mut app = AppState::new();
+        app.add_session(session);
+        APP_STATE.set(app);
+
+        let destination = dir.path().join("out.patch");
+        process_session_action(SessionAction::ExportPatch {
+            destination: destination.clone(),
+        });
+        wait_for_tasks().await;
+
+        assert!(
+            !destination.exists(),
+            "an equal comparison must not write a patch"
+        );
+        let state = APP_STATE.state();
+        let app = state.read();
+        let text = app.session(id).unwrap().text().unwrap();
+        assert_eq!(
+            text.last_patch_result.as_deref(),
+            Some("No differences to export.")
+        );
     }
 
     #[tokio::test]

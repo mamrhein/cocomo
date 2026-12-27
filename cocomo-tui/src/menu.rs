@@ -262,6 +262,7 @@ pub const MENUS: &[MenuDef] = &[
             item("Go up", Cmd::GoUp, MenuViews::DIR),
             MenuEntry::Separator,
             item("Report\u{2026}", Cmd::OpenReport, MenuViews::DIR),
+            item("Export patch\u{2026}", Cmd::ExportPatch, MenuViews::TEXT),
             item("Info\u{2026}", Cmd::OpenSessionInfo, MenuViews::SESSION),
             MenuEntry::Separator,
             item("Close tab", Cmd::CloseTab, MenuViews::ALL),
@@ -996,6 +997,20 @@ mod tests {
                 &TransferMenuState::default()
             )
         );
+        // Export patch is the text-view counterpart of the report: it
+        // dims in the folder view and on the welcome screen.
+        let export_patch = leaf(sessions.entries, Cmd::ExportPatch);
+        assert!(
+            export_patch.available(
+                Some(MenuView::Text),
+                &TransferMenuState::default()
+            )
+        );
+        assert!(
+            !export_patch
+                .available(Some(MenuView::Dir), &TransferMenuState::default())
+        );
+        assert!(!export_patch.available(None, &TransferMenuState::default()));
         // Swap sides, reload, save, the settings dialog, the info modal,
         // and close-all run in either session view but stay dimmed on the
         // welcome screen (where there is nothing to save, configure, or

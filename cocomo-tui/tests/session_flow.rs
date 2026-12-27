@@ -541,6 +541,27 @@ fn report_flow_from_open_to_generate_action() {
 }
 
 #[test]
+fn export_patch_flow_from_open_to_export_action() {
+    let mut session = text_session();
+
+    // `p` opens the modal; typing edits the destination; `Enter`
+    // dispatches the export.
+    assert_eq!(
+        press(&mut session, KeyCode::Char('p')),
+        Some(SessionAction::None)
+    );
+    assert!(matches!(session.ui.mode, SessionMode::ExportPatch { .. }));
+    for c in "changes.diff".chars() {
+        press(&mut session, KeyCode::Char(c));
+    }
+    let action = press(&mut session, KeyCode::Enter);
+    let Some(SessionAction::ExportPatch { destination }) = action else {
+        panic!("expected ExportPatch, got {action:?}");
+    };
+    assert_eq!(destination, std::path::PathBuf::from("changes.diff"));
+}
+
+#[test]
 fn swap_sides_mirrors_a_folder_session() {
     let mut session = dir_session();
     session.ui.table_state.select(Some(1));

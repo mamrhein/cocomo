@@ -60,6 +60,10 @@ pub enum SessionMode {
     Settings,
     /// The report modal (`R`) is open, holding its draft in a box.
     Report { draft: Box<ReportDraft> },
+    /// The export-patch modal (`p`, text sessions) is open, holding its
+    /// draft in a box. Like [`SessionMode::Report`], it owns the text input
+    /// through the shared patch-modal scope.
+    ExportPatch { draft: Box<ExportPatchDraft> },
     /// The user is typing a search pattern (`/`); submitting jumps to the
     /// next matching row.
     Search { query: String },
@@ -398,8 +402,8 @@ impl SessionMode {
     /// `controller::dispatch_save_key` and the `Editing` keymap
     /// scope is only a fallback guard; `Search` and `Command` raise their
     /// layer from their `SearchInput` once editing is activated. The modal
-    /// panels (`FilterPanel`, `Settings`, `Report`, `Info`) are not
-    /// text-entry modes: like [`SessionMode::Transfer`] they own an
+    /// panels (`FilterPanel`, `Settings`, `Report`, `ExportPatch`, `Info`)
+    /// are not text-entry modes: like [`SessionMode::Transfer`] they own an
     /// exclusive input layer that keeps the shell and the table from seeing
     /// keys.
     pub fn is_editing(&self) -> bool {
@@ -607,6 +611,21 @@ impl ReportDraft {
             max_depth: None,
         }
     }
+}
+
+/// The state of the export-patch modal (`p`, text sessions).
+///
+/// Like [`ReportDraft`] the fields are primitives so the draft stays
+/// `PartialEq`; the patch is generated from the session's retained text
+/// source only when the modal is submitted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExportPatchDraft {
+    /// Output file path text.
+    pub destination: String,
+    /// Cursor position within [`Self::destination`] (character index).
+    pub cursor: usize,
+    /// Validation message shown in the modal (e.g. a missing path).
+    pub error: Option<String>,
 }
 
 /// The entry-status class a visibility toggle affects.
@@ -857,6 +876,10 @@ pub enum SessionAction {
         config: ReportSelection,
         destination: PathBuf,
     },
+    /// Generate a unified diff of the active text session's retained
+    /// sources and write it to `destination`; the export-patch modal
+    /// dispatches this on `Enter` (issue #94).
+    ExportPatch { destination: PathBuf },
     /// No action required.
     None,
 }
@@ -1296,6 +1319,12 @@ pub struct TextDiffView {
     /// The staged content edit awaiting approval in the confirmation
     /// modal, `None` while no edit is pending.
     pub pending_text_op: Option<TextContentEdit>,
+    /// One-line summary of the last patch export (or apply, Phase 2 of
+    /// issue #94), shown once in the status bar. Cleared whenever the
+    /// diff is replaced, so a stale notice never outlives the diff it
+    /// describes; unlike the error path, which reports through the
+    /// `AlertModal`. Modeled on [`DirView::sync_notice`].
+    pub last_patch_result: Option<String>,
 }
 
 impl TextDiffView {
@@ -1307,6 +1336,9 @@ impl TextDiffView {
             .map_or_else(Vec::new, TextDiff::merged_rows);
         self.text_diff = text_diff;
         self.revision += 1;
+        // The patch notice describes the diff it was set against; a fresh
+        // comparison or re-run makes it stale.
+        self.last_patch_result = None;
         self.rebuild_display_rows();
     }
 
@@ -1478,6 +1510,7 @@ impl SessionView {
                 revision: 0,
                 content_side: TextSide::default(),
                 pending_text_op: None,
+                last_patch_result: None,
             }),
             ui: UiState::default(),
         }

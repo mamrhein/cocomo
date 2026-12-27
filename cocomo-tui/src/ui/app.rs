@@ -26,6 +26,7 @@ use ratatui_kit::{
 
 use super::{
     dir_compare::DirCompareView,
+    export_patch::ExportPatchModal,
     filter_panel::FilterPanel,
     frame::{hint_line, tabs_hit_item},
     menu_bar::{
@@ -622,6 +623,7 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             SessionBrowser()
             SettingsModal()
             ReportModal()
+            ExportPatchModal()
             SessionInfoModal()
             // Full keymap reference behind F1 (idea d3). The framework
             // modal owns an exclusive input layer while open and closes on
@@ -853,8 +855,9 @@ mod render_tests {
     use crate::{
         menu::{MenuEntry, MenuView},
         state::{
-            APP_STATE, AppState, ChunkFilter, NamePattern, NewSessionDraft,
-            SessionMode, SessionView, TextRules, TextSource, TransferOp,
+            APP_STATE, AppState, ChunkFilter, ExportPatchDraft, NamePattern,
+            NewSessionDraft, SessionMode, SessionView, TextRules, TextSource,
+            TransferOp,
         },
         ui::{frame::SPINNER_FRAMES, theme::cocomo_palette},
     };
@@ -1602,6 +1605,23 @@ mod render_tests {
         assert!(screen.contains("Changed lines: 1"), "{screen}");
         // The folder-only rows stay away from a text session.
         assert!(!screen.contains("Identical:"), "{screen}");
+    }
+
+    #[test]
+    fn export_patch_modal_shows_the_destination_input() {
+        let mut app = text_session_state();
+        app.active_mut().unwrap().ui.mode = SessionMode::ExportPatch {
+            draft: Box::new(ExportPatchDraft {
+                destination: "out.patch".to_string(),
+                cursor: 9,
+                error: Some("Enter an output path.".to_string()),
+            }),
+        };
+        let screen = render(app);
+        assert!(screen.contains("Export patch"), "{screen}");
+        assert!(screen.contains("out.patch"), "{screen}");
+        assert!(screen.contains("Enter an output path."), "{screen}");
+        assert!(screen.contains("Enter"), "{screen}");
     }
 }
 

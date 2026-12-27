@@ -16,7 +16,7 @@ use ratatui_kit::{
     prelude::*,
     ratatui::{
         layout::{Constraint, Direction},
-        text::Line,
+        text::{Line, Span},
     },
 };
 
@@ -150,10 +150,10 @@ pub(super) fn TextCompareView(
 
     // Build header line.
     let header_line = Line::from(format!(
-            "Text Diff  |  {}: {left_line_count}L  |  {}: \
+        "Text Diff  |  {}: {left_line_count}L  |  {}: \
              {right_line_count}L  |  Grammar: {}",
-            left_path_str, right_path_str, grammar_name
-        ));
+        left_path_str, right_path_str, grammar_name
+    ));
 
     // Build status bar line.
     let position_str = if total_groups > 0 {
@@ -169,6 +169,15 @@ pub(super) fn TextCompareView(
         "{position_str}  |  Left: {left_line_count} lines  |  Right: \
          {right_line_count} lines"
     ));
+
+    // The result of the last patch export leads the bar until a fresh
+    // diff drops it, mirroring the dir view's sync notice (issue #94).
+    if let Some(notice) = text.last_patch_result.clone() {
+        let mut spans =
+            vec![Span::styled(notice, theme.sync_status), Span::raw("  |  ")];
+        spans.append(&mut status_bar_line.spans);
+        status_bar_line = Line::from(spans);
+    }
 
     // A running background task takes the front of the status bar (e.g. a
     // transfer re-comparing this file), so the spinner is visible above the

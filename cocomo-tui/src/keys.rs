@@ -46,11 +46,11 @@ use ratatui_kit::{
 use crate::{
     diff_model::diff_group_starts,
     state::{
-        ChunkFilter, FilterDraft, FilterFocus, FilterRow, NamePattern,
-        NewSessionDraft, NewSessionFocus, ReportDraft, ReportFocus,
-        ReportSelection, SessionAction, SessionContent, SessionMode,
-        SessionView, StatusFilter, TextSide, TransferChoice, TransferOp,
-        transferable_sides,
+        ChunkFilter, ExportPatchDraft, FilterDraft, FilterFocus, FilterRow,
+        NamePattern, NewSessionDraft, NewSessionFocus, ReportDraft,
+        ReportFocus, ReportSelection, SessionAction, SessionContent,
+        SessionMode, SessionView, StatusFilter, TextSide, TransferChoice,
+        TransferOp, transferable_sides,
     },
 };
 
@@ -123,6 +123,10 @@ pub enum KeyScope {
     /// the format list (where the `Select` child owns it) and is handled
     /// dynamically, so it is deliberately not listed.
     Report,
+    /// The export-patch modal is open (Phase 1 of issue #94). `Enter`
+    /// exports to the destination path and is handled dynamically, so it
+    /// is deliberately not listed.
+    PatchModal,
 }
 
 /// The command a [`KeyBinding`] performs.
@@ -219,6 +223,8 @@ pub enum Cmd {
     OpenSettings,
     /// Open the report modal (`R`).
     OpenReport,
+    /// Open the export-patch modal (`p`, text sessions; issue #94).
+    ExportPatch,
     /// Open the session info modal (`I`).
     OpenSessionInfo,
     /// Re-run the current comparison.
@@ -732,6 +738,13 @@ const KEYMAP: &[KeyBinding] = &[
         cmd: Cmd::OpenSessionInfo,
         help: Some(("I", "info")),
     },
+    KeyBinding {
+        key: KeyCode::Char('p'),
+        modifiers: NONE,
+        scope: KeyScope::TextNormal,
+        cmd: Cmd::ExportPatch,
+        help: Some(("p", "export patch")),
+    },
     // The filter panel opens on a text tab as well, listing the chunk
     // groups instead of the folder statuses.
     KeyBinding {
@@ -1042,6 +1055,22 @@ const KEYMAP: &[KeyBinding] = &[
         key: KeyCode::Tab,
         modifiers: NONE,
         scope: KeyScope::Report,
+        cmd: Cmd::PanelFocusNext,
+        help: None,
+    },
+    // -- Export-patch modal (its own input layer; the destination `Input`
+    //    owns the editing keys, so only the modal-level keys are listed). --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::PatchModal,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Tab,
+        modifiers: NONE,
+        scope: KeyScope::PatchModal,
         cmd: Cmd::PanelFocusNext,
         help: None,
     },
@@ -1396,6 +1425,9 @@ pub fn handle_session_key(
         SessionMode::Settings => return handle_settings_key(session, key),
         SessionMode::Info => return handle_session_info_key(session, key),
         SessionMode::Report { .. } => return handle_report_key(session, key),
+        SessionMode::ExportPatch { .. } => {
+            return handle_export_patch_key(session, key);
+        }
         SessionMode::SyncConfirm => {
             return handle_sync_confirm_key(session, key);
         }
@@ -1565,6 +1597,12 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         Cmd::OpenReport => {
             session.ui.mode = SessionMode::Report {
                 draft: Box::new(ReportDraft::default()),
+            };
+            SessionAction::None
+        }
+        Cmd::ExportPatch => {
+            session.ui.mode = SessionMode::ExportPatch {
+                draft: Box::new(ExportPatchDraft::default()),
             };
             SessionAction::None
         }
@@ -2305,6 +2343,60 @@ fn generate_report_action(session: &mut SessionView) -> SessionAction {
     SessionAction::GenerateReport {
         format,
         config: ReportSelection(config),
+        destination: PathBuf::from(destination),
+    }
+}
+
+/// Handle a key while the export-patch modal is open.
+///
+/// `Enter` exports (see [`export_patch_action`]), `Esc` closes the modal,
+/// `Tab` is consumed as a focus no-op (the modal has a single section),
+/// and every other editable key edits the destination buffer. Keys the
+/// modal does not own fall through to the shell like in the report modal.
+fn handle_export_patch_key(
+    session: &mut SessionView,
+    key: KeyEvent,
+) -> Option<SessionAction> {
+    if key.code == KeyCode::Enter {
+        return Some(export_patch_action(session));
+    }
+    if let Some(cmd) = lookup(KeyScope::PatchModal, key) {
+        return Some(match cmd {
+            Cmd::PanelClose => {
+                session.ui.mode = SessionMode::Normal;
+                SessionAction::None
+            }
+            Cmd::PanelFocusNext => SessionAction::None,
+            _ => SessionAction::None,
+        });
+    }
+    if let SessionMode::ExportPatch { draft } = &mut session.ui.mode
+        && edit_text(&mut draft.destination, &mut draft.cursor, key)
+    {
+        draft.error = None;
+        return Some(SessionAction::None);
+    }
+    None
+}
+
+/// Build the export action from the modal draft.
+///
+/// An empty destination keeps the modal open with a validation message;
+/// otherwise the controller generates the patch and writes it.
+fn export_patch_action(session: &mut SessionView) -> SessionAction {
+    let destination = match &session.ui.mode {
+        SessionMode::ExportPatch { draft } => {
+            draft.destination.trim().to_string()
+        }
+        _ => return SessionAction::None,
+    };
+    if destination.is_empty() {
+        if let SessionMode::ExportPatch { draft } = &mut session.ui.mode {
+            draft.error = Some("Enter an output path.".to_string());
+        }
+        return SessionAction::None;
+    }
+    SessionAction::ExportPatch {
         destination: PathBuf::from(destination),
     }
 }
@@ -4146,6 +4238,59 @@ mod tests {
             panic!("modal must stay open without a destination");
         };
         assert!(draft.error.is_some());
+    }
+
+    #[test]
+    fn patch_modal_opens_on_p_in_a_text_session() {
+        let mut session = text_session();
+        assert_eq!(
+            press(&mut session, KeyCode::Char('p')),
+            Some(SessionAction::None)
+        );
+        assert!(matches!(session.ui.mode, SessionMode::ExportPatch { .. }));
+        // `Esc` closes the modal without exporting.
+        assert_eq!(
+            press(&mut session, KeyCode::Esc),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+    }
+
+    #[test]
+    fn patch_modal_exports_on_enter_with_a_destination() {
+        let mut session = text_session();
+        press(&mut session, KeyCode::Char('p'));
+        for c in "out.patch".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        match press(&mut session, KeyCode::Enter) {
+            Some(SessionAction::ExportPatch { destination }) => {
+                assert_eq!(destination, PathBuf::from("out.patch"));
+            }
+            other => panic!("expected ExportPatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn patch_modal_requires_a_destination() {
+        let mut session = text_session();
+        press(&mut session, KeyCode::Char('p'));
+        // An empty destination keeps the modal open with a message.
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let SessionMode::ExportPatch { draft } = &session.ui.mode else {
+            panic!("modal must stay open without a destination");
+        };
+        assert!(draft.error.is_some());
+        // Typing clears the validation message again.
+        press(&mut session, KeyCode::Char('a'));
+        let SessionMode::ExportPatch { draft } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert!(draft.error.is_none());
+        assert_eq!(draft.destination, "a");
     }
 
     #[test]
