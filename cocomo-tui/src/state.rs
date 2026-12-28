@@ -19,6 +19,7 @@
 
 use std::{
     collections::HashSet,
+    fmt,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -2595,10 +2596,11 @@ pub enum ProfilesPage {
 /// Which editor row owns the editing keys (issue #96).
 ///
 /// The rows are the id row, the provider row, the provider's fields,
-/// and, for providers with a secret, the password row; `Tab`/`Down`/`Up`
-/// cycle through them. Text editing keys belong to the focused field and
-/// never reach the keymap, so the provider row and the Bool switches are
-/// the only rows the arrow keys adjust.
+/// and, for providers with a secret, two rows per secret (its name and
+/// its masked value); `Tab`/`Down`/`Up` cycle through them. Text
+/// editing keys belong to the focused field and never reach the keymap,
+/// so the provider row and the Bool switches are the only rows the
+/// arrow keys adjust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileEditorFocus {
     /// The id row owns the keys (editable for a new profile only).
@@ -2607,8 +2609,10 @@ pub enum ProfileEditorFocus {
     Provider,
     /// The field with this index among the provider's fields.
     Field(usize),
-    /// The password row owns the keys (masked rendering).
-    Password,
+    /// The name row of the secret with this index owns the keys.
+    SecretName(usize),
+    /// The masked value row of the secret with this index owns the keys.
+    SecretValue(usize),
 }
 
 /// One settings row of the profile editor.
@@ -2629,13 +2633,46 @@ pub struct ProfileFieldDraft {
     pub cursor: usize,
 }
 
+/// One encrypted secret row of the profile editor (issue #179).
+///
+/// The name is the key the secret is stored under (`"password"`,
+/// `"key_file"`, or an arbitrary user-chosen name); the value is
+/// plaintext only while the editor is open and is never rendered or
+/// logged in clear. Saving rebuilds the profile's whole secret set
+/// from the rows, so editing a name renames the secret and deleting a
+/// row deletes it.
+#[derive(Clone)]
+pub struct ProfileSecretDraft {
+    /// The secret name.
+    pub name: String,
+    /// The text cursor within `name`.
+    pub name_cursor: usize,
+    /// The secret value ("" = unset); never rendered in clear.
+    pub value: String,
+    /// The text cursor within `value`.
+    pub cursor: usize,
+}
+
+impl fmt::Debug for ProfileSecretDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Show the name but never the value, like the lib's secrets Debug.
+        f.debug_struct("ProfileSecretDraft")
+            .field("name", &self.name)
+            .field(
+                "value",
+                &format_args!("<{} chars>", self.value.chars().count()),
+            )
+            .finish()
+    }
+}
+
 /// A new or edited connection profile (issue #96).
 ///
 /// Mirrors [`NewSessionDraft`]: the modal is only mounted while
 /// `AppState::profiles` holds an editor draft, so its exclusive input
 /// layer routes the editing keys to the focused row. Editors load via
-/// the decrypted store read, so the stored secret carries through an
-/// edit untouched until the user changes it.
+/// the decrypted store read, so the stored secrets carry through an
+/// edit untouched until the user changes them.
 #[derive(Clone, Debug)]
 pub struct ProfileEditorDraft {
     /// The profile id. Immutable once the profile exists: the store
@@ -2652,10 +2689,10 @@ pub struct ProfileEditorDraft {
     /// The settings rows for `provider_type`, in field order. Changing
     /// the provider rebuilds them, carrying over same-key values.
     pub fields: Vec<ProfileFieldDraft>,
-    /// The password value ("" = no secret); never rendered in clear.
-    pub password: String,
-    /// The text cursor within `password`.
-    pub password_cursor: usize,
+    /// The secret rows, shown for providers that have secrets. Saving
+    /// writes exactly these rows (empty ones skipped), so deleting a
+    /// row deletes the stored secret.
+    pub secrets: Vec<ProfileSecretDraft>,
     /// Which row owns the editing keys.
     pub focus: ProfileEditorFocus,
 }
@@ -2743,8 +2780,23 @@ impl ProfilesState {
     }
 }
 
+/// The secret names a profile editor suggests for `kind`, in the order
+/// rows are seeded and named: the login secret the provider resolves
+/// from, plus the private key SFTP can additionally store as a secret.
+fn suggested_secret_names(
+    kind: cocomo_lib::ProviderType,
+) -> &'static [&'static str] {
+    use cocomo_lib::ProviderType;
+    match kind {
+        ProviderType::Ftp | ProviderType::WebDav => &["password"],
+        ProviderType::Sftp => &["password", "key_file"],
+        _ => &[],
+    }
+}
+
 impl ProfileEditorDraft {
-    /// A draft for a new profile.
+    /// A draft for a new profile, with a row for every suggested
+    /// secret name of `provider_type`.
     pub fn new(provider_type: cocomo_lib::ProviderType) -> Self {
         let mut draft = Self {
             id: String::new(),
@@ -2752,16 +2804,16 @@ impl ProfileEditorDraft {
             existing: false,
             provider_type,
             fields: Vec::new(),
-            password: String::new(),
-            password_cursor: 0,
+            secrets: Vec::new(),
             focus: ProfileEditorFocus::Id,
         };
+        // `rebuild_fields` seeds the suggested secret rows as well.
         draft.rebuild_fields();
         draft
     }
 
-    /// A draft editing the decrypted `profile`; the stored secret
-    /// carries through so saving without touching it keeps it.
+    /// A draft editing the decrypted `profile`; the stored secrets
+    /// carry through so saving without touching them keeps them.
     pub fn from_profile(profile: cocomo_lib::PlainProfile) -> Self {
         let id = profile.id.clone();
         let mut draft = Self::new(profile.provider_type);
@@ -2772,38 +2824,164 @@ impl ProfileEditorDraft {
                 field.value = value.to_string();
             }
         }
-        draft.password = profile
+        draft.secrets = profile
             .secrets
-            .get("password")
-            .unwrap_or_default()
-            .to_string();
+            .keys()
+            .map(|name| ProfileSecretDraft {
+                name: name.to_string(),
+                name_cursor: 0,
+                value: profile
+                    .secrets
+                    .get(name)
+                    .unwrap_or_default()
+                    .to_string(),
+                cursor: 0,
+            })
+            .collect();
+        draft.seed_suggested_secrets();
         draft
     }
 
+    /// Whether the provider takes secrets at all (see
+    /// [`cocomo_lib::profile::has_secret`]): its editor can add rows
+    /// and gets the lib's suggested names seeded.
+    pub fn has_secrets(&self) -> bool {
+        cocomo_lib::profile::has_secret(self.provider_type)
+    }
+
+    /// Appends a row for every suggested secret name that has no row
+    /// yet, so the editor always offers the provider's names without
+    /// the user typing them.
+    fn seed_suggested_secrets(&mut self) {
+        if !self.has_secrets() {
+            return;
+        }
+        for name in suggested_secret_names(self.provider_type) {
+            if !self.secrets.iter().any(|s| s.name == *name) {
+                self.secrets.push(ProfileSecretDraft {
+                    name: (*name).to_string(),
+                    name_cursor: 0,
+                    value: String::new(),
+                    cursor: 0,
+                });
+            }
+        }
+    }
+
+    /// Appends a secret row named with the first suggested name that
+    /// is still free (blank once they are all used, for an arbitrary
+    /// name), focuses the new row, and returns whether the provider
+    /// takes secrets at all.
+    pub fn add_secret(&mut self) -> bool {
+        if !self.has_secrets() {
+            return false;
+        }
+        let name = suggested_secret_names(self.provider_type)
+            .iter()
+            .find(|n| !self.secrets.iter().any(|s| s.name == **n))
+            .unwrap_or(&"")
+            .to_string();
+        let index = self.secrets.len();
+        self.secrets.push(ProfileSecretDraft {
+            name: name.clone(),
+            name_cursor: name.chars().count(),
+            value: String::new(),
+            cursor: 0,
+        });
+        // A blank name gets the focus so the user can type it; a
+        // suggested name skips ahead to the value.
+        self.focus = if name.is_empty() {
+            ProfileEditorFocus::SecretName(index)
+        } else {
+            ProfileEditorFocus::SecretValue(index)
+        };
+        true
+    }
+
+    /// Removes the secret row the focus sits on and moves the focus to
+    /// the value row of the neighbouring secret (or back to the
+    /// provider row once the last one is gone); `false` if the focus
+    /// is not on a secret row.
+    pub fn remove_secret(&mut self) -> bool {
+        let index = match self.focus {
+            ProfileEditorFocus::SecretName(i)
+            | ProfileEditorFocus::SecretValue(i) => i,
+            _ => return false,
+        };
+        if index >= self.secrets.len() {
+            return false;
+        }
+        self.secrets.remove(index);
+        self.focus = if self.secrets.is_empty() {
+            ProfileEditorFocus::Provider
+        } else if index == self.secrets.len() {
+            ProfileEditorFocus::SecretValue(index - 1)
+        } else {
+            ProfileEditorFocus::SecretValue(index)
+        };
+        self.park_cursor();
+        true
+    }
+
+    /// The first secret-name violation, or `None` when the rows can
+    /// be saved: every row with a value needs a name and names must
+    /// be unique. Blank rows are skipped (saving ignores them). The
+    /// message names the offending secret but never carries a value.
+    pub fn validate_secrets(&self) -> Option<String> {
+        let mut names: Vec<&str> = Vec::new();
+        for (i, secret) in self.secrets.iter().enumerate() {
+            let name = secret.name.trim();
+            if name.is_empty() {
+                if secret.value.is_empty() {
+                    continue;
+                }
+                return Some(format!(
+                    "Secret #{} has a value but no name.",
+                    i + 1
+                ));
+            }
+            if names.contains(&name) {
+                return Some(format!("Duplicate secret name `{name}`."));
+            }
+            names.push(name);
+        }
+        None
+    }
+
     /// The number of editor rows: id and provider, plus the provider's
-    /// fields, plus the password row for providers that have a secret.
+    /// fields, plus two rows per secret row (name and value).
     pub fn row_count(&self) -> usize {
-        2 + self.fields.len()
-            + usize::from(cocomo_lib::profile::has_secret(self.provider_type))
+        2 + self.fields.len() + 2 * self.secrets.len()
     }
 
     /// The index of the focused row in the editor's row list.
     fn focus_index(&self) -> usize {
+        let secrets_start = 2 + self.fields.len();
         match self.focus {
             ProfileEditorFocus::Id => 0,
             ProfileEditorFocus::Provider => 1,
             ProfileEditorFocus::Field(i) => 2 + i,
-            ProfileEditorFocus::Password => 2 + self.fields.len(),
+            ProfileEditorFocus::SecretName(i) => secrets_start + 2 * i,
+            ProfileEditorFocus::SecretValue(i) => secrets_start + 2 * i + 1,
         }
     }
 
     /// The row at index `i` of the editor's row list.
     fn focus_at(&self, i: usize) -> ProfileEditorFocus {
-        match i {
-            0 => ProfileEditorFocus::Id,
-            1 => ProfileEditorFocus::Provider,
-            i if i < 2 + self.fields.len() => ProfileEditorFocus::Field(i - 2),
-            _ => ProfileEditorFocus::Password,
+        let secrets_start = 2 + self.fields.len();
+        if i < secrets_start {
+            match i {
+                0 => ProfileEditorFocus::Id,
+                1 => ProfileEditorFocus::Provider,
+                i => ProfileEditorFocus::Field(i - 2),
+            }
+        } else {
+            let offset = i - secrets_start;
+            if offset % 2 == 0 {
+                ProfileEditorFocus::SecretName(offset / 2)
+            } else {
+                ProfileEditorFocus::SecretValue(offset / 2)
+            }
         }
     }
 
@@ -2831,8 +3009,7 @@ impl ProfileEditorDraft {
     }
 
     /// The text buffer and cursor of the focused row, `None` on rows
-    /// that take no text (the provider row, Bool switches, and the
-    /// read-only id of an existing profile).
+    /// that take no text (the provider row and Bool switches).
     pub fn focused_text_mut(&mut self) -> Option<(&mut String, &mut usize)> {
         match self.focus {
             ProfileEditorFocus::Id if !self.existing => {
@@ -2846,9 +3023,14 @@ impl ProfileEditorDraft {
                 }
                 _ => None,
             },
-            ProfileEditorFocus::Password => {
-                Some((&mut self.password, &mut self.password_cursor))
-            }
+            ProfileEditorFocus::SecretName(i) => self
+                .secrets
+                .get_mut(i)
+                .map(|s| (&mut s.name, &mut s.name_cursor)),
+            ProfileEditorFocus::SecretValue(i) => self
+                .secrets
+                .get_mut(i)
+                .map(|s| (&mut s.value, &mut s.cursor)),
             _ => None,
         }
     }
@@ -2908,9 +3090,18 @@ impl ProfileEditorDraft {
                 }
             })
             .collect();
-        // The provider change may have dropped the password row.
-        if self.focus == ProfileEditorFocus::Password
-            && !cocomo_lib::profile::has_secret(self.provider_type)
+        // Cycling onto a kind with secrets offers its suggested
+        // secret rows; cycling off keeps any rows the draft already
+        // has so their values are never silently dropped.
+        self.seed_suggested_secrets();
+        // Only a focus on a row that no longer exists needs to move
+        // (rows are never dropped here, so this just clamps).
+        if self.secrets.is_empty()
+            && matches!(
+                self.focus,
+                ProfileEditorFocus::SecretName(_)
+                    | ProfileEditorFocus::SecretValue(_)
+            )
         {
             self.focus =
                 ProfileEditorFocus::Field(self.fields.len().saturating_sub(1));
@@ -2933,8 +3124,10 @@ impl ProfileEditorDraft {
 
     /// Builds the profile to write to the store: text values trimmed
     /// and skipped when empty (matching the GUI editor), bool values
-    /// always written, and the secret skipped when empty so an edit
-    /// that never touched it keeps the stored one.
+    /// always written, and the non-empty secret rows collected into
+    /// the profile's `PlainSecrets` (the store encrypts them on the
+    /// way out). Saving writes exactly the named, valued rows, so a
+    /// deleted row deletes the stored secret.
     pub fn to_profile(&self) -> cocomo_lib::PlainProfile {
         let mut profile =
             cocomo_lib::Profile::new(self.id.trim(), self.provider_type);
@@ -2957,12 +3150,12 @@ impl ProfileEditorDraft {
                 }
             }
         }
-        if cocomo_lib::profile::has_secret(self.provider_type)
-            && !self.password.is_empty()
-        {
-            profile
-                .secrets
-                .set("password".to_string(), self.password.clone());
+        for secret in &self.secrets {
+            let name = secret.name.trim();
+            if name.is_empty() || secret.value.is_empty() {
+                continue;
+            }
+            profile.secrets.set(name.to_string(), secret.value.clone());
         }
         profile
     }
@@ -5323,5 +5516,240 @@ mod tests {
         app.pending_tasks.clear();
         assert!(!app.is_busy());
         assert_eq!(app.busy_label(), None);
+    }
+
+    // -- Profile editor secret rows (issue #179). --
+
+    fn secret_names(draft: &ProfileEditorDraft) -> Vec<&str> {
+        draft.secrets.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn new_drafts_seed_the_suggested_secret_rows() {
+        use cocomo_lib::ProviderType;
+        assert_eq!(
+            secret_names(&ProfileEditorDraft::new(ProviderType::Ftp)),
+            ["password"]
+        );
+        assert_eq!(
+            secret_names(&ProfileEditorDraft::new(ProviderType::WebDav)),
+            ["password"]
+        );
+        assert_eq!(
+            secret_names(&ProfileEditorDraft::new(ProviderType::Sftp)),
+            ["password", "key_file"]
+        );
+        for kind in [ProviderType::Local, ProviderType::S3, ProviderType::Zip]
+        {
+            assert!(
+                ProfileEditorDraft::new(kind).secrets.is_empty(),
+                "{kind} must not seed secret rows"
+            );
+        }
+    }
+
+    #[test]
+    fn from_profile_carries_stored_secrets_and_tops_up() {
+        let mut profile =
+            cocomo_lib::Profile::new("dev", cocomo_lib::ProviderType::Sftp);
+        profile.secrets.set("token".to_string(), "t0".to_string());
+        profile
+            .secrets
+            .set("password".to_string(), "pw".to_string());
+        let draft = ProfileEditorDraft::from_profile(profile);
+        let mut names = secret_names(&draft);
+        names.sort_unstable();
+        // Both stored rows carry through and the missing suggestion is
+        // seeded on top.
+        assert_eq!(names, ["key_file", "password", "token"]);
+        let password =
+            draft.secrets.iter().find(|s| s.name == "password").unwrap();
+        assert_eq!(password.value, "pw");
+        let token = draft.secrets.iter().find(|s| s.name == "token").unwrap();
+        assert_eq!(token.value, "t0");
+    }
+
+    #[test]
+    fn from_profile_keeps_stored_secrets_without_a_secreting_kind() {
+        let mut profile =
+            cocomo_lib::Profile::new("box", cocomo_lib::ProviderType::S3);
+        profile.secrets.set("token".to_string(), "t0".to_string());
+        let draft = ProfileEditorDraft::from_profile(profile);
+        // The editor seeds nothing for S3 but keeps the stored row,
+        // and saving writes it back out, so nothing is dropped.
+        assert_eq!(secret_names(&draft), ["token"]);
+        let profile = draft.to_profile();
+        assert_eq!(profile.secrets.get("token").unwrap(), "t0");
+    }
+
+    #[test]
+    fn add_secret_reuses_freed_names_then_blanks() {
+        use cocomo_lib::ProviderType;
+        let mut draft = ProfileEditorDraft::new(ProviderType::Sftp);
+        // Drop the seeded `password` row; adding re-suggests it.
+        draft.focus = ProfileEditorFocus::SecretValue(0);
+        assert!(draft.remove_secret());
+        assert_eq!(secret_names(&draft), ["key_file"]);
+        assert!(draft.add_secret());
+        assert_eq!(secret_names(&draft), ["key_file", "password"]);
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretValue(1));
+        // Once every suggested name is used, new rows are blank and
+        // their name row gets the focus for typing.
+        assert!(draft.add_secret());
+        assert_eq!(secret_names(&draft), ["key_file", "password", ""]);
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretName(2));
+        // A provider without secrets refuses the row.
+        let mut local = ProfileEditorDraft::new(ProviderType::Local);
+        assert!(!local.add_secret());
+        assert!(local.secrets.is_empty());
+    }
+
+    #[test]
+    fn remove_secret_moves_the_focus_and_refuses_other_rows() {
+        let mut draft =
+            ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        // Removing the last row parks the focus on the provider row.
+        draft.focus = ProfileEditorFocus::SecretName(1);
+        assert!(draft.remove_secret());
+        assert_eq!(secret_names(&draft), ["password"]);
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretValue(0));
+        assert!(draft.remove_secret());
+        assert!(draft.secrets.is_empty());
+        assert_eq!(draft.focus, ProfileEditorFocus::Provider);
+        // Rows that are not secret rows are refused.
+        assert!(!draft.remove_secret());
+        draft.focus = ProfileEditorFocus::Id;
+        assert!(!draft.remove_secret());
+    }
+
+    #[test]
+    fn the_focus_cycles_over_the_secret_rows() {
+        let mut draft =
+            ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        let rows = draft.row_count();
+        assert_eq!(rows, 2 + draft.fields.len() + 4);
+        // One full `Tab` tour visits the rows in their rendered order
+        // and lands back on the id.
+        let mut seen = Vec::new();
+        for _ in 0..rows {
+            draft.move_focus(1);
+            seen.push(draft.focus);
+        }
+        let mut expected = vec![ProfileEditorFocus::Provider];
+        expected
+            .extend((0..draft.fields.len()).map(ProfileEditorFocus::Field));
+        expected.extend([
+            ProfileEditorFocus::SecretName(0),
+            ProfileEditorFocus::SecretValue(0),
+            ProfileEditorFocus::SecretName(1),
+            ProfileEditorFocus::SecretValue(1),
+            ProfileEditorFocus::Id,
+        ]);
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn the_secret_rows_own_their_text_buffers() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        draft.focus = ProfileEditorFocus::SecretValue(0);
+        let (value, cursor) = draft.focused_text_mut().unwrap();
+        value.push_str("pw");
+        *cursor = 2;
+        draft.focus = ProfileEditorFocus::SecretName(0);
+        let (value, cursor) = draft.focused_text_mut().unwrap();
+        assert_eq!(*cursor, 0);
+        value.push('x');
+        assert_eq!(draft.secrets[0].name, "passwordx");
+        assert_eq!(draft.secrets[0].value, "pw");
+    }
+
+    #[test]
+    fn cycling_the_provider_seeds_secret_rows_and_keeps_entered_ones() {
+        use cocomo_lib::ProviderType;
+        // KINDS is [Ftp, Sftp, S3, WebDav, Zip], so one step from S3
+        // lands on the secreting WebDav.
+        let mut draft = ProfileEditorDraft::new(ProviderType::S3);
+        assert!(draft.secrets.is_empty());
+        draft.provider_type = draft.provider_cycled(1);
+        draft.rebuild_fields();
+        assert_eq!(draft.provider_type, ProviderType::WebDav);
+        assert_eq!(secret_names(&draft), ["password"]);
+        // Cycling on to a kind without secrets keeps the entered row
+        // so its value survives an unedited save.
+        draft.secrets[0].value = "pw".into();
+        draft.provider_type = draft.provider_cycled(1);
+        draft.rebuild_fields();
+        assert_eq!(draft.provider_type, ProviderType::Zip);
+        assert_eq!(draft.secrets[0].value, "pw");
+    }
+
+    #[test]
+    fn validate_secrets_accepts_named_or_blank_rows() {
+        let draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        // Suggested rows without a value yet are blank, not broken.
+        assert_eq!(draft.validate_secrets(), None);
+    }
+
+    #[test]
+    fn validate_secrets_rejects_an_unnamed_value() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        assert!(draft.add_secret());
+        draft.secrets[1].value = "s3cr3t".into();
+        let problem = draft.validate_secrets().unwrap();
+        assert_eq!(problem, "Secret #2 has a value but no name.");
+        assert!(
+            !problem.contains("s3cr3t"),
+            "the message must not echo the value: {problem}"
+        );
+    }
+
+    #[test]
+    fn validate_secrets_rejects_a_duplicate_name() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        draft.secrets[0].value = "a".into();
+        assert!(draft.add_secret());
+        draft.secrets[1].name = "password".into();
+        draft.secrets[1].value = "b".into();
+        let problem = draft.validate_secrets().unwrap();
+        assert_eq!(problem, "Duplicate secret name `password`.");
+        // A blank second row is skipped, not a duplicate.
+        draft.secrets[1].name = "  ".into();
+        draft.secrets[1].value = String::new();
+        assert_eq!(draft.validate_secrets(), None);
+    }
+
+    #[test]
+    fn to_profile_writes_the_named_secret_rows() {
+        let mut draft =
+            ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        draft.id = "dev".into();
+        draft.secrets[0].value = "pw".into();
+        draft.secrets[1].name = "identity".into();
+        draft.secrets[1].value = "KEYDATA".into();
+        assert!(draft.add_secret());
+        draft.secrets[2].name = "token".into();
+        draft.secrets[2].value = "tok".into();
+        let profile = draft.to_profile();
+        assert_eq!(profile.secrets.get("password").unwrap(), "pw");
+        assert_eq!(profile.secrets.get("identity").unwrap(), "KEYDATA");
+        assert_eq!(profile.secrets.get("token").unwrap(), "tok");
+        assert_eq!(profile.secrets.len(), 3);
+        // A removed row is not written, so saving drops its secret.
+        draft.secrets.remove(0);
+        let profile = draft.to_profile();
+        assert!(!profile.secrets.contains_key("password"));
+        assert_eq!(profile.secrets.len(), 2);
+    }
+
+    #[test]
+    fn the_secret_draft_debug_never_shows_the_value() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        draft.secrets[0].value = "s3cr3t".into();
+        let text = format!("{draft:?}");
+        assert!(
+            !text.contains("s3cr3t"),
+            "Debug must not echo secret values:\n{text}"
+        );
+        assert!(text.contains("password"), "the name should show:\n{text}");
     }
 }

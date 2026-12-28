@@ -2359,19 +2359,33 @@ fn dispatch_profiles_editor(
             true
         }
         Cmd::SaveProfile | Cmd::PanelApply => save_profile_draft(profiles),
+        Cmd::AddSecret => {
+            draft.add_secret();
+            true
+        }
+        Cmd::RemoveSecret => {
+            draft.remove_secret();
+            true
+        }
         _ => false,
     }
 }
 
 /// Write the editor draft to the store and return to the list.
 ///
-/// A store failure keeps the editor open with the failure shown in
-/// place, so the draft stays editable for a correction.
+/// A rejected secret row (blank or duplicate name) or a store failure
+/// keeps the editor open with the problem shown in place, so the draft
+/// stays editable for a correction. The messages name secrets but
+/// never carry their values.
 fn save_profile_draft(profiles: &mut ProfilesState) -> bool {
     let Some(draft) = profiles.editor.as_ref() else {
         profiles.page = ProfilesPage::List;
         return true;
     };
+    if let Some(problem) = draft.validate_secrets() {
+        profiles.error = Some(problem);
+        return true;
+    }
     let profile = draft.to_profile();
     let id = profile.id.clone();
     let existing = draft.existing;
@@ -6052,6 +6066,100 @@ mod tests {
         assert_eq!(profiles.page, ProfilesPage::Editor);
         assert!(profiles.editor.is_some());
         assert!(profiles.error.is_some());
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_adds_and_removes_secret_rows() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        // The first kind (FTP) seeds its suggested `password` row.
+        assert_eq!(draft.secrets.len(), 1);
+        assert_eq!(draft.secrets[0].name, "password");
+        drop(read);
+        // `Ctrl+a` appends a blank row with its name focused ...
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('a'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert_eq!(draft.secrets.len(), 2);
+        assert_eq!(draft.secrets[1].name, "");
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretName(1));
+        drop(read);
+        // ... and `Ctrl+x` removes the focused row again.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('x'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert_eq!(draft.secrets.len(), 1);
+        assert_eq!(draft.secrets[0].name, "password");
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_saves_named_secrets() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        for c in "dev".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        // `Ctrl+a` focuses the new row's name; type a name, `Tab` to
+        // its value row, type the secret, and save.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('a'))));
+        for c in "token".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Tab)));
+        for c in "tok3n".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        let stored = profiles.manager.get_decrypted("dev").unwrap();
+        assert_eq!(stored.secrets.get("token").unwrap(), "tok3n");
+        // The untouched, empty seeded row is not stored.
+        assert!(!stored.secrets.contains_key("password"));
+        assert_eq!(stored.secrets.len(), 1);
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_rejects_duplicate_secret_names() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        for c in "dev".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        // A second row typed to the seeded name duplicates it: the
+        // save is refused, the editor stays open, and the error names
+        // the secret without echoing a value.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('a'))));
+        for c in "password".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::Editor);
+        assert!(profiles.editor.is_some());
+        assert_eq!(
+            profiles.error.as_deref(),
+            Some("Duplicate secret name `password`.")
+        );
+        assert!(profiles.manager.list().unwrap().is_empty());
     }
 
     #[test]

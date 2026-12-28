@@ -244,6 +244,46 @@ mod tests {
     }
 
     #[test]
+    fn multiple_named_secrets_round_trip_through_update() {
+        let (dir, mgr) = manager();
+        let mut stored = profile("dev", "one");
+        stored
+            .secrets
+            .set("key_file".to_string(), "KEYDATA".to_string());
+        stored.secrets.set("token".to_string(), "tok".to_string());
+        mgr.add(stored).unwrap();
+        let loaded = mgr.get_decrypted("dev").unwrap();
+        assert_eq!(loaded.secrets.len(), 3);
+        assert_eq!(loaded.secrets.get("key_file").unwrap(), "KEYDATA");
+        assert_eq!(loaded.secrets.get("token").unwrap(), "tok");
+        // An update updates one secret, drops another, and adds a
+        // third: the store keeps exactly the new set.
+        let mut edited = loaded;
+        edited
+            .secrets
+            .set("password".to_string(), "pw2".to_string());
+        edited.secrets.remove("key_file");
+        edited
+            .secrets
+            .set("api".to_string(), "api-secret".to_string());
+        mgr.update(edited).unwrap();
+        let loaded = mgr.get_decrypted("dev").unwrap();
+        assert_eq!(loaded.secrets.len(), 3);
+        assert_eq!(loaded.secrets.get("password").unwrap(), "pw2");
+        assert!(!loaded.secrets.contains_key("key_file"));
+        assert_eq!(loaded.secrets.get("api").unwrap(), "api-secret");
+        // None of the plaintexts hit the store file.
+        let raw =
+            fs_err::read_to_string(dir.path().join("profiles.toml")).unwrap();
+        for secret in ["pw2", "api-secret", "KEYDATA"] {
+            assert!(
+                !raw.contains(secret),
+                "plaintext secret {secret:?} in the store file"
+            );
+        }
+    }
+
+    #[test]
     fn update_reports_unknown_ids() {
         let (_dir, mgr) = manager();
         let err = mgr.update(profile("ghost", "one")).unwrap_err();

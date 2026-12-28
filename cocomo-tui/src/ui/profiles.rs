@@ -25,8 +25,8 @@
 //! render-only `Input`s (controlled `tui_input` displays): the handler
 //! above owns the keys and the focused row's input carries the cursor,
 //! which [`move_focus`](crate::state::ProfileEditorDraft::move_focus)
-//! parks at the value end. The secret is never rendered in clear — the
-//! password row shows one bullet per character.
+//! parks at the value end. Secrets are never rendered in clear — each
+//! value row shows one bullet per character.
 
 use ratatui_kit::{
     crossterm::event::{Event, KeyEventKind},
@@ -176,7 +176,7 @@ fn page_hints(page: ProfilesPage) -> &'static [(&'static str, &'static str)] {
         ProfilesPage::Editor => &[
             ("Tab", "next row"),
             ("Ctrl+s", "save"),
-            ("Enter", "save"),
+            ("Ctrl+a/x", "secret +/-"),
             ("Esc", "back"),
         ],
         ProfilesPage::ConfirmDelete => {
@@ -261,7 +261,7 @@ fn list_page(
 }
 
 /// The editor page: the id, the provider, the provider's fields, and
-/// the password row for providers that have a secret. Every row is a
+/// the secret rows for providers that have secrets. Every row is a
 /// label line plus a value line; the focused text row's input carries
 /// the cursor.
 fn editor_page(
@@ -334,19 +334,42 @@ fn editor_page(
         }
     }
 
-    // The secret row, never in clear: the input shows one bullet per
-    // character, so its cursor lands on the right bullet.
-    if cocomo_lib::profile::has_secret(draft.provider_type) {
-        let focused = draft.focus == ProfileEditorFocus::Password;
-        rows.push(label_line("Password", focused, theme));
-        let masked: String =
-            std::iter::repeat_n('•', draft.password.chars().count()).collect();
-        rows.push(Row::Input {
-            cursor: draft.password_cursor.min(masked.chars().count()),
-            hide_cursor: !focused,
-            placeholder: "(not set)".to_string(),
-            value: masked,
-        });
+    // The secret rows, values never in clear: the value input shows
+    // one bullet per character, so its cursor lands on the right
+    // bullet. Names are free-form text (the provider's suggestions
+    // are pre-filled); the value row keeps its own cursor.
+    if !draft.secrets.is_empty() {
+        for (i, secret) in draft.secrets.iter().enumerate() {
+            let name_focused =
+                draft.focus == ProfileEditorFocus::SecretName(i);
+            rows.push(label_line(
+                &format!("Secret {} name", i + 1),
+                name_focused,
+                theme,
+            ));
+            rows.push(Row::Input {
+                value: secret.name.clone(),
+                cursor: secret.name_cursor,
+                hide_cursor: !name_focused,
+                placeholder: "(name)".to_string(),
+            });
+            let value_focused =
+                draft.focus == ProfileEditorFocus::SecretValue(i);
+            rows.push(label_line(
+                &format!("Secret {} value", i + 1),
+                value_focused,
+                theme,
+            ));
+            let masked: String =
+                std::iter::repeat_n('•', secret.value.chars().count())
+                    .collect();
+            rows.push(Row::Input {
+                cursor: secret.cursor.min(masked.chars().count()),
+                hide_cursor: !value_focused,
+                placeholder: "(not set)".to_string(),
+                value: masked,
+            });
+        }
     }
 
     let title = if draft.existing {
@@ -507,27 +530,54 @@ mod tests {
         );
         assert!(text.contains("< s3 >"), "provider display missing:\n{text}");
         assert!(text.contains("Bucket"), "bucket row missing:\n{text}");
-        // S3 has no secret, so no password row.
+        // S3 has no secrets, so no secret rows.
         assert!(
-            !text.contains("Password"),
-            "S3 must not show a password row:\n{text}"
+            !text.contains("Secret 1"),
+            "S3 must not show secret rows:\n{text}"
         );
     }
 
     #[test]
-    fn the_editor_page_masks_the_password() {
-        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
-        draft.id = "dev".into();
-        draft.password = "secret".into();
+    fn the_editor_page_shows_suggested_secret_rows() {
+        let mut draft =
+            ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        draft.id = "srv".into();
         let (_dir, mgr) = manager();
         let mut state = ProfilesState::new(mgr).unwrap();
         state.page = ProfilesPage::Editor;
         state.editor = Some(draft);
         let text = buf_text(&render(state));
-        assert!(text.contains("Password"), "password row missing:\n{text}");
-        assert!(text.contains("••••••"), "mask missing:\n{text}");
+        // SFTP suggests both secret names, each as a name row and a
+        // value row.
         assert!(
-            !text.contains("secret"),
+            text.contains("Secret 1 name") && text.contains("Secret 2 name"),
+            "suggested secret rows missing:\n{text}"
+        );
+        assert!(text.contains("password"), "password row missing:\n{text}");
+        assert!(text.contains("key_file"), "key_file row missing:\n{text}");
+        assert!(
+            text.contains("(not set)"),
+            "empty secret value placeholder missing:\n{text}"
+        );
+    }
+
+    #[test]
+    fn the_editor_page_masks_the_secret_values() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        draft.id = "dev".into();
+        draft.secrets[0].value = "sup3r-s3cr3t".into();
+        let (_dir, mgr) = manager();
+        let mut state = ProfilesState::new(mgr).unwrap();
+        state.page = ProfilesPage::Editor;
+        state.editor = Some(draft);
+        let text = buf_text(&render(state));
+        assert!(
+            text.contains("Secret 1 value"),
+            "value row missing:\n{text}"
+        );
+        assert!(text.contains("••••••••••••"), "mask missing:\n{text}");
+        assert!(
+            !text.contains("sup3r-s3cr3t"),
             "the secret must never render in clear:\n{text}"
         );
     }

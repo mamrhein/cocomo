@@ -253,6 +253,12 @@ pub enum Cmd {
     /// the provider row; sets a Bool field true on a Bool row; scoped to
     /// the manager).
     ProviderNext,
+    /// Append a secret row to the profile editor (`Ctrl+a`; scoped to
+    /// the manager).
+    AddSecret,
+    /// Remove the secret row the profile editor focuses (`Ctrl+x`;
+    /// scoped to the manager).
+    RemoveSecret,
     /// Open the session browser modal and list saved sessions (`O`).
     OpenSessionBrowser,
     /// Open the snapshot browser modal and list snapshot files (`b`).
@@ -1140,6 +1146,20 @@ const KEYMAP: &[KeyBinding] = &[
         modifiers: NONE,
         scope: KeyScope::Profiles,
         cmd: Cmd::DeleteProfile,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('a'),
+        modifiers: CTRL,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::AddSecret,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('x'),
+        modifiers: CTRL,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::RemoveSecret,
         help: None,
     },
     // -- Settings modal. --
@@ -2044,6 +2064,8 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         | Cmd::DeleteProfile
         | Cmd::ProviderPrev
         | Cmd::ProviderNext
+        | Cmd::AddSecret
+        | Cmd::RemoveSecret
         | Cmd::SaveWorkspace
         | Cmd::RestoreWorkspace
         | Cmd::SessionNew
