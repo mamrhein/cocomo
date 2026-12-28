@@ -67,6 +67,7 @@ pub(crate) fn session_to_config(session: &SessionView) -> SessionConfig {
                     // own settings round trip.
                     date_after: def.date_after.map(|ts| ts.to_rfc3339()),
                     date_before: def.date_before.map(|ts| ts.to_rfc3339()),
+                    content_filter: def.content.clone(),
                     ignore_whitespace: false,
                     skip_blank_lines: false,
                     skip_comments: false,
@@ -242,6 +243,7 @@ mod tests {
             date_before: DateTime::parse_from_rfc3339("2026-06-07T08:09:10Z")
                 .map(|ts| ts.with_timezone(&Utc))
                 .ok(),
+            content: Some("TODO".into()),
         };
         let mut session = dir_session();
         session.ui.name_filter =
@@ -263,6 +265,7 @@ mod tests {
             loaded.settings.date_before.as_deref(),
             Some("2026-06-07T08:09:10+00:00")
         );
+        assert_eq!(loaded.settings.content_filter.as_deref(), Some("TODO"));
         assert_eq!(FilterDef::from_settings(&loaded.settings), def);
     }
 
@@ -279,5 +282,6 @@ mod tests {
         assert_eq!(config.settings.size_max, None);
         assert_eq!(config.settings.date_after, None);
         assert_eq!(config.settings.date_before, None);
+        assert_eq!(config.settings.content_filter, None);
     }
 }

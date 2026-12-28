@@ -34,6 +34,7 @@ use cocomo_lib::{
         DisplayFilters, FileTypeFilter, FilterSet, OtherFilters,
         compile_filters,
     },
+    format_size, parse_size,
     report::{ReportConfig, ReportFormat},
     resolve_copy_options, resolve_follow_links,
 };
@@ -472,7 +473,13 @@ pub struct FilterDef {
     pub date_after: Option<DateTime<Utc>>,
     /// Inclusive latest modification date.
     pub date_before: Option<DateTime<Utc>>,
+    /// Content-regex criterion (matches file content).
+    pub content: Option<String>,
 }
+
+/// Inclusive `(after, before)` modification-date bounds, the shared shape
+/// of the panel's parsed and seeded date criteria.
+type DateBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
 impl FilterDef {
     /// Read the filter criteria out of session settings.
@@ -499,6 +506,7 @@ impl FilterDef {
             size_max: settings.size_max,
             date_after: date(&settings.date_after),
             date_before: date(&settings.date_before),
+            content: settings.content_filter.clone(),
         }
     }
 
@@ -561,10 +569,129 @@ impl FilterDef {
             date_range,
             file_type: self.file_type,
             status: Vec::new(),
-            regular_expression: None,
+            regular_expression: self.content.clone(),
             ignore_hidden: false,
             ignore_system: self.ignore_system,
         }
+    }
+
+    /// The size bounds as the panel's `min..max` text (the inverse of
+    /// [`Self::parse_sizes`]), empty when no bound is set.
+    pub fn size_text(&self) -> String {
+        match (self.size_min, self.size_max) {
+            (Some(min), Some(max)) => {
+                format!("{}..{}", format_size(min), format_size(max))
+            }
+            (Some(min), None) => format!("{}..", format_size(min)),
+            (None, Some(max)) => format!("..{}", format_size(max)),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The date bounds as the panel's `after..before` text (the inverse
+    /// of [`Self::parse_dates`]), empty when no bound is set. Dates are
+    /// rendered as plain `YYYY-MM-DD`; a time component is only produced
+    /// when the bound does not fall on midnight.
+    pub fn date_text(&self) -> String {
+        let date = |ts: &DateTime<Utc>| {
+            let midnight = ts.date_naive().and_hms_opt(0, 0, 0).unwrap();
+            if ts.naive_utc() == midnight {
+                ts.format("%Y-%m-%d").to_string()
+            } else {
+                ts.to_rfc3339()
+            }
+        };
+        match (self.date_after, self.date_before) {
+            (Some(after), Some(before)) => {
+                format!("{}..{}", date(&after), date(&before))
+            }
+            (Some(after), None) => format!("{}..", date(&after)),
+            (None, Some(before)) => format!("..{}", date(&before)),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The content regex, or the empty string when no criterion is set.
+    pub fn content_text(&self) -> String {
+        self.content.clone().unwrap_or_default()
+    }
+
+    /// Parse the panel's `min..max` size text into the inclusive bounds.
+    ///
+    /// Both ends are optional (`..500k`, `10k..`, `10k..500k`); a single
+    /// number without `..` sets the minimum only. Empty input clears both
+    /// bounds. Each end goes through
+    /// [`human::parse_size`](cocomo_lib::human::parse_size), so plain
+    /// byte counts and `K`/`M`/`G` units are accepted. An unparsable end
+    /// or a minimum above the maximum is a `String` error.
+    pub fn parse_sizes(
+        text: &str,
+    ) -> Result<(Option<u64>, Option<u64>), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok((None, None));
+        }
+        let parse_end = |end: &str| -> Result<Option<u64>, String> {
+            let end = end.trim();
+            if end.is_empty() {
+                return Ok(None);
+            }
+            parse_size(end)
+                .map(Some)
+                .map_err(|e| format!("invalid size {end:?}: {e}"))
+        };
+        let (min, max) = match text.split_once("..") {
+            Some((min, max)) => (parse_end(min)?, parse_end(max)?),
+            None => (parse_end(text)?, None),
+        };
+        if let (Some(min), Some(max)) = (min, max)
+            && min > max
+        {
+            return Err("minimum size above maximum".to_string());
+        }
+        Ok((min, max))
+    }
+
+    /// Parse the panel's `after..before` date text into the inclusive
+    /// bounds.
+    ///
+    /// Both ends are optional, like in [`Self::parse_sizes`], and each
+    /// end accepts `YYYY-MM-DD` (midnight UTC) or a full RFC 3339
+    /// timestamp. An unparsable end or a minimum date above the maximum
+    /// is a `String` error.
+    pub fn parse_dates(text: &str) -> Result<DateBounds, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok((None, None));
+        }
+        let parse_end = |end: &str| -> Result<Option<DateTime<Utc>>, String> {
+            let end = end.trim();
+            if end.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(date) =
+                chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d")
+            {
+                let midnight =
+                    date.and_hms_opt(0, 0, 0).expect("midnight is valid");
+                return Ok(Some(midnight.and_utc()));
+            }
+            DateTime::parse_from_rfc3339(end)
+                .map(|ts| Some(ts.with_timezone(&Utc)))
+                .map_err(|_| {
+                    format!("invalid date {end:?} (expected YYYY-MM-DD)")
+                })
+        };
+        let (after, before) = match text.split_once("..") {
+            Some((after, before)) => (parse_end(after)?, parse_end(before)?),
+            None => (parse_end(text)?, None),
+        };
+        if let (Some(after), Some(before)) = (after, before)
+            && after > before
+        {
+            return Err("earliest date after latest date".to_string());
+        }
+        Ok((after, before))
     }
 
     /// Compile the criteria into a [`SessionFilter`].
@@ -608,13 +735,26 @@ pub(crate) fn file_type_name(file_type: FileTypeFilter) -> &'static str {
 }
 
 /// Which section of the filter panel owns the keys.
+///
+/// The folder panel cycles through every variant (`Tab` in panel order:
+/// pattern, file type, size, date, content, checkboxes); the text panel
+/// only ever holds [`Self::Checks`], as it has no field sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FilterFocus {
     /// The filter token field.
     #[default]
     Pattern,
-    /// The "Show items:" checkbox list.
-    Statuses,
+    /// The file-type cycle row.
+    FileType,
+    /// The size-range text field.
+    Size,
+    /// The date-range text field.
+    Date,
+    /// The content-regex text field.
+    Content,
+    /// The "Show items:" checkbox list (the "Show chunks:" list in a
+    /// text session).
+    Checks,
 }
 
 /// Draft state of the filter panel modal (`f`).
@@ -622,16 +762,38 @@ pub enum FilterFocus {
 /// The fields stay `PartialEq` (neither a compiled [`FilterSet`] nor
 /// [`DisplayFilters`] is comparable); `statuses` and `show_hidden` mirror
 /// the two [`DisplayFilters`] fields they will replace on apply, `chunks`
-/// the text view's chunk show-mask. A text session has no filter tokens, so
-/// its draft leaves `pattern` empty and the panel drops that section. The
-/// panel applies the draft to the session on `Enter`; an invalid token
-/// keeps the panel open with [`Self::error`] set.
+/// the text view's chunk show-mask. The folder panel edits five field
+/// sections on top of the checkbox list: the token buffer (`pattern`), the
+/// file-type cycle, the size text (`min..max`, parsed through
+/// [`FilterDef::parse_sizes`]), the date text (`after..before`, parsed
+/// through [`FilterDef::parse_dates`]) and the content regex; each text
+/// field owns its cursor. A text session has no filter tokens, so
+/// its draft leaves the fields empty and the panel drops that section. The
+/// panel applies the draft to the session on `Enter`; an invalid token,
+/// size, date, or regex keeps the panel open with [`Self::error`] set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterDraft {
     /// Filter token text (see [`compile_filters`] in the library).
     pub pattern: String,
     /// Cursor position within [`Self::pattern`] (character index).
     pub cursor: usize,
+    /// Draft of [`FilterDef::file_type`].
+    pub file_type: FileTypeFilter,
+    /// Size range text (`min..max`), see [`FilterDef::parse_sizes`].
+    pub size: String,
+    /// Cursor position within [`Self::size`] (character index).
+    pub size_cursor: usize,
+    /// Date range text (`after..before`), see
+    /// [`FilterDef::parse_dates`].
+    pub date: String,
+    /// Cursor position within [`Self::date`] (character index).
+    pub date_cursor: usize,
+    /// Content regex text, see [`FilterDef::content`].
+    pub content: String,
+    /// Cursor position within [`Self::content`] (character index).
+    pub content_cursor: usize,
+    /// Draft of [`FilterDef::ignore_system`].
+    pub show_system: bool,
     /// Draft of `DisplayFilters::show_statuses`.
     pub statuses: DirEntryStatus,
     /// Draft of `DisplayFilters::show_hidden`.
@@ -641,7 +803,7 @@ pub struct FilterDraft {
     /// Which section owns the keys.
     pub focus: FilterFocus,
     /// Index of the highlighted checkbox row (into [`FilterRow::rows`])
-    /// while [`FilterFocus::Statuses`] owns the keys.
+    /// while [`FilterFocus::Checks`] owns the keys.
     pub selected: usize,
     /// Validation message shown in the panel (e.g. a broken `re:` token).
     pub error: Option<String>,
@@ -652,6 +814,14 @@ impl Default for FilterDraft {
         Self {
             pattern: String::new(),
             cursor: 0,
+            file_type: FileTypeFilter::All,
+            size: String::new(),
+            size_cursor: 0,
+            date: String::new(),
+            date_cursor: 0,
+            content: String::new(),
+            content_cursor: 0,
+            show_system: true,
             statuses: DirEntryStatus::all(),
             show_hidden: true,
             chunks: ChunkStatus::all(),
@@ -667,6 +837,7 @@ impl FilterDraft {
     pub fn row_shown(&self, row: FilterRow) -> bool {
         match row {
             FilterRow::Hidden => self.show_hidden,
+            FilterRow::System => self.show_system,
             FilterRow::Status(filter) => filter.is_shown(self.statuses),
             FilterRow::Chunk(filter) => filter.is_shown(self.chunks),
         }
@@ -677,6 +848,7 @@ impl FilterDraft {
     pub fn toggle_row(&mut self, row: FilterRow) {
         match row {
             FilterRow::Hidden => self.show_hidden = !self.show_hidden,
+            FilterRow::System => self.show_system = !self.show_system,
             FilterRow::Status(filter) => {
                 self.statuses = filter.toggle(self.statuses);
             }
@@ -684,6 +856,24 @@ impl FilterDraft {
                 self.chunks = filter.toggle(self.chunks);
             }
         }
+    }
+
+    /// Advance the file-type cycle by `delta`, wrapping (`all` → `files` →
+    /// `dirs` → `symlinks` → `all`).
+    pub fn cycle_file_type(&mut self, delta: isize) {
+        const ORDER: [FileTypeFilter; 4] = [
+            FileTypeFilter::All,
+            FileTypeFilter::Files,
+            FileTypeFilter::Dirs,
+            FileTypeFilter::Symlinks,
+        ];
+        let index = ORDER
+            .iter()
+            .position(|kind| *kind == self.file_type)
+            .unwrap_or(0);
+        self.file_type = ORDER[(index as isize + delta)
+            .rem_euclid(ORDER.len() as isize)
+            as usize];
     }
 
     /// Move the checkbox cursor by `delta`, wrapping at both ends.
@@ -898,6 +1088,10 @@ impl StatusFilter {
 pub enum FilterRow {
     /// The hidden (dot-prefixed) entries toggle; not a status bit.
     Hidden,
+    /// The operating-system metadata entries toggle; like [`Self::Hidden`]
+    /// not a status bit, but it drives [`FilterDef::ignore_system`]
+    /// instead of the display mask.
+    System,
     /// A status-class checkbox.
     Status(StatusFilter),
     /// A chunk-group checkbox of the text view.
@@ -906,8 +1100,9 @@ pub enum FilterRow {
 
 impl FilterRow {
     /// The checkbox rows of the folder panel, in panel and menu order.
-    pub const DIR_ROWS: [Self; 8] = [
+    pub const DIR_ROWS: [Self; 9] = [
         Self::Hidden,
+        Self::System,
         Self::Status(StatusFilter::Equal),
         Self::Status(StatusFilter::Different),
         Self::Status(StatusFilter::LeftNewer),
@@ -942,6 +1137,7 @@ impl FilterRow {
     pub fn label(self) -> &'static str {
         match self {
             Self::Hidden => "hidden",
+            Self::System => "system",
             Self::Status(StatusFilter::Equal) => "same / equal",
             Self::Status(StatusFilter::Different) => "different",
             Self::Status(StatusFilter::LeftNewer) => "left newer",
@@ -2888,6 +3084,150 @@ mod tests {
                 file_type
             );
         }
+    }
+
+    #[test]
+    fn parse_sizes_accepts_open_and_closed_ranges() {
+        assert_eq!(FilterDef::parse_sizes(""), Ok((None, None)));
+        assert_eq!(
+            FilterDef::parse_sizes("10k..500k"),
+            Ok((Some(10 * 1024), Some(500 * 1024)))
+        );
+        assert_eq!(
+            FilterDef::parse_sizes("..500k"),
+            Ok((None, Some(500 * 1024)))
+        );
+        // A single number without `..` is the minimum only; unit suffixes
+        // are binary (`K` = 1024).
+        assert_eq!(FilterDef::parse_sizes("10"), Ok((Some(10), None)));
+        assert_eq!(FilterDef::parse_sizes("1k.."), Ok((Some(1024), None)));
+    }
+
+    #[test]
+    fn parse_sizes_rejects_invalid_ranges() {
+        assert!(FilterDef::parse_sizes("abc").is_err());
+        assert!(FilterDef::parse_sizes("5k..10").is_err());
+        assert!(FilterDef::parse_sizes("..1k..2k").is_err());
+    }
+
+    #[test]
+    fn size_text_round_trips_through_parse() {
+        let def = FilterDef {
+            size_min: Some(1024),
+            size_max: Some(500 * 1024),
+            ..Default::default()
+        };
+        assert_eq!(def.size_text(), "1.0K..500.0K");
+        assert_eq!(
+            FilterDef::parse_sizes(&def.size_text()),
+            Ok((Some(1024), Some(500 * 1024)))
+        );
+        // One-sided and empty bounds round trip as well.
+        let open = FilterDef {
+            size_min: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(open.size_text(), "10B..");
+        assert_eq!(
+            FilterDef::parse_sizes(&open.size_text()),
+            Ok((Some(10), None))
+        );
+        assert_eq!(
+            FilterDef::parse_sizes(&FilterDef::default().size_text()),
+            Ok((None, None))
+        );
+    }
+
+    #[test]
+    fn parse_dates_accepts_dates_and_timestamps() {
+        let day = |text: &str| {
+            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+        };
+        assert_eq!(FilterDef::parse_dates(""), Ok((None, None)));
+        assert_eq!(
+            FilterDef::parse_dates("2026-01-02..2026-03-04"),
+            Ok((Some(day("2026-01-02")), Some(day("2026-03-04"))))
+        );
+        // Both ends are optional; a full RFC 3339 timestamp is accepted.
+        let (after, before) =
+            FilterDef::parse_dates("2026-01-02T08:00:00Z..").unwrap();
+        assert!(after.is_some());
+        assert_eq!(before, None);
+        // A plain date seeds the other helper too.
+        let (after, before) = FilterDef::parse_dates("2026-05-06").unwrap();
+        assert_eq!(after, Some(day("2026-05-06")));
+        assert_eq!(before, None);
+    }
+
+    #[test]
+    fn parse_dates_rejects_invalid_ranges() {
+        assert!(FilterDef::parse_dates("not-a-date").is_err());
+        assert!(FilterDef::parse_dates("2026-03-04..2026-01-02").is_err());
+    }
+
+    #[test]
+    fn date_text_round_trips_through_parse() {
+        let midnight = |text: &str| {
+            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+        };
+        let def = FilterDef {
+            date_after: Some(midnight("2026-01-02")),
+            date_before: None,
+            ..Default::default()
+        };
+        assert_eq!(def.date_text(), "2026-01-02..");
+        assert_eq!(
+            FilterDef::parse_dates(&def.date_text()),
+            Ok((Some(midnight("2026-01-02")), None))
+        );
+        // A bound off midnight keeps its time through an RFC 3339 text.
+        let timed = FilterDef {
+            date_after: Some(
+                DateTime::parse_from_rfc3339("2026-01-02T08:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            FilterDef::parse_dates(&timed.date_text()).unwrap().0,
+            timed.date_after
+        );
+    }
+
+    #[test]
+    fn cycle_file_type_wraps_in_display_order() {
+        let mut draft = FilterDraft::default();
+        assert_eq!(draft.file_type, FileTypeFilter::All);
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::Files);
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::Dirs);
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::Symlinks);
+        // The cycle wraps at both ends.
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::All);
+        draft.cycle_file_type(-1);
+        assert_eq!(draft.file_type, FileTypeFilter::Symlinks);
+    }
+
+    #[test]
+    fn system_row_toggles_the_draft_flag() {
+        let mut draft = FilterDraft::default();
+        assert!(draft.row_shown(FilterRow::System));
+        draft.toggle_row(FilterRow::System);
+        assert!(!draft.row_shown(FilterRow::System));
+        draft.toggle_row(FilterRow::System);
+        assert!(draft.row_shown(FilterRow::System));
     }
 
     #[test]

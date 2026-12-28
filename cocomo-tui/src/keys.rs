@@ -47,11 +47,11 @@ use ratatui_kit::{
 use crate::{
     diff_model::diff_group_starts,
     state::{
-        ApplyPatchDraft, ChunkFilter, ExportPatchDraft, FilterDraft,
-        FilterFocus, FilterRow, NewSessionDraft, NewSessionFocus, ReportDraft,
-        ReportFocus, ReportSelection, SessionAction, SessionContent,
-        SessionMode, SessionView, StatusFilter, TextSide, TransferChoice,
-        TransferOp, transferable_sides,
+        ApplyPatchDraft, ChunkFilter, ExportPatchDraft, FilterDef,
+        FilterDraft, FilterFocus, FilterRow, NewSessionDraft, NewSessionFocus,
+        ReportDraft, ReportFocus, ReportSelection, SessionAction,
+        SessionContent, SessionMode, SessionView, StatusFilter, TextSide,
+        TransferChoice, TransferOp, transferable_sides,
     },
 };
 
@@ -1605,16 +1605,28 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             if let Some(dir) = session.dir() {
                 draft.statuses = dir.display.show_statuses;
                 draft.show_hidden = dir.display.show_hidden;
-                if let Some(filter) = &session.ui.name_filter {
-                    draft.pattern = filter.def.tokens();
-                    draft.cursor = draft.pattern.chars().count();
+                match &session.ui.name_filter {
+                    Some(filter) => {
+                        let def = &filter.def;
+                        draft.pattern = def.tokens();
+                        draft.cursor = draft.pattern.chars().count();
+                        draft.file_type = def.file_type;
+                        draft.size = def.size_text();
+                        draft.size_cursor = draft.size.chars().count();
+                        draft.date = def.date_text();
+                        draft.date_cursor = draft.date.chars().count();
+                        draft.content = def.content_text();
+                        draft.content_cursor = draft.content.chars().count();
+                        draft.show_system = !def.ignore_system;
+                    }
+                    None => draft.show_system = true,
                 }
             } else if let Some(text) = session.text() {
                 // The text variant has no name pattern — a pattern over
                 // diff rows has no meaning — so the checkbox list owns the
                 // keys from the start.
                 draft.chunks = text.show_chunks;
-                draft.focus = FilterFocus::Statuses;
+                draft.focus = FilterFocus::Checks;
             }
             session.ui.mode = SessionMode::FilterPanel {
                 draft: Box::new(draft),
@@ -2116,10 +2128,11 @@ pub fn dialog_choice(
 ///
 /// The panel owns `Esc` (close), `Tab` (focus) and `Enter` (apply) through
 /// the [`KeyScope::FilterPanel`] bindings; everything else reaches the
-/// focused section: printable keys edit the pattern buffer while it has
-/// focus, and while the checkbox list has focus the panel itself owns
-/// `Space` (toggle the selected row) and `Up`/`Down`/`j`/`k` (move the row
-/// cursor).
+/// focused section: printable keys edit the buffer of the focused text
+/// field (pattern, size, date, content), while the file-type row cycles
+/// the value on `Space` and the arrow keys, and while the checkbox list
+/// has focus the panel itself owns `Space` (toggle the selected row) and
+/// `Up`/`Down`/`j`/`k` (move the row cursor).
 ///
 /// On a text session the panel is the text variant: the checkbox list is
 /// the only section, so `Tab` keeps it focused and the row cursor walks the
@@ -2148,14 +2161,24 @@ fn handle_filter_panel_key(
                 SessionAction::None
             }
             Cmd::PanelToggle => {
-                // `Space` toggles the highlighted checkbox; it only has a
-                // meaning while the checkbox section has focus.
-                if focus == FilterFocus::Statuses
-                    && let SessionMode::FilterPanel { draft } =
-                        &mut session.ui.mode
+                // `Space` toggles the highlighted checkbox or cycles the
+                // file type; in a text field it belongs to the editor.
+                if let SessionMode::FilterPanel { draft } =
+                    &mut session.ui.mode
                 {
-                    draft.toggle_row(FilterRow::rows(text)[draft.selected]);
-                    draft.error = None;
+                    match focus {
+                        FilterFocus::Checks => {
+                            draft.toggle_row(
+                                FilterRow::rows(text)[draft.selected],
+                            );
+                            draft.error = None;
+                        }
+                        FilterFocus::FileType => {
+                            draft.cycle_file_type(1);
+                            draft.error = None;
+                        }
+                        _ => {}
+                    }
                 }
                 SessionAction::None
             }
@@ -2163,28 +2186,68 @@ fn handle_filter_panel_key(
             _ => SessionAction::None,
         });
     }
-    // While the pattern field has focus, editing keys mutate the buffer.
-    if focus == FilterFocus::Pattern
-        && let SessionMode::FilterPanel { draft } = &mut session.ui.mode
-        && edit_text(&mut draft.pattern, &mut draft.cursor, key)
-    {
-        draft.error = None;
-        return Some(SessionAction::None);
+    // The file-type row and the checkbox list own their navigation keys.
+    if matches!(focus, FilterFocus::FileType | FilterFocus::Checks) {
+        return filter_list_key(session, focus, key, text);
     }
-    // While the checkbox list has focus, the list keys move the row
-    // cursor.
-    let delta = match key.code {
-        KeyCode::Down | KeyCode::Char('j') => 1,
-        KeyCode::Up | KeyCode::Char('k') => -1,
-        _ => return None,
-    };
-    if focus == FilterFocus::Statuses
-        && let SessionMode::FilterPanel { draft } = &mut session.ui.mode
-    {
-        draft.move_cursor(delta, FilterRow::rows(text).len());
-        return Some(SessionAction::None);
+    // While a text field has focus, editing keys mutate its buffer.
+    if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
+        let (value, cursor) = match focus {
+            FilterFocus::Pattern => (&mut draft.pattern, &mut draft.cursor),
+            FilterFocus::Size => (&mut draft.size, &mut draft.size_cursor),
+            FilterFocus::Date => (&mut draft.date, &mut draft.date_cursor),
+            FilterFocus::Content => {
+                (&mut draft.content, &mut draft.content_cursor)
+            }
+            FilterFocus::FileType | FilterFocus::Checks => {
+                return None;
+            }
+        };
+        if edit_text(value, cursor, key) {
+            draft.error = None;
+            return Some(SessionAction::None);
+        }
     }
     None
+}
+
+/// Handle the navigation keys of the checkbox list and file-type row.
+///
+/// The checkbox list moves the row cursor with `Up`/`Down`/`j`/`k`; the
+/// file-type row cycles the value with the arrow keys (`Left`/`Up` step
+/// back, `Right`/`Down` step forward, mirroring the horizontal reading of
+/// the value row).
+fn filter_list_key(
+    session: &mut SessionView,
+    focus: FilterFocus,
+    key: KeyEvent,
+    text: bool,
+) -> Option<SessionAction> {
+    let SessionMode::FilterPanel { draft } = &mut session.ui.mode else {
+        return None;
+    };
+    match focus {
+        FilterFocus::Checks => {
+            let delta = match key.code {
+                KeyCode::Down | KeyCode::Char('j') => 1,
+                KeyCode::Up | KeyCode::Char('k') => -1,
+                _ => return None,
+            };
+            draft.move_cursor(delta, FilterRow::rows(text).len());
+            Some(SessionAction::None)
+        }
+        FilterFocus::FileType => {
+            let delta = match key.code {
+                KeyCode::Right | KeyCode::Down => 1,
+                KeyCode::Left | KeyCode::Up => -1,
+                _ => return None,
+            };
+            draft.cycle_file_type(delta);
+            draft.error = None;
+            Some(SessionAction::None)
+        }
+        _ => None,
+    }
 }
 
 /// Handle a key for the open settings modal.
@@ -2360,71 +2423,79 @@ fn handle_report_key(
 
 /// Apply the filter panel draft to the session and close the panel.
 ///
-/// A broken filter token keeps the panel open and surfaces the compiler
-/// messages in the draft instead of silently dropping the filter. The
-/// draft text replaces the token set as a whole; criteria the panel has
-/// no section for (file type, size, dates) are carried over from the
-/// existing filter, and an empty draft clears the filter entirely. On a
-/// text session the draft carries only the chunk mask: the token section
-/// is absent there, so nothing is compiled and the mask lands on the text
-/// view instead of the folder display filters.
+/// An invalid criterion keeps the panel open and surfaces the message in
+/// [`FilterDraft::error`](crate::state::FilterDraft::error) instead of
+/// silently dropping the filter: unparsable size or date texts are
+/// reported by the draft's parse helpers, and broken tokens or content
+/// regexes through
+/// [`compilation_errors`](cocomo_lib::filter::FilterSet::compilation_errors)
+/// of the compiled set. The draft owns the complete criteria set — the
+/// seed folded any persisted tokens and typed fields into it — so the
+/// compiled [`FilterDef`] is built fresh from the draft, and a draft
+/// without any criterion clears the filter entirely. On a text session
+/// the draft carries only the chunk mask: the field sections are absent
+/// there, so nothing is compiled and the mask lands on the text view
+/// instead of the folder display filters.
 fn apply_filter_draft(session: &mut SessionView) -> SessionAction {
     let text = session.content.is_text();
-    let (pattern, statuses, show_hidden, chunks) = match &session.ui.mode {
-        SessionMode::FilterPanel { draft } => (
-            draft.pattern.clone(),
-            draft.statuses,
-            draft.show_hidden,
-            draft.chunks,
-        ),
+    let draft = match &session.ui.mode {
+        SessionMode::FilterPanel { draft } => (**draft).clone(),
         _ => return SessionAction::None,
     };
-    let name_filter = if text {
-        None
-    } else {
-        let mut def = session
-            .ui
-            .name_filter
-            .as_ref()
-            .map(|f| f.def.clone())
-            .unwrap_or_default();
-        def.pattern = pattern;
+    if text {
+        session.ui.mode = SessionMode::Normal;
+        // Snaps the text cursor back onto the new display list.
+        session.set_chunk_filters(draft.chunks);
+        return SessionAction::None;
+    }
+    let (size_min, size_max) = match FilterDef::parse_sizes(&draft.size) {
+        Ok(bounds) => bounds,
+        Err(message) => return keep_filter_panel_open(session, message),
+    };
+    let (date_after, date_before) = match FilterDef::parse_dates(&draft.date) {
+        Ok(bounds) => bounds,
+        Err(message) => return keep_filter_panel_open(session, message),
+    };
+    let def = FilterDef {
         // The draft owns the complete token list — the seed folded any
         // persisted `filter_rules` entries into it — so the separate
         // rule entries are replaced, not appended to.
-        def.rules.clear();
-        if def.tokens().is_empty() {
-            None
-        } else {
-            match def.compile() {
-                Some(filter) => {
-                    let errors = filter.set.compilation_errors();
-                    if !errors.is_empty() {
-                        if let SessionMode::FilterPanel { draft } =
-                            &mut session.ui.mode
-                        {
-                            draft.error = Some(errors.join("; "));
-                        }
-                        return SessionAction::None;
-                    }
-                    Some(filter)
-                }
-                None => None,
-            }
-        }
+        pattern: draft.pattern.clone(),
+        rules: Vec::new(),
+        file_type: draft.file_type,
+        ignore_system: !draft.show_system,
+        size_min,
+        size_max,
+        date_after,
+        date_before,
+        content: (!draft.content.trim().is_empty())
+            .then(|| draft.content.trim().to_owned()),
     };
-    session.ui.mode = SessionMode::Normal;
-    if text {
-        // Snaps the text cursor back onto the new display list.
-        session.set_chunk_filters(chunks);
-        return SessionAction::None;
+    let name_filter = def.compile();
+    if let Some(filter) = &name_filter {
+        let errors = filter.set.compilation_errors();
+        if !errors.is_empty() {
+            return keep_filter_panel_open(session, errors.join("; "));
+        }
     }
+    session.ui.mode = SessionMode::Normal;
     session.ui.name_filter = name_filter;
     if let Some(dir) = session.dir_mut() {
-        dir.display.show_statuses = statuses;
-        dir.display.show_hidden = show_hidden;
+        dir.display.show_statuses = draft.statuses;
+        dir.display.show_hidden = draft.show_hidden;
     }
     session.set_cursor(Some(0));
+    SessionAction::None
+}
+
+/// Keep the filter panel open and surface `message` as its error line.
+fn keep_filter_panel_open(
+    session: &mut SessionView,
+    message: String,
+) -> SessionAction {
+    if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
+        draft.error = Some(message);
+    }
     SessionAction::None
 }
 
@@ -2637,15 +2708,20 @@ fn apply_patch_action(session: &mut SessionView) -> SessionAction {
 
 /// Move the filter panel focus to the next section.
 ///
-/// The text variant has no pattern section, so its checkbox list is the
-/// only section and keeps the focus.
+/// The folder panel cycles through the five field sections in panel order
+/// and ends on the checkbox list; the text variant has no field sections,
+/// so its checkbox list is the only section and keeps the focus.
 fn next_filter_focus(focus: FilterFocus, text: bool) -> FilterFocus {
     if text {
-        return FilterFocus::Statuses;
+        return FilterFocus::Checks;
     }
     match focus {
-        FilterFocus::Pattern => FilterFocus::Statuses,
-        FilterFocus::Statuses => FilterFocus::Pattern,
+        FilterFocus::Pattern => FilterFocus::FileType,
+        FilterFocus::FileType => FilterFocus::Size,
+        FilterFocus::Size => FilterFocus::Date,
+        FilterFocus::Date => FilterFocus::Content,
+        FilterFocus::Content => FilterFocus::Checks,
+        FilterFocus::Checks => FilterFocus::Pattern,
     }
 }
 
@@ -2731,6 +2807,7 @@ mod tests {
     use cocomo_lib::{
         DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo, Grammar,
         SyncResult, TextCompareSettings, TransferAction, compare_texts,
+        filter::FileTypeFilter,
     };
     use ratatui_kit::crossterm::event::KeyEvent;
 
@@ -4221,6 +4298,13 @@ mod tests {
         }
     }
 
+    /// Press `Tab` until the checkbox list owns the keys (folder panel).
+    fn focus_checkbox_list(session: &mut SessionView) {
+        for _ in 0..5 {
+            press(session, KeyCode::Tab);
+        }
+    }
+
     #[test]
     fn filter_panel_opens_seeded_and_applies_its_draft() {
         let mut session = dir_session();
@@ -4234,17 +4318,19 @@ mod tests {
         // The draft mirrors the session's current display filters.
         assert_eq!(draft.statuses, DirEntryStatus::all());
         assert!(draft.show_hidden);
+        assert_eq!(draft.file_type, FileTypeFilter::All);
+        assert!(draft.size.is_empty());
+        assert!(draft.date.is_empty());
+        assert!(draft.content.is_empty());
+        assert!(draft.show_system);
 
         // Typing edits the pattern buffer while it has focus.
         for c in "*.txt".chars() {
             press(&mut session, KeyCode::Char(c));
         }
-        // `Tab` moves the focus to the checkbox list, where typing no
-        // longer edits the buffer.
-        assert_eq!(
-            press(&mut session, KeyCode::Tab),
-            Some(SessionAction::None)
-        );
+        // `Tab` cycles through the field sections into the checkbox list,
+        // where typing no longer edits any buffer.
+        focus_checkbox_list(&mut session);
         press(&mut session, KeyCode::Char('z'));
         // `Space` toggles the selected (hidden) checkbox.
         assert_eq!(
@@ -4304,8 +4390,8 @@ mod tests {
     fn filter_panel_owns_the_checkbox_list_keys() {
         let mut session = dir_session();
         press(&mut session, KeyCode::Char('f'));
-        // Focus: Pattern -> Statuses.
-        press(&mut session, KeyCode::Tab);
+        // Focus: Pattern -> … -> Checks.
+        focus_checkbox_list(&mut session);
         // `j`/`k` and the arrows move the row cursor.
         press(&mut session, KeyCode::Char('j'));
         assert_eq!(selected_row(&session), 1);
@@ -4323,7 +4409,9 @@ mod tests {
             };
             assert!(!draft.show_hidden);
         }
-        // Down to the "same / equal" row; `Space` clears both equal bits.
+        // Down past the system row to the "same / equal" row; `Space`
+        // clears both equal bits.
+        press(&mut session, KeyCode::Char('j'));
         press(&mut session, KeyCode::Char('j'));
         press(&mut session, KeyCode::Char(' '));
         {
@@ -4343,6 +4431,152 @@ mod tests {
             DirEntryStatus::all() - DirEntryStatus::EQUAL
         );
         assert!(!session.dir().unwrap().shows_hidden());
+    }
+
+    #[test]
+    fn filter_panel_cycles_the_file_type_row() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        // A first `Tab` focuses the file-type row, where `Space` and the
+        // arrows cycle the value and typed characters change nothing.
+        press(&mut session, KeyCode::Tab);
+        press(&mut session, KeyCode::Char(' '));
+        press(&mut session, KeyCode::Char('x'));
+        // A second `Tab` on the text fields would edit them; here the
+        // value must sit on `dirs` after stepping forward twice more and
+        // back once.
+        press(&mut session, KeyCode::Right);
+        press(&mut session, KeyCode::Down);
+        press(&mut session, KeyCode::Left);
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            panic!("panel must stay open");
+        };
+        assert_eq!(draft.file_type, FileTypeFilter::Dirs);
+        // The cycle wraps backwards from `all` to `symlinks`.
+        for _ in 0..3 {
+            press(&mut session, KeyCode::Left);
+        }
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert_eq!(draft.file_type, FileTypeFilter::Symlinks);
+        // `Enter` applies the cycle even without any token: the typed
+        // criterion alone compiles a filter.
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.file_type, FileTypeFilter::Symlinks);
+    }
+
+    #[test]
+    fn filter_panel_edits_the_size_date_and_content_fields() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        // `Tab` three times reaches the size field (pattern → file type →
+        // size).
+        press(&mut session, KeyCode::Tab);
+        press(&mut session, KeyCode::Tab);
+        for c in "10..5k".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // The next section holds the dates.
+        press(&mut session, KeyCode::Tab);
+        for c in "2026-01-02..".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // The last text field holds the content regex.
+        press(&mut session, KeyCode::Tab);
+        for c in "TODO".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.size_min, Some(10));
+        assert_eq!(filter.def.size_max, Some(5 * 1024));
+        let date = |text: &str| {
+            Some(
+                chrono::DateTime::parse_from_rfc3339(text)
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            )
+        };
+        assert_eq!(filter.def.date_after, date("2026-01-02T00:00:00Z"));
+        assert_eq!(filter.def.date_before, None);
+        assert_eq!(filter.def.content.as_deref(), Some("TODO"));
+    }
+
+    #[test]
+    fn filter_panel_invalid_range_stays_open_with_error() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        press(&mut session, KeyCode::Tab);
+        press(&mut session, KeyCode::Tab);
+        // A minimum above the maximum is rejected on apply.
+        for c in "5k..10".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            panic!("panel must stay open on an invalid size range");
+        };
+        assert!(draft.error.is_some());
+        assert!(session.ui.name_filter.is_none());
+        // Editing the text clears the message again.
+        press(&mut session, KeyCode::Backspace);
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert!(draft.error.is_none());
+    }
+
+    #[test]
+    fn filter_panel_invalid_content_regex_stays_open_with_error() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        // Four `Tab`s reach the content field.
+        for _ in 0..4 {
+            press(&mut session, KeyCode::Tab);
+        }
+        for c in "TODO(".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            panic!("panel must stay open on an invalid regex");
+        };
+        assert!(draft.error.is_some());
+        assert!(session.ui.name_filter.is_none());
+    }
+
+    #[test]
+    fn filter_panel_system_checkbox_drives_ignore_system() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        focus_checkbox_list(&mut session);
+        // The system row is the second checkbox row; it starts ticked
+        // (system entries shown), so `Space` un-ticks it and applying
+        // turns on `ignore_system`.
+        press(&mut session, KeyCode::Char('j'));
+        assert_eq!(selected_row(&session), 1);
+        press(&mut session, KeyCode::Char(' '));
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert!(filter.def.ignore_system);
     }
 
     #[test]
@@ -4366,7 +4600,7 @@ mod tests {
         // The draft mirrors the session's chunk mask and starts out on the
         // checkbox list: the text variant has no pattern section.
         assert_eq!(draft.chunks, ChunkStatus::ALL - ChunkStatus::EQUAL);
-        assert_eq!(draft.focus, FilterFocus::Statuses);
+        assert_eq!(draft.focus, FilterFocus::Checks);
         assert!(draft.pattern.is_empty());
 
         // `Tab` keeps the only section focused, `j` wraps over the four
