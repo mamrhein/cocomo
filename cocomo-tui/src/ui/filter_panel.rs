@@ -350,7 +350,10 @@ pub(super) fn focus_line(
 
 /// The focus pointer span: a bold `>` on focused sections, a blank pad
 /// otherwise so the labels stay aligned.
-fn focus_marker(focused: bool, theme: &CocomoTheme) -> Span<'static> {
+pub(super) fn focus_marker(
+    focused: bool,
+    theme: &CocomoTheme,
+) -> Span<'static> {
     if focused {
         Span::styled("> ", theme.title)
     } else {

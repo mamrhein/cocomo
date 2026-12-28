@@ -2960,7 +2960,8 @@ pub(crate) fn edit_save_name(
 ///
 /// The prompt's exclusive input layer dispatches every non-command key
 /// here, mirroring [`edit_save_name`]. Returns `true` when the key edited
-/// the focused buffer.
+/// the focused buffer; the profile picker rows take no editing keys (the
+/// dispatcher cycles them with the arrow keys instead).
 pub(crate) fn edit_new_session(
     draft: &mut NewSessionDraft,
     key: KeyEvent,
@@ -2968,6 +2969,9 @@ pub(crate) fn edit_new_session(
     let (value, cursor) = match draft.focus {
         NewSessionFocus::Left => (&mut draft.left, &mut draft.left_cursor),
         NewSessionFocus::Right => (&mut draft.right, &mut draft.right_cursor),
+        NewSessionFocus::LeftProfile | NewSessionFocus::RightProfile => {
+            return false;
+        }
     };
     edit_text(value, cursor, key)
 }
@@ -3628,6 +3632,24 @@ mod tests {
         // report unclaimed.
         assert!(!edit_new_session(&mut draft, key(KeyCode::Down)));
         assert_eq!(draft.right, "");
+    }
+
+    #[test]
+    fn edit_new_session_ignores_the_profile_picker_rows() {
+        // The pickers are cycled by the dispatcher, never edited, so no
+        // key may touch the endpoint buffers while one is focused.
+        let mut draft = NewSessionDraft {
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        };
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Char('a'))));
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Backspace)));
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Left)));
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Right)));
+        assert!(draft.left.is_empty());
+        draft.focus = NewSessionFocus::RightProfile;
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Char('b'))));
+        assert!(draft.right.is_empty());
     }
 
     #[test]

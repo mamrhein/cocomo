@@ -407,13 +407,13 @@ fn the_snapshot_diff_scope_owns_its_navigation_keys() {
         (KeyCode::PageDown, Cmd::NextPage),
         (KeyCode::PageUp, Cmd::PrevPage),
     ] {
-        assert_eq!(
-            lookup(KeyScope::SnapshotDiff, key(code)),
-            Some(cmd),
-        );
+        assert_eq!(lookup(KeyScope::SnapshotDiff, key(code)), Some(cmd),);
     }
     // Unclaimed keys fall through (the layer swallows them).
-    assert_eq!(lookup(KeyScope::SnapshotDiff, key(KeyCode::Char('x'))), None);
+    assert_eq!(
+        lookup(KeyScope::SnapshotDiff, key(KeyCode::Char('x'))),
+        None
+    );
 }
 
 #[test]
@@ -540,10 +540,14 @@ fn the_new_session_prompt_state_flows_through_app_state() {
     assert!(draft.right.is_empty());
     assert_eq!(draft.focus, NewSessionFocus::Left);
     assert!(!draft.resolving);
-    // Tab flips the focus to the right buffer and back.
-    draft.focus = draft.focus.other();
+    // Tab cycles through the four rows: buffer, picker, buffer, picker.
+    draft.focus = draft.focus.next();
+    assert_eq!(draft.focus, NewSessionFocus::LeftProfile);
+    draft.focus = draft.focus.next();
     assert_eq!(draft.focus, NewSessionFocus::Right);
-    draft.focus = draft.focus.other();
+    draft.focus = draft.focus.next();
+    assert_eq!(draft.focus, NewSessionFocus::RightProfile);
+    draft.focus = draft.focus.next();
     assert_eq!(draft.focus, NewSessionFocus::Left);
 }
 
@@ -836,4 +840,37 @@ fn a_rich_filter_round_trips_through_the_session_file() {
     assert_eq!(restored.content.as_deref(), Some("TODO"));
     assert!(restored.ignore_system);
     assert!(restored.has_extra_criteria());
+}
+
+#[test]
+fn per_side_profiles_survive_the_session_file_round_trip() {
+    // Issue #177: the prompt's per-side profile choices reach the
+    // session file through `to_provider_ref` and must survive
+    // `to_toml`/`from_toml` unchanged, so a reopened session
+    // re-resolves each side with its own credentials. The endpoints
+    // here are local (the TUI tests cannot resolve remote ones), so the
+    // profile fields are set on the config directly to stand in for a
+    // pair resolved with picked profiles.
+    let session = dir_session();
+    let mut config = session_store::session_to_config(&session);
+    config.left.profile = Some("alpha".into());
+    config.right.profile = Some("beta".into());
+    let toml_text = config.to_toml().expect("session file text");
+    assert!(
+        toml_text.contains("profile = \"alpha\""),
+        "the profile key must be written:\n{toml_text}"
+    );
+    let loaded =
+        SessionConfig::from_toml(&toml_text).expect("session file must parse");
+    assert_eq!(loaded.left.profile.as_deref(), Some("alpha"));
+    assert_eq!(loaded.right.profile.as_deref(), Some("beta"));
+    // A profile-less side (local or auto-matched without a store)
+    // round-trips as `None`, keeping the legacy behavior.
+    let plain = session_store::session_to_config(&dir_session());
+    assert_eq!(plain.left.profile, None);
+    let plain_text = plain.to_toml().expect("session file text");
+    let plain_loaded =
+        SessionConfig::from_toml(&plain_text).expect("must parse");
+    assert_eq!(plain_loaded.left.profile, None);
+    assert_eq!(plain_loaded.right.profile, None);
 }

@@ -2534,33 +2534,56 @@ impl SessionView {
     }
 }
 
-/// Which endpoint buffer of the new-comparison prompt owns the keys.
+/// Which row of the new-comparison prompt owns the keys.
+///
+/// `Tab` cycles the four rows in declaration order (issue #177): each
+/// endpoint buffer is followed by its profile picker, so the fields of
+/// one side stay together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NewSessionFocus {
     /// The left endpoint buffer.
     #[default]
     Left,
+    /// The left profile picker.
+    LeftProfile,
     /// The right endpoint buffer.
     Right,
+    /// The right profile picker.
+    RightProfile,
 }
 
 impl NewSessionFocus {
-    /// The other buffer; `Tab` switches between the two.
-    pub fn other(self) -> Self {
+    /// The next row; `Tab` cycles through the four rows.
+    pub fn next(self) -> Self {
         match self {
-            Self::Left => Self::Right,
-            Self::Right => Self::Left,
+            Self::Left => Self::LeftProfile,
+            Self::LeftProfile => Self::Right,
+            Self::Right => Self::RightProfile,
+            Self::RightProfile => Self::Left,
         }
+    }
+
+    /// Whether the keys address a profile picker rather than a text
+    /// buffer: pickers are cycled with the arrow keys, not edited.
+    pub fn is_profile_picker(self) -> bool {
+        matches!(self, Self::LeftProfile | Self::RightProfile)
     }
 }
 
-/// The open new-comparison prompt's draft: the two endpoint buffers.
+/// The open new-comparison prompt's draft: the two endpoint buffers and
+/// the two profile pickers.
 ///
 /// Modeled on [`SessionMode::SaveSession`]: each buffer carries its own
 /// cursor position (character index), and [`Self::focus`] decides which
-/// buffer the editing keys address. Like [`AppState::session_browser`]
+/// row the editing keys address. Like [`AppState::session_browser`]
 /// the prompt lives at app level, so it works on the welcome screen,
 /// where no session could carry it.
+///
+/// Each side authenticates with `Auto` (no explicit profile: the resolver
+/// auto-matches the store, the pre-picker behavior) or one stored profile
+/// (issue #177). The pickers cycle through `Auto` plus the ids in
+/// [`Self::available_profiles`]; local and zip inputs ignore the choice,
+/// since they need no credentials.
 #[derive(Clone, Debug, Default)]
 pub struct NewSessionDraft {
     /// Left endpoint buffer (a path or URL).
@@ -2571,11 +2594,53 @@ pub struct NewSessionDraft {
     pub right: String,
     /// Cursor position (character index) within `right`.
     pub right_cursor: usize,
-    /// Which buffer owns the editing keys.
+    /// Profile id the left side authenticates with, `None` for `Auto`
+    /// (resolver auto-matching).
+    pub left_profile: Option<String>,
+    /// Profile id the right side authenticates with, `None` for `Auto`.
+    pub right_profile: Option<String>,
+    /// Ids of the stored profiles the pickers cycle through (sorted);
+    /// seeded when the prompt opens. An unreadable store leaves this
+    /// empty, so only `Auto` remains on both sides.
+    pub available_profiles: Vec<String>,
+    /// Which row owns the editing keys.
     pub focus: NewSessionFocus,
     /// Whether a submission is still resolving. `Enter` is ignored while
     /// this is set, so a double press cannot open two sessions.
     pub resolving: bool,
+}
+
+impl NewSessionDraft {
+    /// Cycles the profile choice of the focused picker: `forward` walks
+    /// the choices `Auto` → first id → … → `Auto`, wrapping at both
+    /// ends. Keys on a text row do nothing.
+    pub fn cycle_profile(&mut self, forward: bool) {
+        let current = match self.focus {
+            NewSessionFocus::LeftProfile => &mut self.left_profile,
+            NewSessionFocus::RightProfile => &mut self.right_profile,
+            _ => return,
+        };
+        // The choices are `Auto` at index 0 and every stored id after it;
+        // a selected id that is no longer stored (a profile deleted since
+        // the prompt opened) counts as `Auto`.
+        let choices = self.available_profiles.len() + 1;
+        let index = current
+            .as_ref()
+            .and_then(|id| {
+                self.available_profiles
+                    .iter()
+                    .position(|stored| stored == id)
+            })
+            .map_or(0, |i| i + 1);
+        let next = if forward {
+            (index + 1) % choices
+        } else {
+            (index + choices - 1) % choices
+        };
+        *current = next
+            .checked_sub(1)
+            .map(|i| self.available_profiles[i].clone());
+    }
 }
 
 /// Which line of the profile modal is shown (issue #96).
@@ -3658,12 +3723,15 @@ mod tests {
     }
 
     #[test]
-    fn new_session_focus_toggles_between_the_buffers() {
-        // `Tab` switches between the two endpoint buffers; the toggle is
-        // its own inverse.
-        assert_eq!(NewSessionFocus::Left.other(), NewSessionFocus::Right);
-        assert_eq!(NewSessionFocus::Right.other(), NewSessionFocus::Left);
+    fn new_session_focus_starts_on_the_left_buffer() {
+        // The four rows are cycled with `next` (see the cycle test); the
+        // default lands on the left endpoint buffer and only the profile
+        // rows are pickers.
         assert_eq!(NewSessionFocus::default(), NewSessionFocus::Left);
+        assert!(!NewSessionFocus::Left.is_profile_picker());
+        assert!(NewSessionFocus::LeftProfile.is_profile_picker());
+        assert!(!NewSessionFocus::Right.is_profile_picker());
+        assert!(NewSessionFocus::RightProfile.is_profile_picker());
     }
 
     #[test]
@@ -5751,5 +5819,99 @@ mod tests {
             "Debug must not echo secret values:\n{text}"
         );
         assert!(text.contains("password"), "the name should show:\n{text}");
+    }
+
+    /// Draft with two stored profile ids and the given picker focused.
+    fn draft_with_profiles(focus: NewSessionFocus) -> NewSessionDraft {
+        NewSessionDraft {
+            available_profiles: vec!["alpha".into(), "beta".into()],
+            focus,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tab_cycles_the_four_new_session_rows_in_order() {
+        // Each endpoint buffer is followed by its profile picker.
+        let mut focus = NewSessionFocus::Left;
+        for _ in 0..4 {
+            focus = focus.next();
+        }
+        assert_eq!(focus, NewSessionFocus::Left, "Tab must wrap");
+        assert_eq!(NewSessionFocus::Left.next(), NewSessionFocus::LeftProfile);
+        assert_eq!(
+            NewSessionFocus::LeftProfile.next(),
+            NewSessionFocus::Right
+        );
+        assert_eq!(
+            NewSessionFocus::Right.next(),
+            NewSessionFocus::RightProfile
+        );
+        assert_eq!(
+            NewSessionFocus::RightProfile.next(),
+            NewSessionFocus::Left
+        );
+    }
+
+    #[test]
+    fn the_profile_picker_cycles_auto_and_the_stored_ids() {
+        let mut draft = draft_with_profiles(NewSessionFocus::LeftProfile);
+        // Forward: Auto -> alpha -> beta -> Auto, wrapping.
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile.as_deref(), Some("alpha"));
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile.as_deref(), Some("beta"));
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile, None, "must wrap back to Auto");
+        // Backward from Auto lands on the last id.
+        draft.cycle_profile(false);
+        assert_eq!(draft.left_profile.as_deref(), Some("beta"));
+        // The right side is independent of the left.
+        assert_eq!(draft.right_profile, None);
+    }
+
+    #[test]
+    fn the_right_profile_picker_cycles_separately() {
+        let mut draft = draft_with_profiles(NewSessionFocus::RightProfile);
+        draft.cycle_profile(true);
+        assert_eq!(draft.right_profile.as_deref(), Some("alpha"));
+        assert_eq!(draft.left_profile, None);
+    }
+
+    #[test]
+    fn cycling_without_stored_profiles_keeps_auto() {
+        // An unreadable store leaves only `Auto` to cycle.
+        let mut draft = NewSessionDraft {
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        };
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile, None);
+        draft.cycle_profile(false);
+        assert_eq!(draft.left_profile, None);
+    }
+
+    #[test]
+    fn cycling_on_a_text_row_does_nothing() {
+        let mut draft = draft_with_profiles(NewSessionFocus::Left);
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile, None);
+        draft.focus = NewSessionFocus::Right;
+        draft.cycle_profile(true);
+        assert_eq!(draft.right_profile, None);
+    }
+
+    #[test]
+    fn a_stale_selection_cycles_from_auto() {
+        // A profile deleted after the prompt opened is not a choice
+        // anymore: cycling forward from it lands on the first stored id.
+        let mut draft = NewSessionDraft {
+            available_profiles: vec!["alpha".into()],
+            left_profile: Some("gone".into()),
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        };
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile.as_deref(), Some("alpha"));
     }
 }

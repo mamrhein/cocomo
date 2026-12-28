@@ -318,17 +318,23 @@ async fn run_text_comparison(
 /// Each side goes through the same parsing and resolution as
 /// [`Cli::startup`](crate::cli::Cli::startup) — local paths canonicalize,
 /// remote URLs resolve through the shared resolver chain — backed by a
-/// [`NullPrompter`]: once the UI is up, credentials must come from a
-/// profile or the keychain, never from a terminal prompt. Both endpoints
+/// [`NullPrompter`]: once the UI is up, credentials must come
+/// from a profile or the keychain, never from a terminal prompt. Each
+/// side authenticates with its picked profile id (`None` keeps the
+/// resolver's auto-matching; local and zip sides ignore the choice, as
+/// they need no credentials). Both endpoints
 /// must exist, and the pair must be two directories (opened as a folder
 /// comparison, returned as `true`) or two files (opened as a text diff,
 /// returned as `false`); a mixed pair fails.
 async fn resolve_new_session_pair(
     left: &str,
+    left_profile: Option<&str>,
     right: &str,
+    right_profile: Option<&str>,
 ) -> Result<(Endpoint, Endpoint, bool)> {
-    let left = resolve_startup_side(left, None, &NullPrompter).await?;
-    let right = resolve_startup_side(right, None, &NullPrompter).await?;
+    let left = resolve_startup_side(left, left_profile, &NullPrompter).await?;
+    let right =
+        resolve_startup_side(right, right_profile, &NullPrompter).await?;
     let left_meta = left.fs().metadata_path(left.path()).await?;
     let right_meta = right.fs().metadata_path(right.path()).await?;
     if left_meta.is_dir && right_meta.is_dir {
@@ -2458,7 +2464,14 @@ pub(crate) fn dispatch_welcome_key(key: KeyEvent) -> bool {
 /// App-level, like the session browser: the prompt works on the welcome
 /// screen, where no session could carry it. Any open session modal is
 /// dropped first, so the prompt never coexists with another modal.
+///
+/// The profile pickers are seeded with the ids of the default store; an
+/// unreadable store yields no choices, leaving `Auto` (the pre-picker
+/// behavior) as the only option on both sides.
 pub(crate) fn open_new_session() {
+    let available = ProfileManager::open_default()
+        .map(|manager| profile_ids_for(&manager))
+        .unwrap_or_default();
     let state = APP_STATE.state();
     let mut app = state.write();
     if let Some(session) = app.active_mut()
@@ -2466,16 +2479,32 @@ pub(crate) fn open_new_session() {
     {
         session.ui.mode = SessionMode::Normal;
     }
-    app.new_session = Some(NewSessionDraft::default());
+    app.new_session = Some(NewSessionDraft {
+        available_profiles: available,
+        ..Default::default()
+    });
+}
+
+/// The stored profile ids in the order the new-comparison pickers cycle
+/// them (sorted, `Auto` added by the picker itself). A store that cannot
+/// be read lists no ids instead of failing the prompt.
+fn profile_ids_for(manager: &ProfileManager) -> Vec<String> {
+    let mut ids: Vec<String> = match manager.list() {
+        Ok(profiles) => profiles.into_iter().map(|p| p.id).collect(),
+        Err(_) => return Vec::new(),
+    };
+    ids.sort();
+    ids
 }
 
 /// Route a key to the open new-comparison prompt.
 ///
 /// The prompt's exclusive input layer dispatches every key here while it
-/// is open (mirroring [`dispatch_save_key`]): `Esc` closes, `Tab` switches
-/// the focused buffer, `Enter` submits, and every other key edits the
-/// focused buffer. Returns `true` when the prompt consumed the key; `false`
-/// lets the key fall through to lower layers.
+/// is open (mirroring [`dispatch_save_key`]): `Esc` closes, `Tab` cycles
+/// the focused row, `Enter` submits, the arrow keys cycle the focused
+/// profile picker, and every other key edits the focused buffer. Returns
+/// `true` when the prompt consumed the key; `false` lets the key fall
+/// through to lower layers.
 pub(crate) fn dispatch_new_session_key(key: KeyEvent) -> bool {
     let submit = {
         let state = APP_STATE.state();
@@ -2489,7 +2518,13 @@ pub(crate) fn dispatch_new_session_key(key: KeyEvent) -> bool {
                 None
             }
             KeyCode::Tab => {
-                draft.focus = draft.focus.other();
+                draft.focus = draft.focus.next();
+                None
+            }
+            KeyCode::Left | KeyCode::Right
+                if draft.focus.is_profile_picker() =>
+            {
+                draft.cycle_profile(key.code == KeyCode::Right);
                 None
             }
             KeyCode::Enter => Some(()),
@@ -2521,9 +2556,9 @@ pub(crate) fn dispatch_new_session_key(key: KeyEvent) -> bool {
 /// correction. `Enter` while a resolution is still in flight is ignored, so
 /// a double press cannot open two sessions.
 pub(crate) fn submit_new_session() {
-    // Snapshot the typed buffers and mark the draft as resolving under a
-    // single write lock.
-    let (left, right) = {
+    // Snapshot the typed buffers and picked profiles and mark the draft
+    // as resolving under a single write lock.
+    let (left, left_profile, right, right_profile) = {
         let state = APP_STATE.state();
         let mut app = state.write();
         let Some(draft) = app.new_session.as_mut() else {
@@ -2541,12 +2576,24 @@ pub(crate) fn submit_new_session() {
             return;
         }
         draft.resolving = true;
-        (left, right)
+        (
+            left,
+            draft.left_profile.clone(),
+            right,
+            draft.right_profile.clone(),
+        )
     };
     // Resolution and validation run outside any lock; only once the pair
     // validated does the prompt close and the comparison open.
     tokio::spawn(async move {
-        let action = match resolve_new_session_pair(&left, &right).await {
+        let action = match resolve_new_session_pair(
+            &left,
+            left_profile.as_deref(),
+            &right,
+            right_profile.as_deref(),
+        )
+        .await
+        {
             Ok((left, right, true)) => SessionAction::OpenDir { left, right },
             Ok((left, right, false)) => {
                 SessionAction::OpenFile { left, right }
@@ -3455,6 +3502,10 @@ pub(crate) fn paste_into_mode(text: &str) -> bool {
             NewSessionFocus::Left => (&mut draft.left, &mut draft.left_cursor),
             NewSessionFocus::Right => {
                 (&mut draft.right, &mut draft.right_cursor)
+            }
+            // A paste cannot choose a profile; the pickers only cycle.
+            NewSessionFocus::LeftProfile | NewSessionFocus::RightProfile => {
+                return false;
             }
         };
         // The whole buffer is replaced, so the caret lands at the end of
@@ -5505,7 +5556,9 @@ mod tests {
         assert!(dispatch_new_session_key(new_session_key(KeyCode::Char(
             'a'
         ))));
-        // Tab switches to the right buffer; the left buffer is kept.
+        // Two Tabs cross the left picker to the right buffer; the left
+        // buffer is kept.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Tab)));
         assert!(dispatch_new_session_key(new_session_key(KeyCode::Tab)));
         assert!(dispatch_new_session_key(new_session_key(KeyCode::Char(
             'b'
@@ -5525,6 +5578,56 @@ mod tests {
         assert!(!dispatch_new_session_key(new_session_key(KeyCode::Char(
             'x'
         ))));
+    }
+
+    #[test]
+    fn dispatch_new_session_key_cycles_the_focused_picker() {
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            available_profiles: vec!["alpha".into(), "beta".into()],
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        // On a picker row the arrows cycle the choice instead of moving
+        // the cursor, and they claim the key.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Right)));
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Right)));
+        {
+            let state = APP_STATE.state();
+            let app = state.read();
+            let draft = app.new_session.as_ref().unwrap();
+            assert_eq!(draft.left_profile.as_deref(), Some("beta"));
+            assert!(draft.left.is_empty(), "a cycle must not edit a buffer");
+        }
+        // Backward cycles back; Tab leaves the picker alone.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Left)));
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Tab)));
+        let state = APP_STATE.state();
+        let app = state.read();
+        let draft = app.new_session.as_ref().unwrap();
+        assert_eq!(draft.left_profile.as_deref(), Some("alpha"));
+        assert_eq!(draft.focus, NewSessionFocus::Right);
+    }
+
+    #[test]
+    fn arrows_edit_the_buffers_while_a_buffer_is_focused() {
+        // The arrows only belong to the pickers: on a text row a focused
+        // buffer keeps its cursor-movement keys.
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: "abc".into(),
+            left_cursor: 3,
+            available_profiles: vec!["alpha".into()],
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Left)));
+        let state = APP_STATE.state();
+        let app = state.read();
+        let draft = app.new_session.as_ref().unwrap();
+        assert_eq!(draft.left_cursor, 2, "the cursor should have moved");
+        assert_eq!(draft.left_profile, None, "the picker must stay Auto");
     }
 
     #[test]
@@ -5577,6 +5680,40 @@ mod tests {
             session.core.right.path(),
             right.canonicalize().unwrap().as_path()
         );
+    }
+
+    #[tokio::test]
+    async fn submit_new_session_opens_local_sides_with_a_stale_profile() {
+        // A picked profile never blocks local sides: resolution ignores
+        // the choice (and the store) for paths, so the session opens.
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: left.to_str().unwrap().to_string(),
+            right: right.to_str().unwrap().to_string(),
+            left_profile: Some("alpha".into()),
+            right_profile: Some("beta".into()),
+            available_profiles: vec!["alpha".into(), "beta".into()],
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        submit_new_session();
+        wait_for_new_session_outcome().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert!(app.new_session.is_none());
+        assert_eq!(app.sessions.len(), 1);
+        let session = &app.sessions[0];
+        // The endpoints stayed local and carry no profile.
+        assert!(session.core.left.is_local());
+        assert!(session.core.right.is_local());
+        assert_eq!(session.core.left.profile_id(), None);
+        assert_eq!(session.core.right.profile_id(), None);
     }
 
     #[tokio::test]
@@ -5699,10 +5836,13 @@ mod tests {
         let right = dir.path().join("right");
         fs_err::create_dir_all(&left).unwrap();
         fs_err::create_dir_all(&right).unwrap();
-        // Two directories: a dir session, with canonicalized paths.
+        // Two directories: a dir session, with canonicalized paths. The
+        // `None` profiles keep the resolver's auto-matching.
         let (l, r, is_dir) = resolve_new_session_pair(
             left.to_str().unwrap(),
+            None,
             right.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap();
@@ -5715,16 +5855,22 @@ mod tests {
         let b = dir.path().join("b.txt");
         fs_err::write(&a, "a").unwrap();
         fs_err::write(&b, "b").unwrap();
-        let (_, _, is_dir) =
-            resolve_new_session_pair(a.to_str().unwrap(), b.to_str().unwrap())
-                .await
-                .unwrap();
+        let (_, _, is_dir) = resolve_new_session_pair(
+            a.to_str().unwrap(),
+            None,
+            b.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!is_dir);
 
         // A mixed pair is rejected.
         let err = resolve_new_session_pair(
             left.to_str().unwrap(),
+            None,
             a.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap_err();
@@ -5740,7 +5886,9 @@ mod tests {
         // A missing path is named in the error.
         let err = resolve_new_session_pair(
             "/definitely-not-here",
+            None,
             right.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap_err();
@@ -5752,7 +5900,9 @@ mod tests {
         // An unsupported scheme is named in the error.
         let err = resolve_new_session_pair(
             "gopher://host.example/pub",
+            None,
             right.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap_err();
@@ -5777,8 +5927,20 @@ mod tests {
             assert_eq!(draft.left, "/pasted/path");
             assert_eq!(draft.left_cursor, "/pasted/path".chars().count());
         }
-        // Tab moves the focus, and the next paste lands in the right
-        // buffer instead.
+        // Tabbing across the left picker to the right buffer moves the
+        // next paste there; on the picker row itself a paste is refused
+        // (the choice cycles with the arrows, it is not typed).
+        dispatch_new_session_key(new_session_key(KeyCode::Tab));
+        assert!(
+            !paste_into_mode("ftp://host/pub"),
+            "a paste cannot choose a profile"
+        );
+        {
+            let state = APP_STATE.state();
+            let app = state.read();
+            let draft = app.new_session.as_ref().unwrap();
+            assert_eq!(draft.left, "/pasted/path", "the paste must not land");
+        }
         dispatch_new_session_key(new_session_key(KeyCode::Tab));
         assert!(paste_into_mode("ftp://host/pub"));
         let state = APP_STATE.state();
