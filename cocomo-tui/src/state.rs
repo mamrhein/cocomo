@@ -2577,6 +2577,397 @@ pub struct NewSessionDraft {
     pub resolving: bool,
 }
 
+/// Which line of the profile modal is shown (issue #96).
+///
+/// The three lines share one modal slot: the list of stored profiles is
+/// the home line, the editor opens over it, and the delete confirmation
+/// opens over the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfilesPage {
+    /// The stored profiles.
+    List,
+    /// A new or existing profile being edited.
+    Editor,
+    /// The delete confirmation for the selected profile.
+    ConfirmDelete,
+}
+
+/// Which editor row owns the editing keys (issue #96).
+///
+/// The rows are the id row, the provider row, the provider's fields,
+/// and, for providers with a secret, the password row; `Tab`/`Down`/`Up`
+/// cycle through them. Text editing keys belong to the focused field and
+/// never reach the keymap, so the provider row and the Bool switches are
+/// the only rows the arrow keys adjust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileEditorFocus {
+    /// The id row owns the keys (editable for a new profile only).
+    Id,
+    /// The provider row owns the keys; the arrow keys cycle the kind.
+    Provider,
+    /// The field with this index among the provider's fields.
+    Field(usize),
+    /// The password row owns the keys (masked rendering).
+    Password,
+}
+
+/// One settings row of the profile editor.
+#[derive(Clone, Debug)]
+pub struct ProfileFieldDraft {
+    /// The settings key this row writes (see
+    /// [`cocomo_lib::profile::fields_for`]).
+    pub key: &'static str,
+    /// The row label.
+    pub label: &'static str,
+    /// The control kind; `Bool` rows render as a switch and cycle with
+    /// the arrow keys instead of taking text.
+    pub kind: cocomo_lib::profile::FieldKind,
+    /// The current value. For `Bool` rows always `"true"` or `"false"`,
+    /// mirroring how the store writes switches.
+    pub value: String,
+    /// The text cursor within `value` (ignored on `Bool` rows).
+    pub cursor: usize,
+}
+
+/// A new or edited connection profile (issue #96).
+///
+/// Mirrors [`NewSessionDraft`]: the modal is only mounted while
+/// `AppState::profiles` holds an editor draft, so its exclusive input
+/// layer routes the editing keys to the focused row. Editors load via
+/// the decrypted store read, so the stored secret carries through an
+/// edit untouched until the user changes it.
+#[derive(Clone, Debug)]
+pub struct ProfileEditorDraft {
+    /// The profile id. Immutable once the profile exists: the store
+    /// keys everything (including the secret encryption) by id.
+    pub id: String,
+    /// The text cursor within `id` (0 while the profile exists, since
+    /// the row is then read-only).
+    pub id_cursor: usize,
+    /// Whether `id` names a stored profile (`update` on save) or a new
+    /// one (`add` on save).
+    pub existing: bool,
+    /// The provider kind, cycled with the arrow keys on its row.
+    pub provider_type: cocomo_lib::ProviderType,
+    /// The settings rows for `provider_type`, in field order. Changing
+    /// the provider rebuilds them, carrying over same-key values.
+    pub fields: Vec<ProfileFieldDraft>,
+    /// The password value ("" = no secret); never rendered in clear.
+    pub password: String,
+    /// The text cursor within `password`.
+    pub password_cursor: usize,
+    /// Which row owns the editing keys.
+    pub focus: ProfileEditorFocus,
+}
+
+/// The open profile modal (issue #96).
+///
+/// Keeps the modal's page, list selection, editor draft, and pending
+/// delete together so every transition is a controller mutation, like
+/// the browser modals. `profiles` caches the store listing (rows,
+/// selection, and delete all address it); it is reloaded after every
+/// save or delete.
+#[derive(Clone, Debug)]
+pub struct ProfilesState {
+    /// The store the modal manages (see [`ProfileManager`]).
+    pub manager: crate::profiles::ProfileManager,
+    /// The line the modal shows.
+    pub page: ProfilesPage,
+    /// Which list row is selected (0 for an empty list).
+    pub selected: usize,
+    /// The cached store listing, sorted by id.
+    pub profiles: Vec<cocomo_lib::StoredProfile>,
+    /// The editor draft while [`ProfilesPage::Editor`] is shown.
+    pub editor: Option<ProfileEditorDraft>,
+    /// An inline error above the current page (store failures shown in
+    /// place, so the draft under an editor failure stays editable).
+    pub error: Option<String>,
+    /// The id awaiting the delete confirmation.
+    pub pending_delete: Option<String>,
+}
+
+impl ProfilesState {
+    /// Opens the modal on the list page with `manager`'s current
+    /// listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`cocomo_lib::ProfileError`] variant when the store
+    /// cannot be read, so the opener can report it instead of showing
+    /// an empty list of the wrong file.
+    pub fn new(
+        manager: crate::profiles::ProfileManager,
+    ) -> std::result::Result<Self, cocomo_lib::ProfileError> {
+        let mut state = Self {
+            manager,
+            page: ProfilesPage::List,
+            selected: 0,
+            profiles: Vec::new(),
+            editor: None,
+            error: None,
+            pending_delete: None,
+        };
+        state.reload()?;
+        Ok(state)
+    }
+
+    /// Reloads the cached listing, keeping the selected profile (or
+    /// clamping to the first row once it is gone).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`cocomo_lib::ProfileError`] variant when the store
+    /// cannot be read; the previous listing stays visible then.
+    pub fn reload(
+        &mut self,
+    ) -> std::result::Result<(), cocomo_lib::ProfileError> {
+        let keep = self.selected_id().map(str::to_string);
+        let mut profiles = self.manager.list()?;
+        profiles.sort_by(|a, b| a.id.cmp(&b.id));
+        self.profiles = profiles;
+        self.selected = match keep {
+            Some(id) => {
+                self.profiles.iter().position(|p| p.id == id).unwrap_or(0)
+            }
+            None => 0,
+        };
+        Ok(())
+    }
+
+    /// The id of the selected list row, `None` for an empty list.
+    pub fn selected_id(&self) -> Option<&str> {
+        self.profiles
+            .get(self.selected)
+            .or_else(|| self.profiles.last())
+            .map(|p| p.id.as_str())
+    }
+}
+
+impl ProfileEditorDraft {
+    /// A draft for a new profile.
+    pub fn new(provider_type: cocomo_lib::ProviderType) -> Self {
+        let mut draft = Self {
+            id: String::new(),
+            id_cursor: 0,
+            existing: false,
+            provider_type,
+            fields: Vec::new(),
+            password: String::new(),
+            password_cursor: 0,
+            focus: ProfileEditorFocus::Id,
+        };
+        draft.rebuild_fields();
+        draft
+    }
+
+    /// A draft editing the decrypted `profile`; the stored secret
+    /// carries through so saving without touching it keeps it.
+    pub fn from_profile(profile: cocomo_lib::PlainProfile) -> Self {
+        let id = profile.id.clone();
+        let mut draft = Self::new(profile.provider_type);
+        draft.id = id;
+        draft.existing = true;
+        for field in &mut draft.fields {
+            if let Some(value) = profile.setting(field.key) {
+                field.value = value.to_string();
+            }
+        }
+        draft.password = profile
+            .secrets
+            .get("password")
+            .unwrap_or_default()
+            .to_string();
+        draft
+    }
+
+    /// The number of editor rows: id and provider, plus the provider's
+    /// fields, plus the password row for providers that have a secret.
+    pub fn row_count(&self) -> usize {
+        2 + self.fields.len()
+            + usize::from(cocomo_lib::profile::has_secret(self.provider_type))
+    }
+
+    /// The index of the focused row in the editor's row list.
+    fn focus_index(&self) -> usize {
+        match self.focus {
+            ProfileEditorFocus::Id => 0,
+            ProfileEditorFocus::Provider => 1,
+            ProfileEditorFocus::Field(i) => 2 + i,
+            ProfileEditorFocus::Password => 2 + self.fields.len(),
+        }
+    }
+
+    /// The row at index `i` of the editor's row list.
+    fn focus_at(&self, i: usize) -> ProfileEditorFocus {
+        match i {
+            0 => ProfileEditorFocus::Id,
+            1 => ProfileEditorFocus::Provider,
+            i if i < 2 + self.fields.len() => ProfileEditorFocus::Field(i - 2),
+            _ => ProfileEditorFocus::Password,
+        }
+    }
+
+    /// Moves the focus by `delta` rows, wrapping, and parks the text
+    /// cursor at the end of the newly focused value.
+    pub fn move_focus(&mut self, delta: isize) {
+        let rows = self.row_count() as isize;
+        if rows == 0 {
+            self.focus = ProfileEditorFocus::Id;
+            return;
+        }
+        let next =
+            (self.focus_index() as isize + delta).rem_euclid(rows) as usize;
+        self.focus = self.focus_at(next);
+        self.park_cursor();
+    }
+
+    /// Parks the focused row's text cursor at the end of its value —
+    /// the line-editor idiom for moving onto a row. `keys::edit_text`
+    /// keeps the cursor in step while the row is edited.
+    fn park_cursor(&mut self) {
+        if let Some((value, cursor)) = self.focused_text_mut() {
+            *cursor = value.chars().count();
+        }
+    }
+
+    /// The text buffer and cursor of the focused row, `None` on rows
+    /// that take no text (the provider row, Bool switches, and the
+    /// read-only id of an existing profile).
+    pub fn focused_text_mut(&mut self) -> Option<(&mut String, &mut usize)> {
+        match self.focus {
+            ProfileEditorFocus::Id if !self.existing => {
+                Some((&mut self.id, &mut self.id_cursor))
+            }
+            ProfileEditorFocus::Field(i) => match self.fields.get_mut(i) {
+                Some(field)
+                    if field.kind == cocomo_lib::profile::FieldKind::Text =>
+                {
+                    Some((&mut field.value, &mut field.cursor))
+                }
+                _ => None,
+            },
+            ProfileEditorFocus::Password => {
+                Some((&mut self.password, &mut self.password_cursor))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the focused row is a `Bool` switch (arrow keys set it
+    /// instead of editing text).
+    pub fn focused_is_bool(&self) -> bool {
+        matches!(
+            self.focus,
+            ProfileEditorFocus::Field(i)
+                if matches!(self.fields.get(i).map(|f| f.kind), Some(cocomo_lib::profile::FieldKind::Bool { .. }))
+        )
+    }
+
+    /// Sets the focused `Bool` row to `value` (ignored elsewhere).
+    pub fn set_focused_bool(&mut self, value: bool) {
+        if let ProfileEditorFocus::Field(i) = self.focus
+            && let Some(field) = self.fields.get_mut(i)
+            && matches!(
+                field.kind,
+                cocomo_lib::profile::FieldKind::Bool { .. }
+            )
+        {
+            field.value = value.to_string();
+        }
+    }
+
+    /// Rebuilds the settings rows for `provider_type`, carrying over
+    /// the value of every same-key row; `Bool` rows start at the kind's
+    /// resolver default.
+    pub fn rebuild_fields(&mut self) {
+        let previous = std::mem::take(&mut self.fields);
+        self.fields = cocomo_lib::profile::fields_for(self.provider_type)
+            .iter()
+            .map(|spec| {
+                let value = match spec.kind {
+                    cocomo_lib::profile::FieldKind::Text => previous
+                        .iter()
+                        .find(|f| f.key == spec.key)
+                        .map(|f| f.value.clone())
+                        .unwrap_or_default(),
+                    cocomo_lib::profile::FieldKind::Bool { default } => {
+                        previous
+                            .iter()
+                            .find(|f| f.key == spec.key)
+                            .map(|f| f.value.clone())
+                            .filter(|v| v == "true" || v == "false")
+                            .unwrap_or_else(|| default.to_string())
+                    }
+                };
+                ProfileFieldDraft {
+                    key: spec.key,
+                    label: spec.label,
+                    kind: spec.kind,
+                    cursor: 0,
+                    value,
+                }
+            })
+            .collect();
+        // The provider change may have dropped the password row.
+        if self.focus == ProfileEditorFocus::Password
+            && !cocomo_lib::profile::has_secret(self.provider_type)
+        {
+            self.focus =
+                ProfileEditorFocus::Field(self.fields.len().saturating_sub(1));
+            self.park_cursor();
+        }
+    }
+
+    /// The provider kind after cycling by `delta` through
+    /// [`cocomo_lib::profile::KINDS`].
+    pub fn provider_cycled(&self, delta: isize) -> cocomo_lib::ProviderType {
+        let kinds = cocomo_lib::profile::KINDS;
+        let current = kinds
+            .iter()
+            .position(|k| *k == self.provider_type)
+            .unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(kinds.len() as isize)
+            as usize;
+        kinds[next]
+    }
+
+    /// Builds the profile to write to the store: text values trimmed
+    /// and skipped when empty (matching the GUI editor), bool values
+    /// always written, and the secret skipped when empty so an edit
+    /// that never touched it keeps the stored one.
+    pub fn to_profile(&self) -> cocomo_lib::PlainProfile {
+        let mut profile =
+            cocomo_lib::Profile::new(self.id.trim(), self.provider_type);
+        for field in &self.fields {
+            match field.kind {
+                cocomo_lib::profile::FieldKind::Text => {
+                    let value = field.value.trim();
+                    if !value.is_empty() {
+                        profile.set_setting(
+                            field.key.to_string(),
+                            value.to_string(),
+                        );
+                    }
+                }
+                cocomo_lib::profile::FieldKind::Bool { .. } => {
+                    profile.set_setting(
+                        field.key.to_string(),
+                        field.value.clone(),
+                    );
+                }
+            }
+        }
+        if cocomo_lib::profile::has_secret(self.provider_type)
+            && !self.password.is_empty()
+        {
+            profile
+                .secrets
+                .set("password".to_string(), self.password.clone());
+        }
+        profile
+    }
+}
+
 /// Top-level application state.
 ///
 /// Manages multiple [`SessionView`] instances as tabs and tracks which tab
@@ -2625,6 +3016,13 @@ pub struct AppState {
     /// app level (not in a session mode) so it works on the welcome
     /// screen, where no session could carry it.
     pub new_session: Option<NewSessionDraft>,
+    /// The open profile modal (issue #96).
+    ///
+    /// `None` means the modal is closed; `Some` holds the
+    /// [`ProfilesState`]: page, list selection, and editor draft. Like
+    /// [`AppState::session_browser`] it lives at app level so it works
+    /// on the welcome screen, where no session could carry it.
+    pub profiles: Option<ProfilesState>,
     /// Whether the bottom help bar is shown.
     ///
     /// Hidden by default so the main view area gets the row; toggled with
@@ -2701,6 +3099,7 @@ impl AppState {
             snapshot_browser: None,
             snapshot_diff: None,
             new_session: None,
+            profiles: None,
             show_help: false,
             show_shortcuts: false,
             error_message: None,

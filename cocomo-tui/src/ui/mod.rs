@@ -60,6 +60,7 @@ mod frame;
 mod menu_bar;
 mod new_session;
 mod option_list;
+mod profiles;
 mod report_modal;
 mod rows;
 mod save_input;

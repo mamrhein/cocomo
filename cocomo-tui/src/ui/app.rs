@@ -35,6 +35,7 @@ use super::{
         dropdown_rect, flyout_rect, menu_title,
     },
     new_session::NewSessionModal,
+    profiles::ProfilesModal,
     report_modal::ReportModal,
     save_overwrite::SaveOverwriteModal,
     session_browser::SessionBrowser,
@@ -624,6 +625,10 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // open at a time).
             FilterPanel()
             SessionBrowser()
+            // Connection-profile manager (issue #178), driven by the
+            // app-level profile state so it also works on the welcome
+            // screen.
+            ProfilesModal()
             // Snapshot browser (issue #170) and the snapshot diff modal
             // (issue #171), both driven by app-level slots so they also
             // work on the welcome screen. The browser closes itself on

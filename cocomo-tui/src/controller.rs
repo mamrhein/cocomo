@@ -52,13 +52,15 @@ use crate::{
     error::{Result, TuiError},
     keys::{self, Cmd, dialog_choice, handle_session_key, navigate},
     menu::{self, MenuEntry, MenuState},
+    profiles::ProfileManager,
     session_store::session_to_config,
     snapshot_model::{
         SnapshotDiffView, SnapshotListing, classify_entries, sort_listings,
     },
     state::{
         APP_STATE, AppState, DirView, FilterDef, NewSessionDraft,
-        NewSessionFocus, SessionAction, SessionContent, SessionMode,
+        NewSessionFocus, ProfileEditorDraft, ProfileEditorFocus, ProfilesPage,
+        ProfilesState, SessionAction, SessionContent, SessionMode,
         SessionView, SettingItem, StatusFilter, TextRules, TextSide,
         TextSource, TransferChoice, TransferMenuState,
     },
@@ -2166,6 +2168,258 @@ fn move_snapshot_diff_edge(last: bool) {
     }
 }
 
+/// Open the connection-profile manager modal.
+///
+/// App-level, like the session browser: profiles are global, not tied
+/// to an open session. The store is listed up front so an unreadable
+/// store (or a missing master key) is reported instead of opening an
+/// empty modal that would fail on the first save.
+pub(crate) fn open_profiles() {
+    if APP_STATE.state().read().profiles.is_some() {
+        return;
+    }
+    // Store access is synchronous and takes no lock, so it runs before
+    // the state is touched at all.
+    let manager = match ProfileManager::open_default() {
+        Ok(manager) => manager,
+        Err(e) => {
+            report_error(format!("Cannot open the profile store: {e}"));
+            return;
+        }
+    };
+    let state = match ProfilesState::new(manager) {
+        Ok(state) => state,
+        Err(e) => {
+            report_error(format!("Cannot read the profile store: {e}"));
+            return;
+        }
+    };
+    let guard = APP_STATE.state();
+    let mut app = guard.write();
+    // The modal could have opened while the store was being read (a
+    // double-fired menu item); the first listing wins.
+    if app.profiles.is_none() {
+        app.profiles = Some(state);
+    }
+}
+
+/// Handle a key press for the open profile manager modal.
+///
+/// App-level, like [`dispatch_browser_key`]. The page decides what a
+/// looked-up command means: the list selects and opens, the editor
+/// edits, and the delete confirmation answers. Text editing keys go to
+/// the focused editor row before the keymap is consulted, so `j` and
+/// `Left` are a character and a cursor move there, not row moves.
+pub(crate) fn dispatch_profiles_key(key: KeyEvent) -> bool {
+    let guard = APP_STATE.state();
+    let mut app = guard.write();
+    let Some(profiles) = app.profiles.as_mut() else {
+        return false;
+    };
+    // `Esc` is the one command whose meaning spans pages: it backs out
+    // of the editor and the confirmation and closes the modal from the
+    // list, so it is resolved here, where the modal itself is reachable.
+    if keys::lookup(keys::KeyScope::Profiles, key) == Some(Cmd::PanelClose) {
+        match profiles.page {
+            ProfilesPage::List => {
+                app.profiles = None;
+                return true;
+            }
+            ProfilesPage::Editor => {
+                profiles.editor = None;
+                profiles.error = None;
+                profiles.page = ProfilesPage::List;
+                return true;
+            }
+            ProfilesPage::ConfirmDelete => {
+                profiles.pending_delete = None;
+                profiles.page = ProfilesPage::List;
+                return true;
+            }
+        }
+    }
+    match profiles.page {
+        ProfilesPage::List => dispatch_profiles_list(profiles, key),
+        ProfilesPage::Editor => dispatch_profiles_editor(profiles, key),
+        ProfilesPage::ConfirmDelete => {
+            // The confirmation claims every key so no lower handler
+            // fires while it waits for an answer.
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    delete_pending_profile(profiles);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    profiles.pending_delete = None;
+                    profiles.page = ProfilesPage::List;
+                }
+                _ => {}
+            }
+            true
+        }
+    }
+}
+
+fn dispatch_profiles_list(
+    profiles: &mut ProfilesState,
+    key: KeyEvent,
+) -> bool {
+    let Some(cmd) = keys::lookup(keys::KeyScope::Profiles, key) else {
+        return false;
+    };
+    match cmd {
+        Cmd::NextRow => {
+            if !profiles.profiles.is_empty() {
+                profiles.selected =
+                    (profiles.selected + 1).min(profiles.profiles.len() - 1);
+            }
+            true
+        }
+        Cmd::PrevRow => {
+            profiles.selected = profiles.selected.saturating_sub(1);
+            true
+        }
+        Cmd::PanelApply => {
+            let Some(id) = profiles.selected_id().map(str::to_string) else {
+                return true;
+            };
+            match profiles.manager.get_decrypted(&id) {
+                Ok(profile) => {
+                    profiles.editor =
+                        Some(ProfileEditorDraft::from_profile(profile));
+                    profiles.error = None;
+                    profiles.page = ProfilesPage::Editor;
+                }
+                Err(e) => {
+                    profiles.error =
+                        Some(format!("Cannot open profile `{id}`: {e}"));
+                }
+            }
+            true
+        }
+        Cmd::NewProfile => {
+            profiles.editor =
+                Some(ProfileEditorDraft::new(cocomo_lib::profile::KINDS[0]));
+            profiles.error = None;
+            profiles.page = ProfilesPage::Editor;
+            true
+        }
+        Cmd::DeleteProfile => {
+            let Some(id) = profiles.selected_id().map(str::to_string) else {
+                return true;
+            };
+            profiles.pending_delete = Some(id);
+            profiles.error = None;
+            profiles.page = ProfilesPage::ConfirmDelete;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dispatch_profiles_editor(
+    profiles: &mut ProfilesState,
+    key: KeyEvent,
+) -> bool {
+    let Some(draft) = profiles.editor.as_mut() else {
+        profiles.page = ProfilesPage::List;
+        return true;
+    };
+    // The focused text row claims editing keys before the keymap, so
+    // characters, the cursor keys, and `Backspace` edit instead of
+    // moving rows or cycling providers.
+    if let Some((value, cursor)) = draft.focused_text_mut()
+        && keys::edit_text(value, cursor, key)
+    {
+        return true;
+    }
+    let Some(cmd) = keys::lookup(keys::KeyScope::Profiles, key) else {
+        return false;
+    };
+    match cmd {
+        Cmd::PanelFocusNext | Cmd::NextRow => {
+            draft.move_focus(1);
+            true
+        }
+        Cmd::PrevRow => {
+            draft.move_focus(-1);
+            true
+        }
+        Cmd::ProviderPrev | Cmd::ProviderNext => {
+            let delta = if cmd == Cmd::ProviderPrev { -1 } else { 1 };
+            if draft.focus == ProfileEditorFocus::Provider {
+                draft.provider_type = draft.provider_cycled(delta);
+                draft.rebuild_fields();
+            } else if draft.focused_is_bool() {
+                draft.set_focused_bool(delta > 0);
+            } else {
+                // Rows the arrows do not own (the read-only id) still
+                // move the focus, so the keys are never dead.
+                draft.move_focus(delta);
+            }
+            true
+        }
+        Cmd::SaveProfile | Cmd::PanelApply => save_profile_draft(profiles),
+        _ => false,
+    }
+}
+
+/// Write the editor draft to the store and return to the list.
+///
+/// A store failure keeps the editor open with the failure shown in
+/// place, so the draft stays editable for a correction.
+fn save_profile_draft(profiles: &mut ProfilesState) -> bool {
+    let Some(draft) = profiles.editor.as_ref() else {
+        profiles.page = ProfilesPage::List;
+        return true;
+    };
+    let profile = draft.to_profile();
+    let id = profile.id.clone();
+    let existing = draft.existing;
+    // The draft borrow ends here; the write goes through the manager.
+    let result = if existing {
+        profiles.manager.update(profile)
+    } else {
+        profiles.manager.add(profile)
+    };
+    match result {
+        Ok(()) => {
+            profiles.editor = None;
+            profiles.error = None;
+            profiles.page = ProfilesPage::List;
+            if let Err(e) = profiles.reload() {
+                profiles.error =
+                    Some(format!("Cannot re-read the profile store: {e}"));
+            }
+        }
+        Err(e) => {
+            profiles.error = Some(format!("Cannot save profile `{id}`: {e}"));
+        }
+    }
+    true
+}
+
+/// Delete the profile the confirmation was opened for and reload the
+/// list; a failure is shown on the list page.
+fn delete_pending_profile(profiles: &mut ProfilesState) {
+    let Some(id) = profiles.pending_delete.take() else {
+        profiles.page = ProfilesPage::List;
+        return;
+    };
+    profiles.page = ProfilesPage::List;
+    match profiles.manager.remove(&id) {
+        Ok(()) => {
+            if let Err(e) = profiles.reload() {
+                profiles.error =
+                    Some(format!("Cannot re-read the profile store: {e}"));
+            }
+        }
+        Err(e) => {
+            profiles.error =
+                Some(format!("Cannot delete profile `{id}`: {e}"));
+        }
+    }
+}
+
 /// Handle a key press on the welcome screen.
 ///
 /// The welcome screen owns only `n` (open the new-comparison prompt); any
@@ -3126,6 +3380,14 @@ pub(crate) fn confirm_menu_item() -> MenuOutcome {
                     // state lock itself.
                     drop(app);
                     open_new_session();
+                    return MenuOutcome::Handled;
+                } else if cmd == Cmd::OpenProfiles {
+                    // App-level command: profiles are global, so the
+                    // manager works on the welcome screen too. Drop the
+                    // guard first; the opener takes the state lock
+                    // itself.
+                    drop(app);
+                    open_profiles();
                     return MenuOutcome::Handled;
                 } else if cmd == Cmd::CloseAllSessions {
                     // App-level command: close every tab and land on the
@@ -5642,5 +5904,216 @@ mod tests {
         assert_eq!(APP_STATE.state().read().menu, None);
         // Without an open menu the click is inert.
         assert_eq!(pick_menu_item(0), MenuOutcome::Handled);
+    }
+
+    /// A profile state backed by a temp-file store with a known master
+    /// key; the temp dir must outlive the state's renders and saves.
+    fn profiles_state() -> (tempfile::TempDir, ProfilesState) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ProfileManager::new_with_key(
+            dir.path().join("profiles.toml"),
+            vec![0xaau8; 32],
+        );
+        let state = ProfilesState::new(manager).unwrap();
+        (dir, state)
+    }
+
+    /// A stored profile with the given id and FTP host.
+    fn ftp_profile(id: &str, host: &str) -> cocomo_lib::PlainProfile {
+        let mut profile =
+            cocomo_lib::Profile::new(id, cocomo_lib::ProviderType::Ftp);
+        profile.set_setting("host".to_string(), host.to_string());
+        profile
+    }
+
+    fn profiles_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn profiles_key_ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn dispatch_profiles_key_closes_the_modal_on_esc() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+        assert!(APP_STATE.state().read().profiles.is_none());
+        // With the modal closed, no key is claimed.
+        assert!(!dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn dispatch_profiles_list_moves_and_opens_the_editor() {
+        let (dir, manager_seed) = {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = ProfileManager::new_with_key(
+                dir.path().join("profiles.toml"),
+                vec![0xaau8; 32],
+            );
+            manager.add(ftp_profile("dev", "dev.example.com")).unwrap();
+            manager
+                .add(ftp_profile("prod", "prod.example.com"))
+                .unwrap();
+            (dir, manager)
+        };
+        let mut app = AppState::new();
+        app.profiles = Some(ProfilesState::new(manager_seed).unwrap());
+        APP_STATE.set(app);
+        // `j` moves the selection down and `k` back up.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('j'))));
+        let guard = APP_STATE.state();
+        assert_eq!(guard.read().profiles.as_ref().unwrap().selected, 1);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('k'))));
+        let guard = APP_STATE.state();
+        assert_eq!(guard.read().profiles.as_ref().unwrap().selected, 0);
+        // `Enter` opens the editor over the stored profile: the id is
+        // known and immutable, and the host came along decrypted.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Enter)));
+        let guard = APP_STATE.state();
+        let app = guard.read();
+        let profiles = app.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::Editor);
+        let draft = profiles.editor.as_ref().unwrap();
+        assert_eq!(draft.id, "dev");
+        assert!(draft.existing);
+        let host = draft.fields.iter().find(|f| f.key == "host").unwrap();
+        assert_eq!(host.value, "dev.example.com");
+        drop(app);
+        // `Esc` backs out to the list; the modal itself stays open.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.editor.is_none());
+        drop(read);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+        assert!(APP_STATE.state().read().profiles.is_none());
+        drop(dir);
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_types_cycles_and_saves() {
+        let (dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        // `n` opens a blank editor on the first provider kind.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert!(!draft.existing);
+        assert_eq!(draft.provider_type, cocomo_lib::profile::KINDS[0]);
+        drop(read);
+        // Characters edit the focused id buffer; on the editor page they
+        // win over the list's keymap.
+        for c in "dev".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        // `Tab` focuses the provider row, where the arrows cycle the
+        // kind and rebuild the field rows.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Tab)));
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Right)));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert_eq!(draft.provider_type, cocomo_lib::profile::KINDS[1]);
+        assert!(!draft.fields.is_empty());
+        drop(read);
+        // `Ctrl+s` writes the new profile and returns to the list.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let profiles = guard.read().profiles.clone().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.editor.is_none());
+        assert_eq!(profiles.profiles.len(), 1);
+        assert_eq!(profiles.profiles[0].id, "dev");
+        drop(dir);
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_keeps_the_draft_when_saving_fails() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        // A new profile without an id cannot be stored: the editor
+        // stays open and the draft stays editable.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::Editor);
+        assert!(profiles.editor.is_some());
+        assert!(profiles.error.is_some());
+    }
+
+    #[test]
+    fn dispatch_profiles_delete_confirms_and_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ProfileManager::new_with_key(
+            dir.path().join("profiles.toml"),
+            vec![0xaau8; 32],
+        );
+        manager.add(ftp_profile("dev", "dev.example.com")).unwrap();
+        let mut app = AppState::new();
+        app.profiles = Some(ProfilesState::new(manager).unwrap());
+        APP_STATE.set(app);
+        // `x` arms the confirmation naming the selected profile.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('x'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::ConfirmDelete);
+        assert_eq!(profiles.pending_delete.as_deref(), Some("dev"));
+        drop(read);
+        // A foreign key claims itself without answering.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('j'))));
+        assert!(
+            APP_STATE
+                .state()
+                .read()
+                .profiles
+                .as_ref()
+                .unwrap()
+                .pending_delete
+                .is_some()
+        );
+        // `n` cancels and returns to the list.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.pending_delete.is_none());
+        assert_eq!(profiles.profiles.len(), 1);
+        drop(read);
+        // `y` deletes and reloads the list.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('x'))));
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('y'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.profiles.is_empty());
+        drop(read);
+        assert!(
+            APP_STATE
+                .state()
+                .read()
+                .profiles
+                .as_ref()
+                .unwrap()
+                .manager
+                .list()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

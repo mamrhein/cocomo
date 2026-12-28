@@ -133,10 +133,11 @@ pub use patch::{
     generate_unified_diff_with_settings,
 };
 pub use profile::{
-    EncryptedSecrets, PlainProfile, PlainSecrets, Profile, ProfileError,
-    ProfileStore, ProviderType, SecretState, StoredProfile, compare_defaults,
-    copy_defaults, default_config_path, default_master_key,
-    default_store_path, set_compare_defaults, set_copy_defaults,
+    EncryptedSecrets, FieldKind, FieldSpec, KINDS, PlainProfile, PlainSecrets,
+    Profile, ProfileError, ProfileStore, ProviderType, SecretState,
+    StoredProfile, compare_defaults, copy_defaults, default_config_path,
+    default_master_key, default_store_path, fields_for, has_secret,
+    profile_summary, set_compare_defaults, set_copy_defaults,
 };
 pub use provider::{
     Credentials, Provider, ProviderError, ProviderKey, ProviderRegistry,

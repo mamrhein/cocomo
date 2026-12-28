@@ -99,6 +99,10 @@ pub enum KeyScope {
     /// The snapshot browser modal is open. `j`/`k`/`Enter` are owned by
     /// its `OptionList` child and deliberately not listed.
     SnapshotBrowser,
+    /// The connection profile manager is open (issue #178). Its list and
+    /// editor rows share the navigation keys; text editing belongs to the
+    /// focused field and is deliberately not listed.
+    Profiles,
     /// A snapshot comparison result is displayed full-screen. This scope
     /// owns `Esc`/`q` (close) and the row and page moves over the change
     /// rows (`j`/`k`, the arrows, `Home`/`End`, `PageUp`/`PageDown`).
@@ -229,6 +233,26 @@ pub enum Cmd {
     ToggleChunkFilter(ChunkFilter),
     /// Enter save-session mode.
     StartSaveSession,
+    /// Open the connection profile manager (Session menu; issue #178).
+    /// App-level: the store works without an active session.
+    OpenProfiles,
+    /// Open the profile editor for a new profile (`n` in the profile
+    /// manager; scoped to the manager).
+    NewProfile,
+    /// Validate and persist the profile editor's draft (`Enter` in the
+    /// editor; scoped to the manager).
+    SaveProfile,
+    /// Ask for deletion of the highlighted profile (`x` in the profile
+    /// list; scoped to the manager).
+    DeleteProfile,
+    /// Cycle the profile editor's provider to the previous kind (`\u{2190}`
+    /// on the provider row; sets a Bool field false on a Bool row; scoped
+    /// to the manager).
+    ProviderPrev,
+    /// Cycle the profile editor's provider to the next kind (`\u{2192}` on
+    /// the provider row; sets a Bool field true on a Bool row; scoped to
+    /// the manager).
+    ProviderNext,
     /// Open the session browser modal and list saved sessions (`O`).
     OpenSessionBrowser,
     /// Open the snapshot browser modal and list snapshot files (`b`).
@@ -1014,6 +1038,108 @@ const KEYMAP: &[KeyBinding] = &[
         modifiers: NONE,
         scope: KeyScope::NewSession,
         cmd: Cmd::PanelApply,
+        help: None,
+    },
+    // -- Connection profile manager (issue #178; its own input layer).
+    //    The list and the editor share the table: `dispatch_profiles_key`
+    //    interprets each command per page, and text editing belongs to the
+    //    focused field, so plain characters are deliberately not listed. --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Tab,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PanelFocusNext,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Enter,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PanelApply,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('s'),
+        modifiers: CTRL,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::SaveProfile,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('j'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Down,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('k'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Up,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('h'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderPrev,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Left,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderPrev,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('l'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderNext,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Right,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderNext,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('n'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::NewProfile,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('x'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::DeleteProfile,
         help: None,
     },
     // -- Settings modal. --
@@ -1912,6 +2038,12 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         Cmd::CloseTab
         | Cmd::CloseAllSessions
         | Cmd::StartNewSession
+        | Cmd::OpenProfiles
+        | Cmd::NewProfile
+        | Cmd::SaveProfile
+        | Cmd::DeleteProfile
+        | Cmd::ProviderPrev
+        | Cmd::ProviderNext
         | Cmd::SaveWorkspace
         | Cmd::RestoreWorkspace
         | Cmd::SessionNew
@@ -2756,7 +2888,11 @@ fn next_report_focus(focus: ReportFocus) -> ReportFocus {
 /// Returns `true` when the key is an editing key (so the caller reports it
 /// as consumed); anything else leaves the buffer untouched and reports
 /// `false` so the key can reach a child component in the same layer.
-fn edit_text(value: &mut String, cursor: &mut usize, key: KeyEvent) -> bool {
+pub(crate) fn edit_text(
+    value: &mut String,
+    cursor: &mut usize,
+    key: KeyEvent,
+) -> bool {
     let mut input = Input::new(std::mem::take(value)).with_cursor(*cursor);
     let request = match key.code {
         KeyCode::Char(c)

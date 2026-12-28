@@ -249,6 +249,7 @@ pub const MENUS: &[MenuDef] = &[
                 MenuViews::ALL,
             ),
             item("Open\u{2026}", Cmd::OpenSessionBrowser, MenuViews::ALL),
+            item("Profiles\u{2026}", Cmd::OpenProfiles, MenuViews::ALL),
             item("Save\u{2026}", Cmd::StartSaveSession, MenuViews::SESSION),
             MenuEntry::Separator,
             item(
