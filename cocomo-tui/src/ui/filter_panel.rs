@@ -204,7 +204,8 @@ pub(super) fn FilterPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     ))
                     Input(
                         input: input,
-                        placeholder: "e.g. *.rs !vendor/*".to_string(),
+                        placeholder:
+                            "e.g. *.rs re:log !vendor/*".to_string(),
                         hide_cursor: draft.focus != FilterFocus::Pattern,
                     )
                     Text(text: file_type_line(

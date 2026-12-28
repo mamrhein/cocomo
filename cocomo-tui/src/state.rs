@@ -510,6 +510,22 @@ impl FilterDef {
         }
     }
 
+    /// Whether any criterion beyond the name tokens is active.
+    ///
+    /// The tree's status glyphs already report the name filter, so the
+    /// extra-filter status indicator fires only on the criteria they
+    /// cannot show: file type, system-file hiding, size, dates and the
+    /// content regex (issue #97, phase 5).
+    pub fn has_extra_criteria(&self) -> bool {
+        self.file_type != FileTypeFilter::All
+            || self.ignore_system
+            || self.size_min.is_some()
+            || self.size_max.is_some()
+            || self.date_after.is_some()
+            || self.date_before.is_some()
+            || self.content.is_some()
+    }
+
     /// Returns the quick-pattern and rule tokens as one token list.
     ///
     /// Tokens never contain whitespace, so joining the pattern and the
@@ -3263,6 +3279,50 @@ mod tests {
                 file_type_from_name(file_type_name(file_type)),
                 file_type
             );
+        }
+    }
+
+    #[test]
+    fn has_extra_criteria_detects_every_non_name_criterion() {
+        assert!(!FilterDef::default().has_extra_criteria());
+        // Name tokens alone are reported by the status glyphs already.
+        let name_only = FilterDef {
+            pattern: "*.rs".into(),
+            ..Default::default()
+        };
+        assert!(!name_only.has_extra_criteria());
+        let cases = [
+            FilterDef {
+                file_type: FileTypeFilter::Files,
+                ..Default::default()
+            },
+            FilterDef {
+                ignore_system: true,
+                ..Default::default()
+            },
+            FilterDef {
+                size_min: Some(1),
+                ..Default::default()
+            },
+            FilterDef {
+                size_max: Some(10),
+                ..Default::default()
+            },
+            FilterDef {
+                date_after: Some(chrono::Utc::now()),
+                ..Default::default()
+            },
+            FilterDef {
+                date_before: Some(chrono::Utc::now()),
+                ..Default::default()
+            },
+            FilterDef {
+                content: Some("TODO".into()),
+                ..Default::default()
+            },
+        ];
+        for def in cases {
+            assert!(def.has_extra_criteria(), "{def:?}");
         }
     }
 

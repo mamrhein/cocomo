@@ -20,10 +20,12 @@ use std::sync::Arc;
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo,
     Grammar, SyncOperation, SyncResult, TextCompareSettings, compare_texts,
+    filter::FileTypeFilter, session::SessionConfig,
 };
 use cocomo_tui::{
     keys::{Cmd, KeyScope, handle_session_key, lookup, run_menu_command},
     menu::{MENUS, MenuEntry, MenuView},
+    session_store,
     state::{
         AppState, FilterDef, NewSessionDraft, NewSessionFocus, SessionAction,
         SessionMode, SessionView, TextRules, TextSource,
@@ -784,4 +786,54 @@ fn swap_sides_menu_command_mirrors_a_text_session() {
     let rows = &session.text().unwrap().merged_rows;
     assert_eq!(rows[1].left.as_ref().unwrap().content, "b");
     assert_eq!(rows[1].right.as_ref().unwrap().content, "B");
+}
+
+#[test]
+fn a_rich_filter_round_trips_through_the_session_file() {
+    // Issue #97, phase 5: the panel's criteria persist through the
+    // shared session format, so a session saved by the TUI reopens (in
+    // either frontend) with the same filter.
+    let mut session = dir_session();
+    // Open the panel first (an unfiltered dir session seeds defaults),
+    // then type the criteria into the draft.
+    assert_eq!(
+        press(&mut session, KeyCode::Char('f')),
+        Some(SessionAction::None)
+    );
+    if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
+        draft.pattern = "re:src !test".into();
+        draft.file_type = FileTypeFilter::Files;
+        draft.size = "1k..500k".into();
+        draft.date = "2026-01-01..2026-06-30".into();
+        draft.content = "TODO".into();
+        draft.show_system = false;
+    } else {
+        panic!("`f` must open the filter panel");
+    }
+    assert_eq!(
+        press(&mut session, KeyCode::Enter),
+        Some(SessionAction::ScanContent),
+        "the content criterion must request a scan"
+    );
+    let saved = session
+        .ui
+        .name_filter
+        .as_ref()
+        .expect("applied filter")
+        .def
+        .clone();
+
+    let config = session_store::session_to_config(&session);
+    let toml_text = config.to_toml().expect("session file text");
+    let loaded =
+        SessionConfig::from_toml(&toml_text).expect("session file must parse");
+    let restored = FilterDef::from_settings(&loaded.settings);
+    assert_eq!(restored, saved, "rich filter must survive the round trip");
+    assert_eq!(restored.pattern, "re:src !test");
+    assert_eq!(restored.file_type, FileTypeFilter::Files);
+    assert_eq!(restored.size_min, Some(1024));
+    assert_eq!(restored.size_max, Some(500 * 1024));
+    assert_eq!(restored.content.as_deref(), Some("TODO"));
+    assert!(restored.ignore_system);
+    assert!(restored.has_extra_criteria());
 }
