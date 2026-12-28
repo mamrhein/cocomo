@@ -481,6 +481,16 @@ impl FilterSet {
         true
     }
 
+    /// Return `true` if a content regex filter is configured.
+    ///
+    /// Callers that apply the criteria in two steps — cheap entry checks
+    /// via [`passes_entry`](Self::passes_entry) and the content check
+    /// only after reading the file — use this to tell whether the
+    /// content rule is part of the filter at all.
+    pub fn has_content_filter(&self) -> bool {
+        self.content_regex.is_some()
+    }
+
     /// Return `true` if the given file content passes the content
     /// regex filter.
     ///

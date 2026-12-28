@@ -24,18 +24,20 @@
 //! every error names the path it operated on.
 
 use std::{
+    collections::HashSet,
     future::Future,
     path::{Path, PathBuf},
 };
 
 use cocomo_lib::{
-    CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntryStatus,
-    Endpoint, FsError, FsPair, Grammar, NodeFileSystem, NullPrompter,
-    PatchResult, Prompter, Provider, ProviderId, SessionConfig,
+    CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntry,
+    DirEntryStatus, Endpoint, FsError, FsPair, Grammar, NodeFileSystem,
+    NullPrompter, PatchResult, Prompter, Provider, ProviderId, SessionConfig,
     SessionType as LibSessionType, Snapshot, SnapshotManager, SyncOperation,
     SyncResult, SyncRules, TextContentEdit, apply_patch,
     capture_snapshot_node, compare_texts, default_session_dir,
     default_snapshot_dir, execute_transfers,
+    filter::FilterSet,
     generate_unified_diff_with_settings, list_saved_sessions,
     report::generate_report,
     resolve_final_target, resolve_follow_links, sanitize_session_file_name,
@@ -177,6 +179,87 @@ async fn read_text_file(fs: &Provider, path: &Path) -> Result<String> {
         Err(FsError::NotFound { .. }) => Ok(String::new()),
         Err(e) => Err(TuiError::Lib(e)),
     }
+}
+
+/// Files larger than this are skipped by the content scan (issue #97,
+/// phase 4): content filtering targets source-code-sized text files, and
+/// the cap keeps huge or binary files from making the scan expensive.
+const CONTENT_SCAN_SIZE_CAP: u64 = 1024 * 1024;
+
+/// Insert `rel` and every ancestor directory path into `matches`.
+///
+/// The tree gate in [`crate::state::SessionView::entry_visible`] tests
+/// directories by membership too, so a matching file must keep its whole
+/// ancestor chain visible.
+fn mark_content_match(matches: &mut HashSet<String>, rel: &str) {
+    matches.insert(rel.to_owned());
+    let mut prefix = rel;
+    while let Some(pos) = prefix.rfind('/') {
+        prefix = &prefix[..pos];
+        matches.insert(prefix.to_owned());
+    }
+}
+
+/// Walk the retained comparison tree and collect the paths whose file
+/// content passes `filter`'s content regex.
+///
+/// Directories are not read — they pass through ancestor marking of their
+/// matching descendants (a directory whose whole subtree misses the regex
+/// stays hidden). Sides larger than [`CONTENT_SCAN_SIZE_CAP`] are skipped
+/// and so never match.
+///
+/// `read` is handed the side (`0` = left, `1` = right) and the entry's
+/// `/`-separated comparison-root-relative path, and answers with the
+/// side's text content, or `None` when the side is missing or unreadable
+/// — a per-file failure only makes that file miss, it does not abort the
+/// scan. The injection keeps the walk testable without real providers.
+async fn collect_content_matches<F, Fut>(
+    entries: &[DirEntry],
+    filter: &FilterSet,
+    read: F,
+) -> HashSet<String>
+where
+    F: Fn(usize, String) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    let mut matches = std::collections::HashSet::new();
+    // Explicit stack instead of async recursion: borrowing `sub_entries`
+    // out of the owned tree across an await would otherwise require
+    // boxed futures.
+    let mut stack: Vec<(&[DirEntry], String)> = vec![(entries, String::new())];
+    while let Some((level, prefix)) = stack.pop() {
+        for entry in level {
+            let rel = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            let is_dir = entry.left.as_ref().is_some_and(|l| l.is_dir)
+                || entry.right.as_ref().is_some_and(|r| r.is_dir);
+            if is_dir {
+                if let Some(sub) = entry.sub_entries.as_deref() {
+                    stack.push((&sub.entries, rel));
+                }
+                continue;
+            }
+            // A file matches when the content on either side matches —
+            // the user searches for content in the compared pair, not on
+            // one particular side.
+            for (side, info) in [(0usize, &entry.left), (1, &entry.right)] {
+                let Some(info) = info else { continue };
+                if info.size > CONTENT_SCAN_SIZE_CAP {
+                    continue;
+                }
+                if let Some(content) = read(side, rel.clone()).await
+                    && filter.passes_content(&content)
+                {
+                    mark_content_match(&mut matches, &rel);
+                    break;
+                }
+            }
+        }
+    }
+    matches
 }
 
 /// Open a text comparison session with the given rule toggles.
@@ -684,6 +767,17 @@ enum PostTransfer {
     Text(Box<SessionContent>),
 }
 
+/// The inputs of a pending content-regex scan (issue #97, phase 4),
+/// captured under one read lock: the endpoints address the two providers,
+/// `entries` is the retained comparison tree (cloning the top level is
+/// shallow — nested levels are shared through their `Arc`s).
+struct ContentScanInput {
+    left: Endpoint,
+    right: Endpoint,
+    entries: Vec<DirEntry>,
+    filter: FilterSet,
+}
+
 /// Apply a synchronous mutation to the session with the given id under a
 /// brief write lock.
 ///
@@ -975,6 +1069,85 @@ pub(crate) fn process_session_action(action: SessionAction) {
                     "Comparing",
                 );
             }
+        }
+        SessionAction::ScanContent => {
+            let Some(id) = active_dir_session_id() else {
+                return;
+            };
+            // The query doubles as the staleness guard: the result is
+            // only written back while the session's content criterion
+            // still matches the one the scan ran for.
+            let Some(query) =
+                APP_STATE.state().read().session(id).and_then(|s| {
+                    s.ui.name_filter.as_ref()?.def.content.clone()
+                })
+            else {
+                return;
+            };
+            let expected_query = query.clone();
+            spawn_task(
+                move |app| {
+                    let session = app.session(id)?;
+                    let dir = session.dir()?;
+                    let filter = session.ui.name_filter.as_ref()?;
+                    Some(ContentScanInput {
+                        left: session.core.left.clone(),
+                        right: session.core.right.clone(),
+                        entries: dir.comparison.as_ref()?.entries.clone(),
+                        filter: filter.set.clone(),
+                    })
+                },
+                move |input| async move {
+                    let read = |side, rel| {
+                        let endpoint = if side == 0 {
+                            input.left.clone()
+                        } else {
+                            input.right.clone()
+                        };
+                        async move {
+                            let path = endpoint.path().join(&rel);
+                            // Per-file tolerance: a missing or unreadable
+                            // side just misses, it must not abort the
+                            // whole scan.
+                            endpoint
+                                .fs()
+                                .read_path(&path, None)
+                                .await
+                                .ok()
+                                .map(|bytes| {
+                                    String::from_utf8_lossy(&bytes)
+                                        .into_owned()
+                                })
+                        }
+                    };
+                    Ok(collect_content_matches(
+                        &input.entries,
+                        &input.filter,
+                        read,
+                    )
+                    .await)
+                },
+                move |app, matches| {
+                    let Some(session) = app.session_mut(id) else {
+                        return;
+                    };
+                    let current = session
+                        .ui
+                        .name_filter
+                        .as_ref()
+                        .and_then(|f| f.def.content.clone());
+                    // Drop the result if the filter changed while the
+                    // scan ran; the scan for the new query (if any) has
+                    // already been dispatched by the key handler.
+                    if current.as_deref() == Some(expected_query.as_str())
+                        && let Some(dir) = session.dir_mut()
+                    {
+                        dir.set_content_matches(Some(matches));
+                    }
+                },
+                "Content scan failed",
+                "Scanning content",
+            );
         }
         SessionAction::PlanSync { operation } => {
             let Some(id) = active_dir_session_id() else {
@@ -3185,6 +3358,15 @@ pub(crate) fn cancel_quit() {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use cocomo_lib::{
+        EntryInfo,
+        filter::{OtherFilters, compile_filters},
+    };
     use ratatui_kit::crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
@@ -3222,6 +3404,199 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TuiError::Lib(_)));
+    }
+
+    /// A compiled [`FilterSet`] whose only criterion is a content regex.
+    fn content_set(regex: &str) -> FilterSet {
+        compile_filters(
+            "",
+            &[],
+            OtherFilters {
+                regular_expression: Some(regex.to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("content regex compiles")
+    }
+
+    /// A file entry with an optional side; `None` content marks the side
+    /// as absent, otherwise the recorded size (for cap tests) is 1.
+    fn scan_file(
+        name: &str,
+        left: Option<&str>,
+        right: Option<&str>,
+    ) -> DirEntry {
+        let info = |content: Option<&str>| {
+            content.map(|_| EntryInfo {
+                name: name.to_string(),
+                path: name.to_string(),
+                size: 1,
+                ..Default::default()
+            })
+        };
+        DirEntry {
+            name: name.to_string(),
+            status: DirEntryStatus::Equal,
+            left: info(left),
+            right: info(right),
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        }
+    }
+
+    /// A directory entry whose children are `sub`.
+    fn scan_dir(name: &str, sub: Vec<DirEntry>) -> DirEntry {
+        DirEntry {
+            name: name.to_string(),
+            status: DirEntryStatus::Equal,
+            left: Some(EntryInfo {
+                name: name.to_string(),
+                path: name.to_string(),
+                is_dir: true,
+                ..Default::default()
+            }),
+            right: Some(EntryInfo {
+                name: name.to_string(),
+                path: name.to_string(),
+                is_dir: true,
+                ..Default::default()
+            }),
+            center: None,
+            sub_entries: Some(std::sync::Arc::new(DirComparison {
+                entries: sub,
+                ..Default::default()
+            })),
+            name_conflict: false,
+        }
+    }
+
+    /// The reader half of [`fake_reader`]: an injected side-content map,
+    /// paired with the log of `(side, path)` reads it recorded.
+    type FakeReader = (
+        Box<dyn Fn(usize, String) -> std::future::Ready<Option<String>>>,
+        Arc<Mutex<Vec<(usize, String)>>>,
+    );
+
+    /// An injected reader over a fixed side-content map, recording every
+    /// `(side, path)` it was asked to read.
+    fn fake_reader(contents: &[(&str, &[Option<&str>])]) -> FakeReader {
+        let map: HashMap<(usize, String), Option<String>> = contents
+            .iter()
+            .flat_map(|(path, sides)| {
+                sides.iter().enumerate().filter_map(move |(side, c)| {
+                    c.map(|c| ((side, (*path).to_owned()), Some(c.to_owned())))
+                })
+            })
+            .collect();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let reads_in = Arc::clone(&reads);
+        let reader = move |side: usize, rel: String| {
+            reads_in.lock().unwrap().push((side, rel.clone()));
+            std::future::ready(map.get(&(side, rel)).cloned().flatten())
+        };
+        (Box::new(reader), reads)
+    }
+
+    #[tokio::test]
+    async fn content_scan_matches_either_side() {
+        let entries = vec![
+            scan_file("left.txt", Some("a TODO here"), Some("clean")),
+            scan_file("both.txt", Some("clean"), Some("clean")),
+            scan_file("right.txt", None, Some("TODO on the right")),
+        ];
+        let (reader, _reads) = fake_reader(&[
+            ("left.txt", &[Some("a TODO here"), Some("clean")]),
+            ("both.txt", &[Some("clean"), Some("clean")]),
+            ("right.txt", &[None, Some("TODO on the right")]),
+        ]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        assert_eq!(
+            matches,
+            ["left.txt", "right.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_scan_marks_ancestor_directories() {
+        let entries = vec![scan_dir(
+            "sub",
+            vec![
+                scan_dir(
+                    "dir",
+                    vec![scan_file("deep.txt", Some("TODO"), None)],
+                ),
+                scan_file("miss.txt", Some("nope"), None),
+            ],
+        )];
+        let (reader, _reads) = fake_reader(&[
+            ("sub/dir/deep.txt", &[Some("TODO"), None]),
+            ("sub/miss.txt", &[Some("nope"), None]),
+        ]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        // The hit plus its whole ancestor chain; the sibling file and
+        // every unmarked directory stay out.
+        assert_eq!(
+            matches,
+            ["sub", "sub/dir", "sub/dir/deep.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_scan_skips_dirs_and_oversized_files() {
+        let mut huge = scan_file("huge.txt", Some("TODO"), None);
+        huge.left.as_mut().unwrap().size = CONTENT_SCAN_SIZE_CAP + 1;
+        let entries = vec![
+            scan_dir("sub", vec![huge]),
+            scan_file("ok.txt", Some("TODO"), None),
+        ];
+        let (reader, reads) = fake_reader(&[
+            ("sub/huge.txt", &[Some("TODO"), None]),
+            ("ok.txt", &[Some("TODO"), None]),
+        ]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        // The oversized file is never read and never matches; the
+        // directory itself is never read either.
+        let read_paths = reads.lock().unwrap();
+        assert!(!read_paths.iter().any(|(_, p)| p.contains("huge")));
+        assert!(!read_paths.iter().any(|(_, p)| p == "sub"));
+        drop(read_paths);
+        assert_eq!(
+            matches,
+            ["ok.txt"].into_iter().map(String::from).collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_scan_survives_unreadable_sides() {
+        // A `None` from the reader models a missing or unreadable side:
+        // that file misses (when no side yields content) but the scan
+        // keeps going.
+        let entries = vec![
+            scan_file("gone.txt", Some("x"), Some("x")),
+            scan_file("right-hit.txt", Some("x"), Some("TODO")),
+        ];
+        let (reader, _reads) =
+            fake_reader(&[("right-hit.txt", &[None, Some("TODO")])]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        assert_eq!(
+            matches,
+            ["right-hit.txt"].into_iter().map(String::from).collect()
+        );
     }
 
     #[cfg(unix)]

@@ -2480,12 +2480,25 @@ fn apply_filter_draft(session: &mut SessionView) -> SessionAction {
     }
     session.ui.mode = SessionMode::Normal;
     session.ui.name_filter = name_filter;
+    let scan_content = session
+        .ui
+        .name_filter
+        .as_ref()
+        .is_some_and(|f| f.set.has_content_filter());
     if let Some(dir) = session.dir_mut() {
         dir.display.show_statuses = draft.statuses;
         dir.display.show_hidden = draft.show_hidden;
+        // A new or cleared content criterion invalidates the previous
+        // scan results; without a criterion the set stays cleared and
+        // the rule simply does not apply (issue #97, phase 4).
+        dir.set_content_matches(None);
     }
     session.set_cursor(Some(0));
-    SessionAction::None
+    if scan_content {
+        SessionAction::ScanContent
+    } else {
+        SessionAction::None
+    }
 }
 
 /// Keep the filter panel open and surface `message` as its error line.
@@ -2525,6 +2538,10 @@ fn swap_sides(session: &mut SessionView) {
             dir.display.show_statuses = dir.display.show_statuses.swapped();
             // The staged sync plan refers to the old orientation.
             dir.pending_sync = None;
+            // So does a content scan against the old comparison: the
+            // controller re-derives the matches with the next scan
+            // (issue #97, phase 4).
+            dir.set_content_matches(None);
         }
         SessionContent::Text(text) => {
             std::mem::swap(&mut text.source.left, &mut text.source.right);
@@ -4492,9 +4509,11 @@ mod tests {
         for c in "TODO".chars() {
             press(&mut session, KeyCode::Char(c));
         }
+        // Applying a content criterion dispatches the async scan
+        // (issue #97, phase 4).
         assert_eq!(
             press(&mut session, KeyCode::Enter),
-            Some(SessionAction::None)
+            Some(SessionAction::ScanContent)
         );
         let filter = session.ui.name_filter.as_ref().unwrap();
         assert_eq!(filter.def.size_min, Some(10));
@@ -4929,6 +4948,15 @@ mod tests {
         let mut session = dir_session_with_sides();
         // Stage a sync plan; it refers to the old orientation and must go.
         session.dir_mut().unwrap().pending_sync = Some(SyncResult::default());
+        // So must a finished content scan: its matched paths refer to
+        // the old orientation (issue #97, phase 4). The set covers all
+        // three rows so the swap's row bookkeeping is untouched.
+        session.dir_mut().unwrap().set_content_matches(Some(
+            ["left-only.txt", "right-only.txt", "both.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ));
         session.ui.table_state.select(Some(1));
         assert_eq!(
             press(&mut session, KeyCode::Char('X')),
@@ -4939,6 +4967,7 @@ mod tests {
         assert_eq!(session.core.name, "right vs left");
         let dir = session.dir().unwrap();
         assert!(dir.pending_sync.is_none());
+        assert!(dir.content_matches.is_none());
         // Every entry's status and side metadata are mirrored; the row
         // order is untouched.
         let rows = session.visible_rows();

@@ -1233,6 +1233,11 @@ pub enum SessionAction {
     GoUp,
     /// Reload the current session's comparison.
     Reload,
+    /// Scan both sides of the active directory session for file content
+    /// matching the session filter's content regex (issue #97, phase 4);
+    /// dispatched when the filter panel applies a draft with a content
+    /// criterion. The results gate the tree rows once the scan finishes.
+    ScanContent,
     /// Plan a sync (dry-run), then ask for approval of the execution in
     /// the confirmation modal.
     PlanSync { operation: SyncOperation },
@@ -1362,6 +1367,19 @@ pub struct DirView {
     /// Bumped on every expand/collapse. Together with
     /// [`Self::comparison_revision`] keys the dir-row memoization.
     pub tree_revision: u64,
+    /// Relative paths (`/`-separated, comparison-root based) of the files
+    /// whose content matched the active filter's content regex, plus
+    /// their ancestor directories.
+    ///
+    /// This is the result of the async content scan (issue #97, phase 4):
+    /// `None` while no scan result is available — no content regex is
+    /// set, or the scan has not finished — and `Some(set)` gates
+    /// [`SessionView::entry_visible`] while it is current.
+    pub content_matches: Option<HashSet<String>>,
+    /// Bumped on every replacement of [`Self::content_matches`]; part of
+    /// the dir-row memoization key beside [`Self::comparison_revision`]
+    /// and [`Self::tree_revision`].
+    pub content_revision: u64,
     /// Compare file contents (vs. meta data only).
     pub compare_content: bool,
     /// Which entry statuses and hidden entries the tree displays (driven
@@ -1440,6 +1458,16 @@ impl DirView {
             },
             global,
         )
+    }
+
+    /// Replace the content-scan results and bump the memoization
+    /// revision so the tree re-derives its rows.
+    ///
+    /// `None` puts the view into the no-result state: the content rule
+    /// is not applied until a scan completes (issue #97, phase 4).
+    pub fn set_content_matches(&mut self, matches: Option<HashSet<String>>) {
+        self.content_matches = matches;
+        self.content_revision += 1;
     }
 }
 
@@ -1866,6 +1894,8 @@ impl SessionView {
             content: SessionContent::Dir(DirView {
                 comparison: None,
                 comparison_revision: 0,
+                content_matches: None,
+                content_revision: 0,
                 expanded: HashSet::new(),
                 tree_revision: 0,
                 compare_content,
@@ -1968,6 +1998,10 @@ impl SessionView {
             // one; the modal cannot be open here, since the session is
             // busy until this task completes.
             dir.pending_sync = None;
+            // It invalidates the content-scan results just the same:
+            // entries may have changed and the scan that produced the
+            // set is stale (issue #97, phase 4).
+            dir.content_matches = None;
             // The notice describes what a previous sync did to the old
             // table; once the table is re-derived it no longer applies.
             dir.operation_notice = None;
@@ -2151,7 +2185,7 @@ impl SessionView {
         };
         let visible: Vec<&DirEntry> = entries
             .iter()
-            .filter(|e| self.entry_visible(dir, e))
+            .filter(|e| self.entry_visible(dir, path_prefix, e))
             .collect();
         let count = visible.len();
         for (i, entry) in visible.into_iter().enumerate() {
@@ -2194,8 +2228,17 @@ impl SessionView {
         }
     }
 
-    /// Whether an entry passes the display and name filters.
-    fn entry_visible(&self, dir: &DirView, entry: &DirEntry) -> bool {
+    /// Whether an entry passes the display, name and content filters.
+    ///
+    /// `path_prefix` is the entry's parent path relative to the
+    /// comparison root (`""` at the top level), used to build the entry's
+    /// relative path for the content-match lookup.
+    fn entry_visible(
+        &self,
+        dir: &DirView,
+        path_prefix: &str,
+        entry: &DirEntry,
+    ) -> bool {
         // Hide entries whose status is switched off in the display filters.
         if !dir.display.should_show(&entry.status) {
             return false;
@@ -2217,6 +2260,23 @@ impl SessionView {
             .is_some_and(|f| !f.set.passes_entry(entry))
         {
             return false;
+        }
+
+        // Apply the content criterion from the completed scan's results
+        // (issue #97, phase 4). While `content_matches` is `None` the
+        // rule is not applied — either no content regex is set or the
+        // scan is still running (the busy spinner tells the user). The
+        // scan records matching files *and* their ancestor directories,
+        // so a plain membership test keeps the path to each hit visible.
+        if let Some(matches) = &dir.content_matches {
+            let rel_path = if path_prefix.is_empty() {
+                entry.name.as_str()
+            } else {
+                &format!("{path_prefix}/{}", entry.name)
+            };
+            if !matches.contains(rel_path) {
+                return false;
+            }
         }
 
         true
@@ -2798,6 +2858,24 @@ mod tests {
         }
     }
 
+    /// A plain file entry present on both sides (no subtree).
+    fn file_entry(name: &str, status: DirEntryStatus) -> DirEntry {
+        let info = || EntryInfo {
+            name: name.to_string(),
+            path: name.to_string(),
+            ..Default::default()
+        };
+        DirEntry {
+            name: name.to_string(),
+            status,
+            left: Some(info()),
+            right: Some(info()),
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        }
+    }
+
     /// A nested tree for tree tests: dir `a` contains dir `a1` (with
     /// `deep.txt`) and `b.txt`; at the top level there is also `top2.txt`.
     fn nested_tree() -> Vec<DirEntry> {
@@ -3049,6 +3127,108 @@ mod tests {
             .map(|r| r.entry.name.as_str())
             .collect();
         assert_eq!(names, ["keep.txt", "notes.txt"]);
+    }
+
+    /// A session filter carrying only a content regex (issue #97,
+    /// phase 4).
+    fn content_filter(regex: &str) -> SessionFilter {
+        FilterDef {
+            content: Some(regex.to_owned()),
+            ..Default::default()
+        }
+        .compile()
+        .expect("content regex compiles")
+    }
+
+    #[test]
+    fn content_gate_hides_entries_without_a_match() {
+        let mut session = dir_session();
+        let sub = comparison(&[("hit.txt", DirEntryStatus::Equal)]);
+        session.set_comparison(Some(DirComparison {
+            entries: vec![
+                dir_entry("sub", DirEntryStatus::LeftNewer, Some(sub)),
+                file_entry("top.txt", DirEntryStatus::Equal),
+                file_entry("miss.txt", DirEntryStatus::Equal),
+            ],
+            ..Default::default()
+        }));
+        session.ui.name_filter = Some(content_filter("TODO"));
+        session.dir_mut().unwrap().expanded.insert("sub".into());
+
+        // While the scan is pending (`content_matches` is `None`) the
+        // content rule is not applied: every row stays visible.
+        assert_eq!(session.visible_rows().len(), 4);
+
+        // A finished scan keeps only matched files and the ancestors
+        // the scan marked for them.
+        let all = session.visible_rows().len();
+        session.dir_mut().unwrap().set_content_matches(Some(
+            ["sub", "sub/hit.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ));
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["sub", "hit.txt"]);
+        // Clearing the matches lifts the gate again.
+        session.dir_mut().unwrap().set_content_matches(None);
+        assert_eq!(session.visible_rows().len(), all);
+    }
+
+    #[test]
+    fn content_gate_hides_a_whole_subtree_of_misses() {
+        let mut session = dir_session();
+        let sub = comparison(&[("miss.txt", DirEntryStatus::Equal)]);
+        session.set_comparison(Some(DirComparison {
+            entries: vec![dir_entry(
+                "sub",
+                DirEntryStatus::LeftNewer,
+                Some(sub),
+            )],
+            ..Default::default()
+        }));
+        session.ui.name_filter = Some(content_filter("TODO"));
+        session.dir_mut().unwrap().expanded.insert("sub".into());
+        // The scan found nothing in the subtree, so neither the
+        // directory nor its children are marked.
+        session
+            .dir_mut()
+            .unwrap()
+            .set_content_matches(Some(Default::default()));
+        assert!(session.visible_rows().is_empty());
+    }
+
+    #[test]
+    fn set_comparison_clears_content_matches() {
+        // Recompare, reload and swap all run through `set_comparison`,
+        // so one clearing point covers them (issue #97, phase 4).
+        let mut session = dir_session();
+        session.set_comparison(Some(comparison(&[(
+            "a.txt",
+            DirEntryStatus::Equal,
+        )])));
+        session.dir_mut().unwrap().set_content_matches(Some(
+            ["a.txt"].into_iter().map(String::from).collect(),
+        ));
+        session.set_comparison(Some(comparison(&[])));
+        assert!(session.dir().unwrap().content_matches.is_none());
+    }
+
+    #[test]
+    fn set_content_matches_bumps_the_revision() {
+        let mut session = dir_session();
+        let revision = session.dir().unwrap().content_revision;
+        session
+            .dir_mut()
+            .unwrap()
+            .set_content_matches(Some(Default::default()));
+        assert_eq!(session.dir().unwrap().content_revision, revision + 1);
+        session.dir_mut().unwrap().set_content_matches(None);
+        assert_eq!(session.dir().unwrap().content_revision, revision + 2);
     }
 
     #[test]

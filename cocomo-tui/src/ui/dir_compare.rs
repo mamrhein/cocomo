@@ -108,6 +108,7 @@ pub(super) fn DirCompareView(
                 s.core.id,
                 d.comparison_revision,
                 d.tree_revision,
+                d.content_revision,
                 d.display.show_statuses,
                 d.display.show_hidden,
                 s.ui.name_filter.as_ref().map(|f| f.def.tokens()),
