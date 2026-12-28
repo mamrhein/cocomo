@@ -858,7 +858,7 @@ mod render_tests {
     use cocomo_lib::{
         CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint,
         EntryInfo, Grammar, SyncResult, TransferAction, TransferItem,
-        compare_texts,
+        compare_texts, filter::FileTypeFilter,
     };
     use ratatui_kit::{ratatui::buffer::Buffer, test_util::render_frames};
 
@@ -960,6 +960,32 @@ mod render_tests {
         );
         // The welcome panel keeps rendering behind the prompt.
         assert!(text.contains("Welcome"), "\n{text}");
+    }
+
+    #[test]
+    fn extra_filter_criteria_tag_the_status_bar() {
+        // The status glyphs only report the name filter, so any extra
+        // criterion (type, size, dates, system files, content) shows as
+        // a funnel tag on the filter line (issue #97, phase 5).
+        let tagged = |def: FilterDef| {
+            let mut app = dir_session_state();
+            app.active_mut().unwrap().ui.name_filter =
+                Some(def.compile().expect("token compiles"));
+            buf_text(&render_buf(app))
+        };
+        let plain = buf_text(&render_buf(dir_session_state()));
+        assert!(
+            tagged(FilterDef {
+                size_min: Some(1),
+                ..Default::default()
+            })
+            .contains('\u{25bd}'),
+            "size criterion missing the funnel tag"
+        );
+        assert!(
+            !plain.contains('\u{25bd}'),
+            "funnel tag rendered without criteria:\n{plain}"
+        );
     }
 
     #[test]
@@ -1657,6 +1683,9 @@ mod render_tests {
             session.ui.name_filter = Some(
                 FilterDef {
                     pattern: "re:^log".into(),
+                    file_type: FileTypeFilter::Files,
+                    size_min: Some(1024),
+                    content: Some("TODO".into()),
                     ..Default::default()
                 }
                 .compile()
@@ -1668,7 +1697,10 @@ mod render_tests {
         assert!(screen.contains("Comparison: not loaded yet"), "{screen}");
         assert!(screen.contains("Filters: different, orphans"), "{screen}");
         assert!(screen.contains("Hidden items: hidden"), "{screen}");
-        assert!(screen.contains("Name filter: re:^log"), "{screen}");
+        assert!(screen.contains("Name: re:^log"), "{screen}");
+        assert!(screen.contains("Type: files"), "{screen}");
+        assert!(screen.contains("Size: 1K.."), "{screen}");
+        assert!(screen.contains("Content: /TODO/"), "{screen}");
     }
 
     /// Text session over a diff with one changed and one inserted line,

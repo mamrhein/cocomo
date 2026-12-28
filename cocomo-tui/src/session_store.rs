@@ -35,7 +35,7 @@ use crate::state::{FilterDef, SessionContent, SessionView, file_type_name};
 /// `name_filter`/`filter_rules` fields plus the typed criteria —; text
 /// sessions map to `TextCompare` with their rule toggles (see
 /// [`crate::state::TextRules`]).
-pub(crate) fn session_to_config(session: &SessionView) -> SessionConfig {
+pub fn session_to_config(session: &SessionView) -> SessionConfig {
     let (session_type, settings) = match &session.content {
         SessionContent::Dir(dir) => {
             let empty = FilterDef::default();

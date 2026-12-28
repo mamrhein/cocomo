@@ -39,7 +39,7 @@ pub mod state;
 pub(crate) mod cli;
 pub(crate) mod controller;
 pub(crate) mod error;
-pub(crate) mod session_store;
+pub mod session_store;
 pub(crate) mod ui;
 
 use anyhow::Result;

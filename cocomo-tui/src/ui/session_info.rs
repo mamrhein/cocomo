@@ -14,7 +14,9 @@
 //! folder session, the status counts over the rows the tree currently
 //! shows ([`SessionView::visible_summary`], so collapsed subtrees are
 //! excluded), the shown status groups, the hidden
-//! items state and the active name filter; for a text session the line
+//! items state and the full filter summary (name tokens, type, system
+//! files, size, dates and content regex, one row per active
+//! criterion); for a text session the line
 //! counts and the difference statistics derived from the merged rows.
 //! `Enter` and `Esc` close it.
 //!
@@ -23,7 +25,8 @@
 //! exclusive input layer, so background commands stay unreachable while
 //! the modal is open.
 
-use cocomo_lib::MergedRowStatus;
+use chrono::{DateTime, Utc};
+use cocomo_lib::{MergedRowStatus, filter::FileTypeFilter};
 use ratatui_kit::{
     crossterm::event::{Event, KeyEventKind},
     prelude::*,
@@ -156,7 +159,40 @@ fn info_rows(session: &SessionView) -> Vec<Line<'static>> {
             }
         )));
         if let Some(filter) = &session.ui.name_filter {
-            rows.push(row(&format!("Name filter: {}", filter.def.tokens())));
+            // The full criteria list (issue #97, phase 5): every active
+            // criterion on its own row, in panel order.
+            let def = &filter.def;
+            let tokens = def.tokens();
+            if !tokens.trim().is_empty() {
+                rows.push(row(&format!("Name: {tokens}")));
+            }
+            if def.file_type != FileTypeFilter::All {
+                let label = match def.file_type {
+                    FileTypeFilter::Files => "files",
+                    FileTypeFilter::Dirs => "directories",
+                    FileTypeFilter::Symlinks => "symlinks",
+                    FileTypeFilter::All => unreachable!("filtered above"),
+                };
+                rows.push(row(&format!("Type: {label}")));
+            }
+            if def.ignore_system {
+                rows.push(row("System files: hidden"));
+            }
+            if def.size_min.is_some() || def.size_max.is_some() {
+                rows.push(row(&format!(
+                    "Size: {}",
+                    format_size_range(def.size_min, def.size_max)
+                )));
+            }
+            if def.date_after.is_some() || def.date_before.is_some() {
+                rows.push(row(&format!(
+                    "Date: {}",
+                    format_date_range(def.date_after, def.date_before)
+                )));
+            }
+            if let Some(content) = &def.content {
+                rows.push(row(&format!("Content: /{content}/")));
+            }
         }
     } else if let Some(text) = session.text() {
         match text.text_diff.as_ref() {
@@ -225,4 +261,54 @@ fn row(text: &str) -> Line<'static> {
     let trimmed: String =
         text.chars().take(INNER_WIDTH - 1).collect::<String>();
     Line::from(format!("{trimmed}\u{2026}"))
+}
+
+/// Renders a size bound with a binary unit suffix, mirroring the panel's
+/// size field (`K` = 1024 bytes).
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else if value == value.trunc() {
+        format!("{value:.0}{}", UNITS[unit])
+    } else {
+        format!("{value:.1}{}", UNITS[unit])
+    }
+}
+
+/// Renders the size criterion as an inclusive `min..max` range; open
+/// ends show as an empty side of the `..`.
+fn format_size_range(min: Option<u64>, max: Option<u64>) -> String {
+    match (min, max) {
+        (Some(min), Some(max)) => {
+            format!("{}..{}", format_size(min), format_size(max))
+        }
+        (Some(min), None) => format!("{}..", format_size(min)),
+        (None, Some(max)) => format!("..{}", format_size(max)),
+        (None, None) => String::new(),
+    }
+}
+
+/// Renders the modification-date criterion as an inclusive
+/// `after..before` range of dates; identical bounds collapse to one date.
+fn format_date_range(
+    after: Option<DateTime<Utc>>,
+    before: Option<DateTime<Utc>>,
+) -> String {
+    let date = |ts: &DateTime<Utc>| ts.format("%Y-%m-%d").to_string();
+    match (after, before) {
+        (Some(after), Some(before)) if after == before => date(&after),
+        (Some(after), Some(before)) => {
+            format!("{}..{}", date(&after), date(&before))
+        }
+        (Some(after), None) => format!("{}..", date(&after)),
+        (None, Some(before)) => format!("..{}", date(&before)),
+        (None, None) => String::new(),
+    }
 }
