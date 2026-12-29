@@ -38,6 +38,7 @@ mod table_diff;
 mod tabview;
 mod text_diff;
 mod text_merge;
+mod text_report;
 mod theme;
 mod ui;
 mod windows;

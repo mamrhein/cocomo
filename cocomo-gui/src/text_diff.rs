@@ -79,6 +79,10 @@ use crate::{
     },
     session_manager::GuiSessionManager,
     state::AppState,
+    text_report::{
+        LineRange, TextReport, TextReportSection, TextReportSide,
+        report_file_text,
+    },
     ui::{NextDifference, PrevDifference, SwapSides},
 };
 
@@ -994,7 +998,7 @@ impl FileMeta {
 }
 
 /// Statistics for the Info dialog.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InfoStats {
     /// Lines in the left file.
     pub(crate) left_lines: usize,
@@ -1354,52 +1358,44 @@ impl TextDiffSession {
         }
     }
 
-    /// Plain-text report of the comparison for the Report dialog and file.
-    pub fn report_text(&self) -> String {
-        let stats = self.info_stats();
-        let mut out = String::new();
-        out.push_str("Text compare report\n");
-        out.push_str("===================\n\n");
-        out.push_str(&format!("Left:  {}\n", self.left.display()));
-        out.push_str(&format!("Right: {}\n\n", self.right.display()));
-        out.push_str(&format!("Left lines:  {}\n", stats.left_lines));
-        out.push_str(&format!("Right lines: {}\n", stats.right_lines));
-        out.push_str(&format!("Difference sections: {}\n", stats.sections));
-        out.push_str(&format!("Inserted lines: {}\n", stats.insertions));
-        out.push_str(&format!("Deleted lines: {}\n", stats.deletions));
-        out.push_str(&format!("Changed lines: {}\n", stats.changes));
-        if let Some(ms) = self.load_ms {
-            out.push_str(&format!("Loaded in {ms} ms\n"));
-        }
-        if !self.sections.is_empty() {
-            out.push_str("\nSections:\n");
-            for (ix, section) in self.sections.iter().enumerate() {
+    /// Owned snapshot of the comparison report, detached from this session
+    /// so the dialog closure needs no borrow.
+    pub(crate) fn report_snapshot(&self) -> TextReport {
+        let sections = self
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(ix, section)| {
                 let first = &self.rows[section.start_row];
                 let last = &self.rows[section.end_row - 1];
-                let side_range = |lo: Option<usize>, hi: Option<usize>| {
-                    format!(
-                        "{}-{}",
-                        lo.map(|n| n.to_string())
-                            .unwrap_or_else(|| "—".into()),
-                        hi.map(|n| n.to_string())
-                            .unwrap_or_else(|| "—".into()),
-                    )
-                };
-                out.push_str(&format!(
-                    "  #{} {:<6}{} left {} right {}\n",
-                    ix + 1,
-                    match section.kind {
-                        SectionKind::Insert => "Insert",
-                        SectionKind::Delete => "Delete",
-                        SectionKind::Change => "Change",
-                    },
-                    if section.minor { " (minor)" } else { "" },
-                    side_range(first.left, last.left),
-                    side_range(first.right, last.right),
-                ));
-            }
+                TextReportSection {
+                    number: ix + 1,
+                    kind: section.kind,
+                    minor: section.minor,
+                    left: LineRange::new(first.left, last.left),
+                    right: LineRange::new(first.right, last.right),
+                }
+            })
+            .collect();
+        TextReport {
+            left: TextReportSide::new(
+                self.left_path(),
+                self.left_meta_label(),
+            ),
+            right: TextReportSide::new(
+                self.right_path(),
+                self.right_meta_label(),
+            ),
+            stats: self.info_stats(),
+            load_label: self.load_label(),
+            alignment_label: self.alignment_label(),
+            sections,
         }
-        out
+    }
+
+    /// Plain-text report of the comparison for the Report dialog and file.
+    pub fn report_text(&self) -> String {
+        report_file_text(&self.report_snapshot())
     }
 
     /// (Re)read both files and recompute the diff.
@@ -6359,6 +6355,103 @@ mod tests {
                 assert_eq!(s.left_path(), "/right.txt");
                 assert_eq!(s.right_path(), "/left.txt");
             });
+        });
+    }
+
+    #[gpui::test]
+    fn report_snapshot_captures_a_populated_report(
+        cx: &mut TestAppContext,
+    ) {
+        let session = cx.new(|cx| {
+            TextDiffSession::for_test("a\nb\nc\nd\n", "a\nX\nY\nd\n", cx)
+        });
+
+        cx.update(|cx| {
+            let snapshot = session.read(cx).report_snapshot();
+            assert_eq!(snapshot.left.path, "/left.txt");
+            assert_eq!(snapshot.right.path, "/right.txt");
+            assert_eq!(snapshot.left.meta_label, "— · — · Unix");
+            assert_eq!(snapshot.right.meta_label, "— · — · Unix");
+            assert_eq!(snapshot.stats.left_lines, 4);
+            assert_eq!(snapshot.stats.right_lines, 4);
+            assert_eq!(snapshot.stats.sections, 1);
+            assert_eq!(snapshot.stats.changes, 2);
+            assert_eq!(
+                snapshot.load_label.as_deref(),
+                Some("Loaded in 1 ms")
+            );
+            assert_eq!(snapshot.alignment_label, "—:—");
+            assert_eq!(snapshot.sections.len(), 1);
+            let section = snapshot.sections[0];
+            assert_eq!(section.number, 1);
+            assert_eq!(section.kind, SectionKind::Change);
+            assert!(!section.minor);
+            assert_eq!(section.left, LineRange::new(Some(2), Some(3)));
+            assert_eq!(section.right, LineRange::new(Some(2), Some(3)));
+            assert_eq!(
+                snapshot.status_summary(),
+                "Sections: 1 · Changes: 2 · Loaded in 1 ms"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn report_snapshot_handles_an_empty_report(cx: &mut TestAppContext) {
+        let session =
+            cx.new(|cx| TextDiffSession::for_test("", "", cx));
+
+        cx.update(|cx| {
+            let snapshot = session.read(cx).report_snapshot();
+            assert_eq!(snapshot.stats.left_lines, 0);
+            assert_eq!(snapshot.stats.right_lines, 0);
+            assert_eq!(snapshot.stats.sections, 0);
+            assert!(snapshot.sections.is_empty());
+            let text = session.read(cx).report_text();
+            assert!(text.contains("No difference sections."));
+            assert!(text.contains("Sections: 0 · Changes: 0 · Loaded in 1 ms"));
+        });
+    }
+
+    #[gpui::test]
+    fn report_snapshot_formats_section_ranges(cx: &mut TestAppContext) {
+        // Deleting a line leaves the right side without a line range.
+        let session =
+            cx.new(|cx| TextDiffSession::for_test("a\nb\nc\n", "a\nc\n", cx));
+
+        cx.update(|cx| {
+            let snapshot = session.read(cx).report_snapshot();
+            assert_eq!(snapshot.sections.len(), 1);
+            let section = snapshot.sections[0];
+            assert_eq!(section.kind, SectionKind::Delete);
+            assert_eq!(section.left, LineRange::new(Some(2), Some(2)));
+            assert_eq!(section.right, LineRange::new(None, None));
+            let text = session.read(cx).report_text();
+            assert!(
+                text.contains("  #1 Delete left 2-2 right —-—")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn report_snapshot_marks_minor_sections(cx: &mut TestAppContext) {
+        let session =
+            cx.new(|cx| TextDiffSession::for_test("// a\n", "// b\n", cx));
+
+        session.update(cx, |s, cx| {
+            s.compare_settings.grammar = Some(Grammar::rust());
+            s.recompare(cx);
+        });
+
+        cx.update(|cx| {
+            let snapshot = session.read(cx).report_snapshot();
+            assert_eq!(snapshot.sections.len(), 1);
+            assert!(snapshot.sections[0].minor);
+            assert_eq!(
+                snapshot.sections[0].kind_label(),
+                "Change"
+            );
+            let text = session.read(cx).report_text();
+            assert!(text.contains("#1 Change (minor)"));
         });
     }
 
