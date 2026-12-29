@@ -822,6 +822,10 @@ impl NodeFileSystem for LocalFs {
         &self.label
     }
 
+    fn is_local(&self) -> bool {
+        true
+    }
+
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
         let abs = self.normalize_path(path)?;
 

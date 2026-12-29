@@ -165,6 +165,17 @@ pub trait NodeFileSystem: Send + Sync {
     /// Return a human-readable label for this provider instance.
     fn label(&self) -> &str;
 
+    /// Whether this provider addresses a local filesystem.
+    ///
+    /// Transfer logic uses this to decide how much to trust symlink
+    /// targets: a local tree sits under the same user's authority, while
+    /// a remote provider (FTP, SFTP, ZIP) may ship links that dangle or
+    /// point outside the destination root. Defaults to `false`, so new
+    /// providers are treated as untrusted until they say otherwise.
+    fn is_local(&self) -> bool {
+        false
+    }
+
     // ── Resolution (path -> node, the entry point) ──
 
     /// Resolve an absolute path to a node identifier, creating a cached

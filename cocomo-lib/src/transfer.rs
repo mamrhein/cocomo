@@ -29,7 +29,7 @@
 use std::sync::Arc;
 use std::{
     fmt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use futures::{StreamExt, future::BoxFuture};
@@ -531,6 +531,80 @@ fn rel_components(
         .collect()
 }
 
+/// Validate a symlink target before recreating it on the destination.
+///
+/// Called for link targets read from non-local providers, which may be
+/// attacker-controlled: only relative targets that lexically stay at or
+/// below the destination root are accepted. Absolute and prefixed
+/// targets dangle on the destination side or name sensitive paths, and
+/// `..` components may not climb above the root — the link sits in the
+/// directory addressed by `rel`, so its target may escape at most that
+/// far.
+fn validate_symlink_target(rel: &str, target: &Path) -> Result<(), FsError> {
+    let reject = || {
+        let target = target.to_path_buf();
+        FsError::InvalidArgument {
+            operation: FsOperation::CreateSymlink,
+            path: target.clone(),
+            message: format!(
+                "symlink target {target:?} for {rel:?} is absolute or \
+                 escapes the destination root",
+            ),
+        }
+    };
+    // Directory depth of the link's parent, relative to the side root.
+    let mut depth = rel_components(rel, FsOperation::CreateSymlink)?
+        .len()
+        .saturating_sub(1);
+    for comp in target.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => match depth.checked_sub(1) {
+                Some(next) => depth = next,
+                None => return Err(reject()),
+            },
+            // Roots (`/`) and Windows drive or UNC prefixes.
+            _ => return Err(reject()),
+        }
+    }
+    Ok(())
+}
+
+/// Follow a symlink chain on the source side until a non-link node is
+/// reached.
+///
+/// Each hop addresses a distinct node, so a chain that revisits a node
+/// cycles and can never terminate: the walk stops with an error instead
+/// of resolving forever.
+async fn resolve_symlink_chain<N>(
+    src_fs: &N,
+    link_id: crate::NodeId<u64>,
+    link_path: &Path,
+) -> Result<crate::NodeId<u64>, FsError>
+where
+    N: crate::fs::NodeFileSystem<Nid = u64>,
+{
+    let mut visited = vec![link_id];
+    let mut current = link_id;
+    loop {
+        let next = src_fs.resolve_symlink(current).await?;
+        if visited.contains(&next) {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Copy,
+                path: link_path.to_path_buf(),
+                message: "symlink chain visits a node twice (cycle)"
+                    .to_string(),
+            });
+        }
+        if !src_fs.get_node(next)?.kind().is_symlink() {
+            return Ok(next);
+        }
+        visited.push(next);
+        current = next;
+    }
+}
+
 /// Stream a source file's content into an already created destination
 /// file, across (or within) provider instances.
 ///
@@ -620,6 +694,73 @@ where
     dst_fs.create_file(dst_dir_id, name).await
 }
 
+/// Transfer a symlink entry with `preserve_links: false`: follow the
+/// link's chain on the source side and copy the node it resolves to as
+/// an ordinary file or directory, rather than recreating a link. The
+/// destination entry is named `link_name` — the link's own name — not
+/// the target's.
+///
+/// `rel`, `src_root` and the side roots are the same as for
+/// [`copy_entry`]; `link_id` is the source symlink's node id. A dangling
+/// target or a link cycle surfaces as an error, so a failed dereference
+/// never leaves an empty destination entry behind. Because dereferencing
+/// reads the target through the source provider (never writes through the
+/// link on the destination), no destination-side target validation is
+/// needed here.
+// Mirrors the call context of `copy_entry` and `copy_entry_cross`; the
+// destination side needs the directory id, its root, and the entry's
+// relative path for the replacement semantics of a file copy.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries the full copy context from both copy entry points"
+)]
+async fn copy_symlink_dereferenced<S, D>(
+    src_fs: &S,
+    src_root: &Path,
+    rel: &str,
+    link_id: crate::NodeId<u64>,
+    link_name: &std::ffi::OsStr,
+    dst_fs: &D,
+    dst_dir_id: crate::DirId<u64>,
+    dst_root: &Path,
+    options: &CopyOptions,
+) -> Result<(), FsError>
+where
+    S: crate::fs::WritableFileSystem<Nid = u64>,
+    D: crate::fs::WritableFileSystem<Nid = u64>,
+{
+    let src_path = src_root.join(rel);
+    let target_id = resolve_symlink_chain(src_fs, link_id, &src_path).await?;
+    let target = src_fs.get_node(target_id)?;
+
+    if target.kind().is_directory() {
+        let new_dir_id = dst_fs.create_dir_node(dst_dir_id, link_name).await?;
+        mirror_directory_tree(src_fs, target_id, dst_fs, new_dir_id, options)
+            .await
+    } else {
+        // The link resolves to a file (or special entry): stream its
+        // content into a freshly created regular file. On failure, remove
+        // the empty destination file so nothing dangles.
+        let new_file_id =
+            create_replaced_file(dst_fs, dst_root, rel, dst_dir_id, link_name)
+                .await?;
+        if let Err(e) = stream_file_content(
+            src_fs,
+            crate::FileId::new(*target_id.get()),
+            target.path(),
+            dst_fs,
+            new_file_id,
+            options.max_transfer_size,
+        )
+        .await
+        {
+            let _ = dst_fs.remove_node(new_file_id.as_node_id()).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 /// Copy a file or directory from source to destination.
 ///
 /// `rel` is the entry path relative to both side roots; the destination
@@ -655,17 +796,41 @@ where
         // the whole tree.
         src_fs.copy_node(src_node_id, dst_dir_id, options).await?;
     } else if let NodeKind::Symlink { target } = src_node.kind() {
-        // A symlink transfers as a link: recreate it on the destination
-        // side with its raw target verbatim. Streaming through the link
-        // would either duplicate the target's content or (for a dangling
-        // or directory target) fail with a confusing error.
-        //
-        // The streamed-file and symlink paths ignore `options`: single
-        // files stream into a freshly created entry, and the provider API
-        // has no metadata setter to apply modes or timestamps afterwards.
-        dst_fs
-            .create_symlink(dst_dir_id, src_node.name(), target.path())
+        if options.preserve_links {
+            // A symlink transfers as a link: recreate it on the
+            // destination side with its raw target verbatim. Streaming
+            // through the link would either duplicate the target's
+            // content or (for a dangling or directory target) fail with
+            // a confusing error. Targets read from a non-local provider
+            // are untrusted input, though: only link targets that stay
+            // inside the destination root are recreated.
+            //
+            // The streamed-file and symlink paths ignore `options`:
+            // single files stream into a freshly created entry, and the
+            // provider API has no metadata setter to apply modes or
+            // timestamps afterwards.
+            if !src_fs.is_local() {
+                validate_symlink_target(rel, target.path())?;
+            }
+            dst_fs
+                .create_symlink(dst_dir_id, src_node.name(), target.path())
+                .await?;
+        } else {
+            // Links are not preserved: transfer the target's content
+            // under the link's name (see `copy_symlink_dereferenced`).
+            copy_symlink_dereferenced(
+                src_fs,
+                src_root,
+                rel,
+                src_node_id,
+                src_node.name(),
+                dst_fs,
+                dst_dir_id,
+                dst_root,
+                options,
+            )
             .await?;
+        }
     } else {
         // Copy file: (re)create destination file, then stream content.
         let dst_name = src_node.name();
@@ -744,11 +909,13 @@ where
 /// `copy_node` executes *within* the provider it is called on, so the
 /// destination entry is created on the destination side and the source
 /// content is streamed (files) or mirrored recursively (directories)
-/// across the boundary. A symlink addressed directly by `rel` is copied
-/// as a link: its raw target is recreated verbatim on the destination
-/// side. Symlinks *nested* inside a transferred directory are skipped by
-/// [`mirror_directory_tree`]: their targets are provider-local and would
-/// dangle on the destination side.
+/// across the boundary. A symlink addressed directly by `rel` follows
+/// the `preserve_links` policy of [`CopyOptions`]: preserved links are
+/// recreated verbatim (validated when the source is non-local), and
+/// non-preserved links are dereferenced and transferred as their
+/// target's content. Symlinks *nested* inside a transferred directory
+/// are skipped by [`mirror_directory_tree`]: their targets are
+/// provider-local and would dangle on the destination side.
 async fn copy_entry_cross<S, D>(
     src_fs: &S,
     src_root: &Path,
@@ -786,12 +953,33 @@ where
         )
         .await?;
     } else if let NodeKind::Symlink { target } = src_node.kind() {
-        // Transfer the symlink as a link (see `copy_entry`). Creating a
-        // destination file first would leave it empty when reading a
-        // dangling or directory link target fails.
-        dst_fs
-            .create_symlink(dst_dir_id, src_node.name(), target.path())
+        if options.preserve_links {
+            // Transfer the symlink as a link (see `copy_entry`).
+            // Creating a destination file first would leave it empty
+            // when reading a dangling or directory link target fails.
+            // Targets from a non-local provider are validated so an
+            // untrusted tree cannot plant a link that names a sensitive
+            // destination-side path.
+            if !src_fs.is_local() {
+                validate_symlink_target(rel, target.path())?;
+            }
+            dst_fs
+                .create_symlink(dst_dir_id, src_node.name(), target.path())
+                .await?;
+        } else {
+            copy_symlink_dereferenced(
+                src_fs,
+                src_root,
+                rel,
+                src_node_id,
+                src_node.name(),
+                dst_fs,
+                dst_dir_id,
+                dst_root,
+                options,
+            )
             .await?;
+        }
     } else {
         let new_file_id = create_replaced_file(
             dst_fs,
@@ -985,6 +1173,7 @@ mod tests {
     use super::*;
     use crate::{
         CompareConfig, DirEntry, DirEntryStatus, EntryInfo, LocalFs, MockFs,
+        Provider,
         compare::compare_directories_node,
         error::Result,
         file::FsFile,
@@ -2377,6 +2566,394 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Symlink transfer policy tests
+    // -----------------------------------------------------------------------
+
+    /// A `MockFs` source rooted at `/src` with one planted symlink.
+    /// `MockFs` is never local, so transfers from it treat link targets
+    /// as untrusted input.
+    async fn mockfs_src_with_link(name: &str, target: &Path) -> MockFs {
+        let src = MockFs::new("src").with_dir("/src");
+        let dir_id = src.resolve_path(Path::new("/src")).await.unwrap();
+        src.create_symlink(
+            DirId::new(*dir_id.get()),
+            OsStr::new(name),
+            target,
+        )
+        .await
+        .unwrap();
+        src
+    }
+
+    fn link_policy_dirs(key: &str) -> (PathBuf, PathBuf) {
+        let base = env::temp_dir()
+            .join(format!("cocomo_xfer_links_{key}_{}", process::id()));
+        let _ = fs_err::remove_dir_all(&base);
+        let left = base.join("left");
+        let right = base.join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+        (left, right)
+    }
+
+    /// With `preserve_links: false` a symlink entry transfers as its
+    /// target's content, not as a link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_preserve_links_false_transfers_target_content() {
+        let (left, right) = link_policy_dirs("content");
+        fs_err::write(left.join("target.txt"), "linked content").unwrap();
+        std::os::unix::fs::symlink("target.txt", left.join("link.txt"))
+            .unwrap();
+
+        let left_fs = LocalFs::new("left");
+        let right_fs = LocalFs::new("right");
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "link.txt".to_string(),
+            false,
+            "link.txt".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            &left,
+            &right,
+            FsPair::Separate(&left_fs, &right_fs),
+            &CopyOptions {
+                preserve_links: false,
+                ..CopyOptions::default()
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "deref copy should succeed: {:?}",
+            result.errors
+        );
+
+        let dst = right.join("link.txt");
+        assert!(
+            !fs_err::symlink_metadata(&dst)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "destination must be a regular file, not a recreated link"
+        );
+        assert_eq!(fs_err::read_to_string(&dst).unwrap(), "linked content");
+
+        fs_err::remove_dir_all(left.parent().unwrap()).ok();
+    }
+
+    /// With `preserve_links: false` a symlink to a directory transfers
+    /// as a mirrored copy of the target tree, under the link's name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_preserve_links_false_mirrors_target_directory() {
+        let (left, right) = link_policy_dirs("dirmirror");
+        fs_err::create_dir(left.join("tree")).unwrap();
+        fs_err::write(left.join("tree/a.txt"), "alpha").unwrap();
+        std::os::unix::fs::symlink("tree", left.join("dirlink")).unwrap();
+
+        let left_fs = LocalFs::new("left");
+        let right_fs = LocalFs::new("right");
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "dirlink".to_string(),
+            false,
+            "dirlink".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            &left,
+            &right,
+            FsPair::Separate(&left_fs, &right_fs),
+            &CopyOptions {
+                preserve_links: false,
+                ..CopyOptions::default()
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "deref dir copy should succeed: {:?}",
+            result.errors
+        );
+
+        let dst = right.join("dirlink");
+        assert!(
+            !fs_err::symlink_metadata(&dst)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "destination must be a real directory, not a link"
+        );
+        assert!(
+            !dst.join("a.txt").is_dir(),
+            "a.txt must be a mirrored file, not a directory"
+        );
+        assert_eq!(
+            fs_err::read_to_string(dst.join("a.txt")).unwrap(),
+            "alpha"
+        );
+
+        fs_err::remove_dir_all(left.parent().unwrap()).ok();
+    }
+
+    /// With `preserve_links: false` a dangling link cannot transfer:
+    /// reporting an error beats silently writing an empty file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_preserve_links_false_dangling_link_fails() {
+        let (left, right) = link_policy_dirs("dangling");
+        std::os::unix::fs::symlink("nowhere.txt", left.join("dangling"))
+            .unwrap();
+
+        let left_fs = LocalFs::new("left");
+        let right_fs = LocalFs::new("right");
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "dangling".to_string(),
+            false,
+            "dangling".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            &left,
+            &right,
+            FsPair::Separate(&left_fs, &right_fs),
+            &CopyOptions {
+                preserve_links: false,
+                ..CopyOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(result.failed, 1, "the dangling link must fail");
+        assert!(
+            fs_err::symlink_metadata(right.join("dangling")).is_err(),
+            "a failed deref must not leave an empty destination file"
+        );
+
+        fs_err::remove_dir_all(left.parent().unwrap()).ok();
+    }
+
+    /// An absolute link target from a non-local source would dangle —
+    /// or worse, name a sensitive path — on the destination side, so it
+    /// is rejected and no link is created.
+    #[tokio::test]
+    async fn copy_non_local_absolute_link_target_is_rejected() {
+        let src =
+            mockfs_src_with_link("evil", Path::new("/outside/evil.txt")).await;
+        let base = env::temp_dir()
+            .join(format!("cocomo_xfer_links_abs_{}", process::id()));
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let dst_fs = LocalFs::new("dst");
+
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "evil".to_string(),
+            false,
+            "evil".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            &base,
+            FsPair::Separate(&src, &dst_fs),
+            &CopyOptions::default(),
+        )
+        .await;
+        assert_eq!(result.failed, 1, "the absolute target must be refused");
+        assert!(matches!(
+            result.errors[0].error,
+            FsError::InvalidArgument { .. }
+        ));
+        assert!(
+            fs_err::symlink_metadata(base.join("evil")).is_err(),
+            "no link may be created for a refused target"
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    /// A link target that lexically climbs above the destination root
+    /// from a non-local source is rejected as well.
+    #[tokio::test]
+    async fn copy_non_local_escaping_link_target_is_rejected() {
+        let src =
+            mockfs_src_with_link("escape", Path::new("../../escape.txt"))
+                .await;
+        let base = env::temp_dir()
+            .join(format!("cocomo_xfer_links_esc_{}", process::id()));
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let dst_fs = LocalFs::new("dst");
+
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "escape".to_string(),
+            false,
+            "escape".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            &base,
+            FsPair::Separate(&src, &dst_fs),
+            &CopyOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            result.failed, 1,
+            "the escaping target must be refused: {:?}",
+            result.errors
+        );
+        assert!(
+            fs_err::symlink_metadata(base.join("escape")).is_err(),
+            "no link may be created for a refused target"
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    /// A safe relative link from a non-local source still transfers as
+    /// a link when links are preserved.
+    #[tokio::test]
+    async fn copy_non_local_safe_relative_link_still_transfers_as_link() {
+        let src = MockFs::new("src")
+            .with_dir("/src")
+            .with_file("/src/same.txt", "identical");
+        let dir_id = src.resolve_path(Path::new("/src")).await.unwrap();
+        src.create_symlink(
+            DirId::new(*dir_id.get()),
+            OsStr::new("link"),
+            Path::new("same.txt"),
+        )
+        .await
+        .unwrap();
+        let base = env::temp_dir()
+            .join(format!("cocomo_xfer_links_safe_{}", process::id()));
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let dst_fs = LocalFs::new("dst");
+
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "link".to_string(),
+            false,
+            "link".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            &base,
+            FsPair::Separate(&src, &dst_fs),
+            &CopyOptions::default(),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "a safe relative target must transfer as a link: {:?}",
+            result.errors
+        );
+        assert!(
+            fs_err::symlink_metadata(base.join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "destination should be a symlink"
+        );
+        assert_eq!(
+            fs_err::read_link(base.join("link")).unwrap(),
+            PathBuf::from("same.txt")
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    /// Dereferencing a link chain that cycles back onto a visited node
+    /// terminates with an error instead of resolving forever.
+    #[tokio::test]
+    async fn copy_preserve_links_false_link_cycle_is_rejected() {
+        let src = MockFs::new("src").with_dir("/src");
+        let dir_id = src.resolve_path(Path::new("/src")).await.unwrap();
+        // MockFs resolves link targets verbatim, so the chain uses
+        // absolute in-tree paths.
+        src.create_symlink(
+            DirId::new(*dir_id.get()),
+            OsStr::new("a"),
+            Path::new("/src/b"),
+        )
+        .await
+        .unwrap();
+        src.create_symlink(
+            DirId::new(*dir_id.get()),
+            OsStr::new("b"),
+            Path::new("/src/a"),
+        )
+        .await
+        .unwrap();
+        let dst = MockFs::new("dst").with_dir("/dst");
+
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "a".to_string(),
+            false,
+            "a".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            Path::new("/dst"),
+            FsPair::Separate(&src, &dst),
+            &CopyOptions {
+                preserve_links: false,
+                ..CopyOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(result.failed, 1, "the cycle must terminate the walk");
+        assert!(matches!(
+            result.errors[0].error,
+            FsError::InvalidArgument { .. }
+        ));
+    }
+
+    #[test]
+    fn validate_symlink_target_accepts_contained_relative_targets() {
+        // A plain sibling target at the root.
+        validate_symlink_target("link", Path::new("same.txt")).unwrap();
+        // `.` and interior `..` that stay below the root.
+        validate_symlink_target("sub/link", Path::new("./next.txt")).unwrap();
+        validate_symlink_target("sub/deep/link", Path::new("../sibling.txt"))
+            .unwrap();
+    }
+
+    #[test]
+    fn validate_symlink_target_rejects_escaping_targets() {
+        // Absolute targets dangle or name sensitive paths on the
+        // destination side.
+        assert!(
+            validate_symlink_target("link", Path::new("/etc/passwd")).is_err()
+        );
+        // Lexical climbs above the destination root.
+        assert!(
+            validate_symlink_target("link", Path::new("../out.txt")).is_err()
+        );
+        assert!(
+            validate_symlink_target("sub/link", Path::new("../../out.txt"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn is_local_marks_provider_locality() {
+        assert!(LocalFs::new("local").is_local());
+        assert!(!MockFs::new("mock").is_local());
+        assert!(Provider::Local(LocalFs::new("wrapped")).is_local());
+    }
+
+    // -----------------------------------------------------------------------
     // Streaming transfer tests
     // -----------------------------------------------------------------------
 
@@ -2419,6 +2996,10 @@ mod tests {
 
         fn label(&self) -> &str {
             self.inner.label()
+        }
+
+        fn is_local(&self) -> bool {
+            self.inner.is_local()
         }
 
         async fn resolve_path(

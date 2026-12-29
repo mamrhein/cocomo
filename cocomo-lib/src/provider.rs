@@ -1044,6 +1044,15 @@ impl NodeFileSystem for Provider {
         }
     }
 
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Local(p) => p.is_local(),
+            Self::Ftp(p) => p.is_local(),
+            Self::Sftp(p) => p.is_local(),
+            Self::Zip(p) => p.is_local(),
+        }
+    }
+
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
         match self {
             Self::Local(p) => p.resolve_path(path).await,
