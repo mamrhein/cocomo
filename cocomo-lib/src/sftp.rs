@@ -1191,18 +1191,58 @@ impl SftpFs {
         path: &Path,
         range: Option<Range<u64>>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
-        // Read the file, optionally with range, then chunk it into a
-        // stream.
-        let data = self.read(path, range).await?;
+        // Validate the range before connecting, like `read` does.
+        if let Some(r) = &range
+            && r.start >= r.end
+        {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Read,
+                path: path.to_path_buf(),
+                message: format!(
+                    "invalid range: start ({}) must be less than end ({})",
+                    r.start, r.end
+                ),
+            });
+        }
 
-        // Split into 8KB chunks.
-        let chunk_size = 8 * 1024;
-        let chunks: Vec<Bytes> = data
-            .chunks(chunk_size)
-            .map(Bytes::copy_from_slice)
-            .collect();
+        let sftp_path = self.to_sftp_path(path)?;
+        let conn = self.connect().await?;
+        let session = Self::session(&conn)?;
+        let mut file = session.open(&sftp_path).await.map_err(|e| {
+            sftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+        })?;
+        // The SFTP file handle keeps the session alive by itself, so the
+        // connection guard goes back immediately: holding it for the
+        // lifetime of the stream would block every other operation on this
+        // provider until the consumer finished with the file.
+        drop(conn);
 
-        Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+        // Seek to the range start and cap the total at the range length;
+        // an unbounded read streams to EOF instead.
+        let limit = match range {
+            Some(r) => {
+                file.seek(std::io::SeekFrom::Start(r.start)).await.map_err(
+                    |e| {
+                        io_error_to_fs(
+                            e,
+                            FsOperation::Read,
+                            path.to_path_buf(),
+                        )
+                    },
+                )?;
+                r.end - r.start
+            }
+            None => u64::MAX,
+        };
+
+        // Stream the handle in fixed-size chunks, reading only as the
+        // consumer asks: the whole file is never held in memory.
+        let path_buf = path.to_path_buf();
+        Ok(Box::pin(crate::stream::read_to_stream(
+            file,
+            limit,
+            move |e| io_error_to_fs(e, FsOperation::Read, path_buf.clone()),
+        )))
     }
 
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
@@ -1865,6 +1905,19 @@ mod tests {
         }
     }
 
+    /// Config pointing at a port that refuses connections immediately, so
+    /// tests reach the failure path without a live server.
+    fn unreachable_config() -> SftpConfig {
+        SftpConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            username: "user".into(),
+            password: Some("pass".into()),
+            key_file: None,
+            root_path: None,
+        }
+    }
+
     #[test]
     fn sftp_config_smoke() {
         let config = make_config();
@@ -1974,6 +2027,62 @@ mod tests {
             Err(_) => {}
             Ok(_) => panic!("expected connection error"),
         }
+    }
+
+    /// Take the error out of a result whose `Ok` value isn't `Debug`.
+    fn err_of<T>(result: Result<T>, msg: &str) -> FsError {
+        match result {
+            Err(e) => e,
+            Ok(_) => panic!("{msg}"),
+        }
+    }
+
+    #[test]
+    fn sftpfs_read_stream_rejects_invalid_range_without_connecting() {
+        // Streaming validates the range like `read` does, before a
+        // connection is even attempted: an invalid range is a caller
+        // error, not an I/O failure.
+        let fs = SftpFs::new("test", unreachable_config());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let streamed = err_of(
+            rt.block_on(fs.read_stream(Path::new("/test.txt"), Some(5..5))),
+            "inverted range must be rejected",
+        );
+        let read = err_of(
+            rt.block_on(fs.read(Path::new("/test.txt"), Some(5..5))),
+            "inverted range must be rejected",
+        );
+        match (streamed, read) {
+            (
+                FsError::InvalidArgument {
+                    operation: op_stream,
+                    path: path_stream,
+                    message: msg_stream,
+                },
+                FsError::InvalidArgument {
+                    operation: op_read,
+                    path: path_read,
+                    message: msg_read,
+                },
+            ) => {
+                assert!(matches!(op_stream, FsOperation::Read));
+                assert_eq!(op_stream, op_read);
+                assert_eq!(path_stream, path_read);
+                assert_eq!(msg_stream, msg_read);
+            }
+            _ => panic!("expected InvalidArgument from both reads"),
+        }
+    }
+
+    #[test]
+    fn sftpfs_read_stream_reports_connection_error() {
+        // A connection failure surfaces from the call itself, before any
+        // stream exists to carry it.
+        let fs = SftpFs::new("test", unreachable_config());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(fs.read_stream(Path::new("/test.txt"), None));
+        assert!(matches!(result, Err(FsError::Io { .. })));
     }
 
     #[test]

@@ -47,11 +47,6 @@ use crate::{
     provider::ProviderKey,
 };
 
-/// Chunk size used when streaming file content to consumers: large enough to
-/// keep per-chunk overhead low, small enough that no single chunk may be
-/// allocated from untrusted, attacker-controlled size declarations.
-const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-
 /// A file handle backed by a local `tokio::fs::File`.
 pub struct LocalFile {
     inner: tokio::fs::File,
@@ -771,57 +766,13 @@ impl LocalFs {
         // Read the (possibly bounded) region in fixed-size chunks: the
         // remaining length caps the stream even if the file grows while
         // streaming, and nothing beyond it is ever read.
-        let stream = futures::stream::unfold(
-            (file, len),
-            move |(mut file, mut remaining)| {
-                let path = path_owned.clone();
-                async move {
-                    if remaining == 0 {
-                        return None;
-                    }
-                    let want =
-                        std::cmp::min(remaining as usize, STREAM_CHUNK_SIZE);
-                    let mut buf = vec![0u8; want];
-                    let mut filled = 0usize;
-                    loop {
-                        match tokio::io::AsyncReadExt::read(
-                            &mut file,
-                            &mut buf[filled..],
-                        )
-                        .await
-                        {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                filled += n;
-                                if filled == want {
-                                    break;
-                                }
-                            }
-                            Err(e)
-                                if e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(e) => {
-                                return Some((
-                                    Err(wrap(
-                                        e,
-                                        crate::error::FsOperation::Read,
-                                        path,
-                                    )),
-                                    (file, 0),
-                                ));
-                            }
-                        }
-                    }
-                    if filled == 0 {
-                        // Premature EOF: end the stream.
-                        return None;
-                    }
-                    buf.truncate(filled);
-                    remaining -= filled as u64;
-                    Some((Ok(Bytes::from(buf)), (file, remaining)))
-                }
+        Ok(Box::pin(crate::stream::read_to_stream(
+            file,
+            len,
+            move |e| {
+                wrap(e, crate::error::FsOperation::Read, path_owned.clone())
             },
-        );
-        Ok(Box::pin(stream))
+        )))
     }
 
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {

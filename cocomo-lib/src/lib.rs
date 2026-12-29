@@ -56,6 +56,8 @@
 //! - [`secrets`] — Password-safe credential lookup and interactive entry.
 //! - [`session`] — Session management for workspaces.
 //! - [`snapshot`] — Point-in-time snapshots of directory trees.
+//! - `stream` — Lazy, bounded async-read-to-stream helper shared by the
+//!   providers.
 //! - [`url`] — Credential-free remote-filesystem URL parsing.
 //! - [`workspace`] — Window workspace persistence (`workspace.json`), shared
 //!   by the frontends.
@@ -91,6 +93,7 @@ pub mod secrets;
 pub mod session;
 pub mod sftp;
 pub mod snapshot;
+mod stream;
 pub mod sync;
 pub mod text;
 pub mod transfer;
