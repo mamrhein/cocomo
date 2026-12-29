@@ -39,6 +39,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::Node,
+    scan::ScanWarning,
 };
 
 // ---------------------------------------------------------------------------
@@ -162,6 +163,15 @@ pub trait NodeFileSystem: Send + Sync {
 
     /// Return a human-readable label for this provider instance.
     fn label(&self) -> &str;
+
+    /// Return non-fatal warnings collected while preparing this filesystem,
+    /// such as archive entries rejected while opening the provider.
+    ///
+    /// Providers without such diagnostics use the default implementation and
+    /// return an empty vector.
+    fn scan_warnings(&self) -> Vec<ScanWarning> {
+        Vec::new()
+    }
 
     // ── Resolution (path -> node, the entry point) ──
 

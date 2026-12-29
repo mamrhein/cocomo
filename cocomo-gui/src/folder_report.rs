@@ -921,6 +921,7 @@ mod tests {
             entries,
             counts: Default::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

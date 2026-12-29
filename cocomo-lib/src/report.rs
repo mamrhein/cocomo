@@ -167,6 +167,7 @@ fn limit_comparison_depth(
             entries: Vec::new(),
             counts: HashMap::new(),
             errors: comparison.errors.clone(),
+            warnings: comparison.warnings.clone(),
         };
     }
     let entries: Vec<DirEntry> = comparison
@@ -194,6 +195,7 @@ fn limit_comparison_depth(
         entries,
         counts,
         errors: comparison.errors.clone(),
+        warnings: comparison.warnings.clone(),
     }
 }
 
@@ -570,6 +572,7 @@ mod tests {
             entries,
             counts: Default::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

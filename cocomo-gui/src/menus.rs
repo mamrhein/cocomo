@@ -3333,6 +3333,7 @@ mod tests {
             ],
             counts: Default::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         };
         set_comparison(cx, manager, comparison);
     }
@@ -3443,6 +3444,7 @@ mod tests {
             }],
             counts: Default::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         };
         set_comparison(cx, &manager, comparison);
         // A known viewport makes the cap deterministic; the resize

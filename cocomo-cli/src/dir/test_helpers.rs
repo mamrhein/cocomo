@@ -111,6 +111,7 @@ pub(super) fn make_test_comparison() -> DirComparison {
         ],
         counts,
         errors: vec![],
+        warnings: Vec::new(),
     }
 }
 
@@ -247,6 +248,7 @@ pub(super) fn make_nested_comparison() -> DirComparison {
         ],
         counts: HashMap::new(),
         errors: vec![],
+        warnings: Vec::new(),
     };
 
     let same = EntryInfo {
@@ -283,6 +285,7 @@ pub(super) fn make_nested_comparison() -> DirComparison {
         ],
         counts: HashMap::new(),
         errors: vec![],
+        warnings: Vec::new(),
     }
 }
 
@@ -346,11 +349,13 @@ pub(super) fn make_nested_comparison_with_hidden() -> DirComparison {
         }],
         counts: HashMap::new(),
         errors: vec![],
+        warnings: Vec::new(),
     };
     let visible_sub = DirComparison {
         entries: vec![],
         counts: HashMap::new(),
         errors: vec![],
+        warnings: Vec::new(),
     };
 
     DirComparison {
@@ -411,5 +416,6 @@ pub(super) fn make_nested_comparison_with_hidden() -> DirComparison {
         ],
         counts: HashMap::new(),
         errors: vec![],
+        warnings: Vec::new(),
     }
 }

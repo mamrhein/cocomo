@@ -154,6 +154,9 @@ pub struct SyncResult {
     pub skipped_newer: usize,
     /// Errors encountered during comparison or planning.
     pub errors: Vec<crate::FsError>,
+    /// Non-fatal scan warnings from the compared providers, kept separate
+    /// from [`Self::errors`] so warnings do not change failure or exit codes.
+    pub warnings: Vec<crate::scan::ScanWarning>,
 }
 
 /// A name that denotes a file on one side of the comparison and a
@@ -270,6 +273,7 @@ where
         skipped_newer,
         // Surface non-fatal scan errors instead of dropping them.
         errors: comparison.errors,
+        warnings: comparison.warnings,
     })
 }
 
@@ -874,7 +878,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{FsError, FsOperation, LocalFs, MockFs, fs::NodeFileSystem};
+    use crate::{
+        FsError, FsOperation, LocalFs, MockFs, Provider, ZipFs,
+        fs::NodeFileSystem,
+    };
 
     /// Read a file's content from a `MockFs` tree.
     async fn mock_content(fs: &MockFs, path: &str) -> Vec<u8> {
@@ -2119,5 +2126,63 @@ mod tests {
         );
 
         fs_err::remove_dir_all(&base).ok();
+    }
+
+    fn traversal_zip(dir: &Path) -> PathBuf {
+        use std::io::Write as _;
+
+        let path = dir.join("evil.zip");
+        let mut writer =
+            ::zip::ZipWriter::new(fs_err::File::create(&path).unwrap());
+        let opts = ::zip::write::SimpleFileOptions::default();
+        for name in [
+            "../evil.txt",
+            "a/../../evil2.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(b"escape").unwrap();
+        }
+        writer.start_file("good.txt", opts).unwrap();
+        writer.write_all(b"ok").unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn sync_surfaces_rejected_zip_entries_as_warnings() {
+        let dir = TempDir::new().unwrap();
+        let provider =
+            Provider::Zip(ZipFs::open(traversal_zip(dir.path())).unwrap());
+        let rules = SyncRules {
+            dry_run: true,
+            ..SyncRules::default()
+        };
+
+        let result = sync_directories(
+            &provider,
+            Path::new("/"),
+            Path::new("/"),
+            &rules,
+        )
+        .await
+        .unwrap();
+
+        let entries: Vec<&str> = result
+            .warnings
+            .iter()
+            .map(|warning| warning.entry.as_str())
+            .collect();
+        assert_eq!(entries.len(), 4);
+        for name in [
+            "../evil.txt",
+            "a/../../evil2.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+        ] {
+            assert!(entries.contains(&name), "missing warning for {name:?}");
+        }
+        assert!(result.errors.is_empty());
     }
 }

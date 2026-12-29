@@ -1893,6 +1893,7 @@ mod tests {
                 entries: vec![entry.clone()],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
@@ -2109,6 +2110,7 @@ mod tests {
             )],
             counts: Default::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         };
         let mut a1 = entry(
             "a1",
@@ -2129,6 +2131,7 @@ mod tests {
             ],
             counts: Default::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         };
         let mut a = entry(
             "a",
@@ -2154,6 +2157,7 @@ mod tests {
                 entries: vec![a, b],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
@@ -2198,6 +2202,7 @@ mod tests {
                 )],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });

@@ -148,7 +148,7 @@ pub use resolver::{
     resolve_endpoint_pair, resolve_provider,
 };
 pub use scan::{
-    ScanConfig, ScanEntry, ScanResult, resolve_final_target,
+    ScanConfig, ScanEntry, ScanResult, ScanWarning, resolve_final_target,
     scan_directory_node,
 };
 pub use secrets::{NullPrompter, Prompter, Secrets, TtyPrompter};

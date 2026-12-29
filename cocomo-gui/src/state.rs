@@ -3738,6 +3738,7 @@ mod tests {
             entries,
             counts: HashMap::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

@@ -34,7 +34,10 @@ use crate::{
     error::FsError,
     hash::{ContentCache, ContentId, hash_and_cache_node},
     identity::{FileId, NodeId},
-    scan::{ScanConfig, ScanEntry, resolve_final_target, scan_directory_node},
+    scan::{
+        ScanConfig, ScanEntry, ScanWarning, resolve_final_target,
+        scan_directory_node,
+    },
 };
 
 bitflags! {
@@ -315,6 +318,9 @@ pub struct DirComparison {
     pub counts: HashMap<DirEntryStatus, usize>,
     /// Errors encountered during comparison.
     pub errors: Vec<crate::FsError>,
+    /// Non-fatal warnings reported by the providers during the scan, with
+    /// duplicates across the two sides removed.
+    pub warnings: Vec<ScanWarning>,
 }
 
 impl DirComparison {
@@ -518,6 +524,23 @@ where
     // Surface non-fatal scan errors instead of dropping them.
     comparison.errors.extend(left_result.errors);
     comparison.errors.extend(right_result.errors);
+
+    // Collect provider warnings from both sides, deduplicating by
+    // `(provider, entry)` so scanning the same archive on both sides reports
+    // each rejected entry once.
+    for warning in left_result
+        .warnings
+        .into_iter()
+        .chain(right_result.warnings)
+    {
+        let duplicate = comparison.warnings.iter().any(|existing| {
+            existing.provider == warning.provider
+                && existing.entry == warning.entry
+        });
+        if !duplicate {
+            comparison.warnings.push(warning);
+        }
+    }
 
     Ok(comparison)
 }
@@ -1274,11 +1297,14 @@ mod tests {
     use std::{env, path::Path};
 
     use chrono::{TimeZone, Utc};
+    use tempfile::tempdir;
 
     use super::*;
     #[cfg(unix)]
     use crate::scan::MAX_SYMLINK_HOPS;
-    use crate::{FsError, FsOperation, local::LocalFs, mockfs::MockFs};
+    use crate::{
+        FsError, FsOperation, Provider, ZipFs, local::LocalFs, mockfs::MockFs,
+    };
 
     #[test]
     fn summary_bucket_classifies_pure_orphans_and_aggregates() {
@@ -1325,6 +1351,7 @@ mod tests {
             entries: vec![],
             counts,
             errors: vec![],
+            warnings: Vec::new(),
         };
         assert_eq!(comparison.same_count(), 3);
         assert_eq!(comparison.different_count(), 2);
@@ -1463,6 +1490,7 @@ mod tests {
             }],
             counts: HashMap::from([(DirEntryStatus::LeftOrphan, 1)]),
             errors: Vec::new(),
+            warnings: Vec::new(),
         };
         let mut comparison = DirComparison {
             entries: vec![
@@ -1493,6 +1521,7 @@ mod tests {
                 (DirEntryStatus::LeftOrphan, 1),
             ]),
             errors: Vec::new(),
+            warnings: Vec::new(),
         };
 
         comparison.swap_sides();
@@ -3055,5 +3084,65 @@ mod tests {
 
         assert!(matches!(result, Err(FsError::Cancelled)));
         fs_err::remove_dir_all(left.parent().unwrap()).ok();
+    }
+
+    fn traversal_zip(dir: &Path) -> std::path::PathBuf {
+        use std::io::Write as _;
+
+        let path = dir.join("evil.zip");
+        let mut writer =
+            ::zip::ZipWriter::new(fs_err::File::create(&path).unwrap());
+        let opts = ::zip::write::SimpleFileOptions::default();
+        for name in [
+            "../evil.txt",
+            "a/../../evil2.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(b"escape").unwrap();
+        }
+        writer.start_file("good.txt", opts).unwrap();
+        writer.write_all(b"ok").unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn comparison_surfaces_and_deduplicates_zip_warnings() {
+        let dir = tempdir().unwrap();
+        let provider =
+            Provider::Zip(ZipFs::open(traversal_zip(dir.path())).unwrap());
+
+        let result = compare_directories_node(
+            &provider,
+            Path::new("/"),
+            Path::new("/"),
+            &CompareConfig::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Both sides scan the same archive, so each rejected entry is
+        // reported once rather than twice.
+        let entries: Vec<&str> = result
+            .warnings
+            .iter()
+            .map(|warning| warning.entry.as_str())
+            .collect();
+        assert_eq!(entries.len(), 4);
+        for name in [
+            "../evil.txt",
+            "a/../../evil2.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+        ] {
+            assert!(entries.contains(&name), "missing warning for {name:?}");
+        }
+        for warning in &result.warnings {
+            assert_eq!(warning.provider, provider.label());
+        }
     }
 }
