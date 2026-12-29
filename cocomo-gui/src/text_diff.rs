@@ -44,9 +44,9 @@ use gpui::{
     MouseUpEvent, PathBuilder, Pixels, Render, SharedString, Style,
     Subscription, WeakEntity, Window, actions,
     assets::IconName,
-    base::Disableable as _,
+    base::{Disableable as _, ElementExt as _},
     component::{
-        ActiveTheme, Sizable as _, Theme, WindowExt as _,
+        ActiveTheme, FocusableExt as _, Sizable as _, Theme, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -5670,22 +5670,124 @@ pub(crate) fn open_report_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let text = session.read(cx).report_text();
+    // One read pass collects the owned snapshot; the session borrow
+    // must not cross into the dialog closure, which re-runs on every
+    // layer rebuild.
+    let report = session.read(cx).report_snapshot();
     // Suggest the left file's directory as the save location.
     let dir = std::path::PathBuf::from(session.read(cx).left_path())
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
-    let preview = text.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    let text = crate::text_report::report_file_text(&report);
+    // The table state lives outside the dialog closure: the builder
+    // re-runs on every layer rebuild, and the delegate owns the rows.
+    let rem = window.rem_size();
+    // The dialog is as wide as the columns need, capped at 95% of the
+    // window so it never covers the whole surface.
+    let mono = cx.theme().mono_font_family.clone();
+    let desired = crate::text_report::desired_width(
+        &report.sections,
+        rem,
+        &mut |text| {
+            crate::folder_table::measure_cell_text(text, window, rem, &mono)
+        },
+    );
+    let width = desired.min(window.viewport_size().width * 0.95);
+    // Prime the columns from the dialog's content so the first frame
+    // already shows the final layout; the prepaint hook corrects them
+    // if its rendered metrics differ.
+    let mut delegate = crate::text_report::TextReportTableDelegate::new(
+        report.sections.clone(),
+        rem,
+    );
+    delegate.prime_for_dialog(window, &mono);
+    let table_state = cx.new(|cx| {
+        gpui::component::table::TableState::new(delegate, window, cx)
+            .row_selectable(false)
+            .col_selectable(false)
+            .cell_selectable(false)
+            .sortable(false)
+            .col_resizable(false)
+            .col_movable(false)
+            .loop_selection(false)
+    });
+    let fill_table = table_state.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let theme = cx.theme();
         dialog
             .title("Session report")
+            .w(width)
             .child(
-                div()
-                    .id(ElementId::Name("report-preview".into()))
-                    .max_h(rems(24.))
-                    .overflow_y_scroll()
-                    .child(preview.clone()),
+                v_flex()
+                    .w_full()
+                    .h(rems(24.))
+                    .child(crate::text_report::render_file_bar_header(
+                        &report.left,
+                        &report.right,
+                        cx,
+                    ))
+                    .child(crate::text_report::render_summary_grid(
+                        &report, cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .relative()
+                            // Table data reads best in the theme's
+                            // monospace font, as in the compare view.
+                            .font_family(theme.mono_font_family.clone())
+                            // The compare view sets `text_sm` on its
+                            // root and metrics the table rows for that
+                            // size; the dialog has no such ancestor, so
+                            // the wrapper carries it.
+                            .text_sm()
+                            .on_prepaint({
+                                let fill_table = fill_table.clone();
+                                let repaint_table = fill_table.clone();
+                                move |bounds, window, cx| {
+                                    let _ = bounds;
+                                    let changed =
+                                        fill_table.update(cx, |table, cx| {
+                                            let changed = table
+                                                .delegate_mut()
+                                                .ensure_content_widths(window);
+                                            if changed {
+                                                table.refresh(cx);
+                                            }
+                                            changed
+                                        });
+                                    if changed {
+                                        // A notify during prepaint
+                                        // cannot schedule a frame, so
+                                        // repaint through the next one.
+                                        window.on_next_frame(move |_, cx| {
+                                            repaint_table.update(
+                                                cx,
+                                                |_, cx| {
+                                                    cx.notify();
+                                                },
+                                            );
+                                        });
+                                    }
+                                }
+                            })
+                            .child(
+                                gpui::component::table::DataTable::new(
+                                    &table_state,
+                                )
+                                .with_size(crate::folder_table::row_height(
+                                    window.rem_size(),
+                                ))
+                                .stripe(true)
+                                .bordered(false)
+                                .focus_ring(false),
+                            ),
+                    )
+                    .child(crate::text_report::render_status_strip(
+                        &report, cx,
+                    )),
             )
             .footer(
                 h_flex()
@@ -6359,9 +6461,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn report_snapshot_captures_a_populated_report(
-        cx: &mut TestAppContext,
-    ) {
+    fn report_snapshot_captures_a_populated_report(cx: &mut TestAppContext) {
         let session = cx.new(|cx| {
             TextDiffSession::for_test("a\nb\nc\nd\n", "a\nX\nY\nd\n", cx)
         });
@@ -6376,10 +6476,7 @@ mod tests {
             assert_eq!(snapshot.stats.right_lines, 4);
             assert_eq!(snapshot.stats.sections, 1);
             assert_eq!(snapshot.stats.changes, 2);
-            assert_eq!(
-                snapshot.load_label.as_deref(),
-                Some("Loaded in 1 ms")
-            );
+            assert_eq!(snapshot.load_label.as_deref(), Some("Loaded in 1 ms"));
             assert_eq!(snapshot.alignment_label, "—:—");
             assert_eq!(snapshot.sections.len(), 1);
             let section = snapshot.sections[0];
@@ -6397,8 +6494,7 @@ mod tests {
 
     #[gpui::test]
     fn report_snapshot_handles_an_empty_report(cx: &mut TestAppContext) {
-        let session =
-            cx.new(|cx| TextDiffSession::for_test("", "", cx));
+        let session = cx.new(|cx| TextDiffSession::for_test("", "", cx));
 
         cx.update(|cx| {
             let snapshot = session.read(cx).report_snapshot();
@@ -6408,7 +6504,9 @@ mod tests {
             assert!(snapshot.sections.is_empty());
             let text = session.read(cx).report_text();
             assert!(text.contains("No difference sections."));
-            assert!(text.contains("Sections: 0 · Changes: 0 · Loaded in 1 ms"));
+            assert!(
+                text.contains("Sections: 0 · Changes: 0 · Loaded in 1 ms")
+            );
         });
     }
 
@@ -6426,9 +6524,7 @@ mod tests {
             assert_eq!(section.left, LineRange::new(Some(2), Some(2)));
             assert_eq!(section.right, LineRange::new(None, None));
             let text = session.read(cx).report_text();
-            assert!(
-                text.contains("  #1 Delete left 2-2 right —-—")
-            );
+            assert!(text.contains("  #1 Delete left 2-2 right —-—"));
         });
     }
 
@@ -6446,10 +6542,7 @@ mod tests {
             let snapshot = session.read(cx).report_snapshot();
             assert_eq!(snapshot.sections.len(), 1);
             assert!(snapshot.sections[0].minor);
-            assert_eq!(
-                snapshot.sections[0].kind_label(),
-                "Change"
-            );
+            assert_eq!(snapshot.sections[0].kind_label(), "Change");
             let text = session.read(cx).report_text();
             assert!(text.contains("#1 Change (minor)"));
         });
@@ -7235,5 +7328,374 @@ mod tests {
         session.update(cx, |s, cx| s.step_difference_files(1, cx));
         session.update(cx, |s, cx| s.step_difference_files(-1, cx));
         assert_eq!(session.read(cx).info_stats().changes, 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Report dialog UI tests
+    // ------------------------------------------------------------------
+
+    /// Minimal root view for the report dialog's window: the dialog
+    /// paints over whatever root the window holds.
+    struct ReportRoot;
+
+    impl Render for ReportRoot {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// Install the globals the report dialog needs, open one window of
+    /// the given size over `session`, and return the window together
+    /// with the tokio runtime the save flow requires. The caller keeps
+    /// the runtime alive for the test's duration.
+    fn report_window(
+        cx: &mut TestAppContext,
+        left: &str,
+        right: &str,
+        width: f32,
+        height: f32,
+    ) -> (
+        gpui::AnyWindowHandle,
+        Entity<TextDiffSession>,
+        tokio::runtime::Runtime,
+    ) {
+        use gpui::{Bounds, WindowBounds, WindowOptions, point, size};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        crate::runtime::set_handle();
+        cx.update(|cx| {
+            gpui::init(cx);
+            cx.set_global(crate::options::AppOptions::default());
+            cx.set_global(crate::log::LogBuffer::default());
+        });
+        // The save flow wakes the gpui executor from a tokio worker.
+        cx.executor().allow_parking();
+        let session = cx.new(|cx| TextDiffSession::for_test(left, right, cx));
+        let window = cx.update(|cx| {
+            gpui::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(width), px(height)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| ReportRoot),
+            )
+            .expect("failed to open the test window")
+            .0
+        });
+        (window, session, rt)
+    }
+
+    /// Render one frame and open the report dialog over `session`.
+    fn show_report_dialog(
+        cx: &mut TestAppContext,
+        window: gpui::AnyWindowHandle,
+        session: &Entity<TextDiffSession>,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            open_report_dialog(session.clone(), window, cx);
+        })
+        .expect("window is gone");
+    }
+
+    /// Whether the test window holds an open, non-closing dialog.
+    fn report_dialog_is_open(
+        cx: &mut TestAppContext,
+        window: gpui::AnyWindowHandle,
+    ) -> bool {
+        cx.update_window(window, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap_or(false)
+    }
+
+    /// Render a frame and return the text the window painted in order.
+    fn report_painted_texts(
+        cx: &mut TestAppContext,
+        window: gpui::AnyWindowHandle,
+    ) -> Vec<String> {
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            gpui::base::test_support::texts(window)
+                .into_iter()
+                .map(|text| text.text().to_string())
+                .collect()
+        })
+        .expect("window is gone")
+    }
+
+    /// The report dialog mirrors the view: both file bars, the summary
+    /// metrics, the section rows, and the status strip reach the screen.
+    #[gpui::test]
+    fn report_dialog_renders_bars_summary_and_sections(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, session, _rt) =
+            report_window(cx, "a\nb\nc\nd\n", "a\nX\nY\nd\n", 1200., 800.);
+        show_report_dialog(cx, window, &session);
+        assert!(
+            report_dialog_is_open(cx, window),
+            "the report dialog must open"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            for side in ["report-path-left", "report-path-right"] {
+                let half = window.try_find(side).unwrap_or_else(|| {
+                    panic!("the report dialog must render {side:?}")
+                });
+                assert!(half.visible(), "{side:?} must be visible");
+            }
+            let row = window
+                .try_find("text-report-row-1")
+                .expect("the report dialog must render section row 1");
+            assert_eq!(row.role(), Some(gpui::Role::Row));
+            let label = row.label().expect("the section row has a label");
+            assert!(
+                label.contains("1, Change")
+                    && label.matches("2-3").count() >= 2,
+                "the section row label must name the number, kind, and \
+                 ranges: {label:?}"
+            );
+        })
+        .expect("window is gone");
+
+        let texts = report_painted_texts(cx, window);
+        for expected in [
+            "/left.txt",
+            "/right.txt",
+            "— · — · Unix",
+            "Left lines",
+            "Right lines",
+            "Sections",
+            "Changes",
+            "Insertions",
+            "Deletions",
+            "Loaded in 1 ms",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "the report dialog must paint {expected:?}; painted: \
+                 {texts:?}"
+            );
+        }
+        // Summary values: four lines on each side, one section, two
+        // changes, and no insertions or deletions.
+        for (value, min_count) in [("4", 2), ("1", 1), ("2", 1), ("0", 2)] {
+            let count =
+                texts.iter().filter(|text| text.as_str() == value).count();
+            assert!(
+                count >= min_count,
+                "the summary grid must paint {value:?} at least {min_count} \
+                 times; painted: {texts:?}"
+            );
+        }
+    }
+
+    /// A section whose rows are all minor carries the `(minor)` marker
+    /// in the sections table.
+    #[gpui::test]
+    fn report_dialog_marks_minor_sections(cx: &mut TestAppContext) {
+        let (window, session, _rt) =
+            report_window(cx, "// a\n", "// b\n", 1200., 800.);
+        session.update(cx, |s, cx| {
+            s.compare_settings.grammar = Some(Grammar::rust());
+            s.recompare(cx);
+        });
+        show_report_dialog(cx, window, &session);
+
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            let row = window
+                .try_find("text-report-row-1")
+                .expect("the report dialog must render section row 1");
+            let label = row.label().expect("the section row has a label");
+            assert!(
+                label.contains("Change (minor)"),
+                "the minor marker must appear in the row label: {label:?}"
+            );
+        })
+        .expect("window is gone");
+    }
+
+    /// An equal comparison shows the empty state instead of a blank
+    /// sections table.
+    #[gpui::test]
+    fn report_dialog_renders_an_empty_state(cx: &mut TestAppContext) {
+        let (window, session, _rt) = report_window(cx, "", "", 1200., 800.);
+        show_report_dialog(cx, window, &session);
+        let texts = report_painted_texts(cx, window);
+        for expected in [
+            "No difference sections",
+            "The compared files have no differences to report.",
+            "Sections",
+            "Changes",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "the empty report must paint {expected:?}; painted: {texts:?}"
+            );
+        }
+    }
+
+    /// Cancel closes the dialog without prompting for a file.
+    #[gpui::test]
+    fn report_dialog_cancel_closes_the_dialog(cx: &mut TestAppContext) {
+        let (window, session, _rt) =
+            report_window(cx, "a\n", "b\n", 1200., 800.);
+        show_report_dialog(cx, window, &session);
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            assert!(window.try_find("report_cancel").is_some());
+            assert!(window.try_find("report_save").is_some());
+            window.click("report_cancel", cx);
+        })
+        .expect("window is gone");
+        assert!(
+            !report_dialog_is_open(cx, window),
+            "Cancel must close the report dialog"
+        );
+        assert!(
+            !cx.did_prompt_for_new_path(),
+            "Cancel must not prompt for a save path"
+        );
+    }
+
+    /// Save to file… closes the dialog, prompts for a path, and writes
+    /// the structured report text to the chosen file.
+    #[gpui::test]
+    fn report_dialog_save_writes_the_report_file(cx: &mut TestAppContext) {
+        let (window, session, _rt) =
+            report_window(cx, "a\nb\nc\nd\n", "a\nX\nY\nd\n", 1200., 800.);
+        show_report_dialog(cx, window, &session);
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            window.click("report_save", cx);
+        })
+        .expect("window is gone");
+        assert!(
+            !report_dialog_is_open(cx, window),
+            "Save must close the report dialog"
+        );
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "Save must prompt for the destination path"
+        );
+
+        let dir = std::env::temp_dir()
+            .join(format!("cocomo-text-report-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("report.txt");
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !target.exists() && std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let written = std::fs::read_to_string(&target)
+            .expect("Save must write the report file");
+        let expected = cx.update(|cx| session.read(cx).report_text());
+        assert_eq!(written, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dialog widens to fit its columns, but the 95% window cap
+    /// keeps it off the window's edges.
+    #[gpui::test]
+    fn report_dialog_width_stays_within_the_window_cap(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, session, _rt) =
+            report_window(cx, "a\nb\n", "a\nX\n", 400., 800.);
+        show_report_dialog(cx, window, &session);
+        assert!(
+            report_dialog_is_open(cx, window),
+            "the report dialog must open"
+        );
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            let vp = window.viewport_size();
+            let surface = window
+                .try_find("surface")
+                .expect("the report dialog must render its surface");
+            let width = surface.bounds().size.width;
+            assert!(
+                width <= vp.width * 0.95 + px(1.),
+                "the dialog surface {width:?} must stay within 95% of the \
+                 {}-wide window",
+                vp.width
+            );
+            assert!(
+                width > vp.width * 0.8,
+                "the dialog surface {width:?} must still widen for its \
+                 columns"
+            );
+        })
+        .expect("window is gone");
+    }
+
+    /// The sections table's row text must stay inside its row.
+    #[gpui::test]
+    fn report_dialog_row_text_stays_inside_its_row(cx: &mut TestAppContext) {
+        let (window, session, _rt) =
+            report_window(cx, "a\nb\nc\nd\n", "a\nX\nY\nd\n", 1200., 800.);
+        show_report_dialog(cx, window, &session);
+        cx.update_window(window, |_, window, cx| {
+            use gpui::test::TestWindowExt as _;
+            window.render_frame(cx);
+            let vp = window.viewport_size();
+            window.resize(gpui::size(vp.width + px(64.), vp.height + px(64.)));
+            window.render_frame(cx);
+            let texts = gpui::base::test_support::texts(window);
+            let row = window
+                .try_find("text-report-row-1")
+                .expect("the report dialog must render section row 1");
+            let rb = row.bounds();
+            let owned: Vec<_> = texts
+                .iter()
+                .filter(|t| {
+                    let mid =
+                        t.bounds().origin.y + t.bounds().size.height / 2.;
+                    mid >= rb.origin.y && mid <= rb.origin.y + rb.size.height
+                })
+                .collect();
+            assert!(
+                owned.len() >= 4,
+                "the section row must carry its number, kind, and both \
+                 ranges; found {:?}",
+                owned.iter().map(|t| t.text()).collect::<Vec<_>>()
+            );
+            for t in owned {
+                let tb = t.bounds();
+                assert!(
+                    tb.origin.y >= rb.origin.y
+                        && tb.origin.y + tb.size.height
+                            <= rb.origin.y + rb.size.height,
+                    "the row text {:?} must stay inside the row {rb:?}",
+                    t.text()
+                );
+            }
+        })
+        .expect("window is gone");
     }
 }
