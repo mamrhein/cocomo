@@ -170,7 +170,12 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    use cocomo_lib::{
+        NullPrompter, PlainProfile, ProviderType, profile::MASTER_KEY_ENV,
+    };
+
     use super::*;
+    use crate::profiles::ProfileManager;
 
     #[test]
     fn no_paths_is_a_parse_error() {
@@ -289,5 +294,108 @@ mod tests {
             err.to_string().contains("not yet implemented"),
             "error should explain that files are unsupported: {err}"
         );
+    }
+
+    /// An FTP profile for `host`, satisfying the transport policy.
+    fn ftp_profile(id: &str, host: &str) -> PlainProfile {
+        let mut profile = PlainProfile::new(id, ProviderType::Ftp);
+        profile.set_setting("host".into(), host.into());
+        profile.set_setting("port".into(), "21".into());
+        profile.set_setting("username".into(), "user".into());
+        profile.set_setting("tls".into(), "true".into());
+        profile.secrets.set("password".into(), "pass".into());
+        profile
+    }
+
+    #[test]
+    fn resolve_startup_side_records_the_picked_profile_per_side() {
+        // The seam the new-comparison prompt relies on (issue #177):
+        // each side authenticates with its own picked profile. The
+        // resolver never connects, so the URLs need no live server.
+        // The store is redirected into a temp dir (the lib's pattern:
+        // `HOME`/`XDG_CONFIG_HOME`/`APPDATA` plus a fixed
+        // `COCOMO_MASTER_KEY`), so the user's real store stays untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().display().to_string();
+        let config = dir.path().join("config").display().to_string();
+        let key_hex = "aa".repeat(32);
+        temp_env::with_vars(
+            [
+                (MASTER_KEY_ENV, Some(key_hex.as_str())),
+                ("HOME", Some(home.as_str())),
+                ("XDG_CONFIG_HOME", Some(config.as_str())),
+                ("APPDATA", Some(config.as_str())),
+            ],
+            || {
+                let manager = ProfileManager::open_default().unwrap();
+                manager
+                    .add(ftp_profile("alpha", "ftp-alpha.example.com"))
+                    .unwrap();
+                manager
+                    .add(ftp_profile("beta", "ftp-beta.example.com"))
+                    .unwrap();
+                // The remote resolution is fully synchronous, so a
+                // current-thread runtime inside the env-redirected
+                // closure suffices.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    // Each side carries its own explicit profile.
+                    let left = resolve_startup_side(
+                        "ftps://ftp-alpha.example.com/pub",
+                        Some("alpha"),
+                        &NullPrompter,
+                    )
+                    .await
+                    .unwrap();
+                    let right = resolve_startup_side(
+                        "ftps://ftp-beta.example.com/pub",
+                        Some("beta"),
+                        &NullPrompter,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(left.profile_id(), Some("alpha"));
+                    assert_eq!(right.profile_id(), Some("beta"));
+                    assert_eq!(
+                        left.to_provider_ref().profile.as_deref(),
+                        Some("alpha"),
+                        "the saved session must record the left profile"
+                    );
+                    assert_eq!(
+                        right.to_provider_ref().profile.as_deref(),
+                        Some("beta"),
+                        "the saved session must record the right profile"
+                    );
+                    // `Auto` (no explicit profile) keeps auto-matching:
+                    // the store's single profile for that host is used.
+                    let auto = resolve_startup_side(
+                        "ftps://ftp-alpha.example.com/pub",
+                        None,
+                        &NullPrompter,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(auto.profile_id(), Some("alpha"));
+                });
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_startup_side_ignores_the_profile_for_local_paths() {
+        // Local paths need no credentials: the picker choice is dropped
+        // without ever opening the profile store.
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = resolve_startup_side(
+            dir.path().to_str().unwrap(),
+            Some("alpha"),
+            &NullPrompter,
+        )
+        .await
+        .unwrap();
+        assert!(endpoint.is_local());
+        assert_eq!(endpoint.profile_id(), None);
     }
 }

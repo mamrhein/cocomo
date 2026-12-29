@@ -119,7 +119,9 @@ pub use hash::{
     ContentCache, ContentCacheConfig, ContentId, hash_and_cache_node,
     hash_bytes, hash_file_node,
 };
-pub use human::{format_date, format_size, sanitize_name};
+pub use human::{
+    ParseSizeError, format_date, format_size, parse_size, sanitize_name,
+};
 pub use identity::{DirId, FileId, FileSystemId, NodeId};
 pub use local::LocalFs;
 pub use merge::{MergeKind, MergeResult, MergeSection, merge_texts};
@@ -131,10 +133,11 @@ pub use patch::{
     generate_unified_diff_with_settings,
 };
 pub use profile::{
-    EncryptedSecrets, PlainProfile, PlainSecrets, Profile, ProfileError,
-    ProfileStore, ProviderType, SecretState, StoredProfile, compare_defaults,
-    copy_defaults, default_config_path, default_master_key,
-    default_store_path, set_compare_defaults, set_copy_defaults,
+    EncryptedSecrets, FieldKind, FieldSpec, KINDS, PlainProfile, PlainSecrets,
+    Profile, ProfileError, ProfileStore, ProviderType, SecretState,
+    StoredProfile, compare_defaults, copy_defaults, default_config_path,
+    default_master_key, default_store_path, fields_for, has_secret,
+    profile_summary, set_compare_defaults, set_copy_defaults,
 };
 pub use provider::{
     Credentials, Provider, ProviderError, ProviderKey, ProviderRegistry,
@@ -158,7 +161,7 @@ pub use session::{
 pub use sftp::{SftpConfig, SftpDirId, SftpFileId, SftpFs, SftpNodeId};
 pub use snapshot::{
     ProviderId, Snapshot, SnapshotEntry, SnapshotEntryStatus, SnapshotManager,
-    capture_snapshot_node, entry_matches_node,
+    capture_snapshot_node, default_snapshot_dir, entry_matches_node,
 };
 pub use sync::{
     NameConflict, SyncOperation, SyncResult, SyncRules, plan_sync,

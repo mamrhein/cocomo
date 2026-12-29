@@ -37,6 +37,8 @@ use uuid::Uuid;
 use crate::{
     FsError, FsOperation, Result,
     atomic::{self, FilePermissions},
+    config_dir,
+    error::wrap,
     fs::NodeFileSystem,
     node::Node,
     scan::{ScanConfig, ScanEntry, ScanResult, scan_directory_node},
@@ -443,6 +445,16 @@ fn collect_scan_entry(
 }
 
 // ---------------------------------------------------------------------------
+// Snapshot-file location
+// ---------------------------------------------------------------------------
+
+/// Return the default directory for saved snapshot files, `snapshots`
+/// inside [`config_dir`].
+pub fn default_snapshot_dir() -> PathBuf {
+    config_dir().join("snapshots")
+}
+
+// ---------------------------------------------------------------------------
 // Snapshot comparison helpers
 // ---------------------------------------------------------------------------
 
@@ -528,7 +540,13 @@ impl SnapshotManager {
     }
 
     /// Save a snapshot to the snapshot directory.
+    ///
+    /// Creates the directory (and its parents) when they do not exist
+    /// yet, so capturing the first snapshot needs no prior setup.
     pub async fn save_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        atomic::create_private_dir(&self.snapshot_dir).map_err(|e| {
+            wrap(e, FsOperation::CreateDir, self.snapshot_dir.clone())
+        })?;
         let path = self.snapshot_dir.join(format!("{}.snap", snapshot.id));
         snapshot.save_to_file(&path).await
     }
@@ -879,6 +897,27 @@ mod tests {
         assert!(mgr.remove_snapshot(&id));
         assert!(!mgr.remove_snapshot(&id));
         assert_eq!(mgr.snapshots().len(), 0);
+    }
+
+    #[test]
+    fn default_snapshot_dir_ends_in_cocomo_snapshots() {
+        let dir = default_snapshot_dir();
+        assert!(dir.ends_with("cocomo/snapshots"), "unexpected: {dir:?}");
+    }
+
+    #[tokio::test]
+    async fn save_snapshot_creates_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let snaps = dir.path().join("snaps");
+        let mgr = SnapshotManager::new(snaps.clone());
+        let snap = Snapshot::new(ProviderId::local(), PathBuf::from("/data"));
+
+        mgr.save_snapshot(&snap).await.unwrap();
+
+        let file = snaps.join(format!("{}.snap", snap.id));
+        let loaded = Snapshot::load_from_file(&file).await.unwrap();
+        assert_eq!(loaded.id, snap.id);
+        assert_eq!(loaded.path, PathBuf::from("/data"));
     }
 
     #[tokio::test]

@@ -20,12 +20,15 @@ use std::sync::Arc;
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo,
     Grammar, SyncOperation, SyncResult, TextCompareSettings, compare_texts,
+    filter::FileTypeFilter, session::SessionConfig,
 };
 use cocomo_tui::{
     keys::{Cmd, KeyScope, handle_session_key, lookup, run_menu_command},
+    menu::{MENUS, MenuEntry, MenuView},
+    session_store,
     state::{
-        AppState, NamePattern, NewSessionDraft, NewSessionFocus,
-        SessionAction, SessionMode, SessionView, TextRules, TextSource,
+        AppState, FilterDef, NewSessionDraft, NewSessionFocus, SessionAction,
+        SessionMode, SessionView, TextRules, TextSource,
     },
 };
 use ratatui_kit::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -300,6 +303,120 @@ fn session_keys_report_their_controller_actions() {
 }
 
 #[test]
+fn the_t_key_requests_a_snapshot_capture() {
+    assert_eq!(
+        lookup(KeyScope::DirNormal, key(KeyCode::Char('t'))),
+        Some(Cmd::CaptureSnapshot),
+    );
+    let mut session = dir_session();
+    assert_eq!(
+        press(&mut session, KeyCode::Char('t')),
+        Some(SessionAction::CaptureSnapshot),
+    );
+    // The command is scoped to the directory view: the text view keeps
+    // `t` free.
+    assert_eq!(lookup(KeyScope::TextNormal, key(KeyCode::Char('t'))), None);
+    let mut text = text_session();
+    assert_eq!(press(&mut text, KeyCode::Char('t')), None);
+}
+
+#[test]
+fn capture_snapshot_menu_item_shows_only_in_the_dir_view() {
+    let item = MENUS
+        .iter()
+        .flat_map(|menu| menu.entries.iter())
+        .find_map(|entry| match entry {
+            MenuEntry::Item(item) if item.cmd == Cmd::CaptureSnapshot => {
+                Some(*item)
+            }
+            _ => None,
+        })
+        .expect("a menu carries the capture-snapshot item");
+    assert_eq!(item.label, "Capture snapshot\u{2026}");
+    assert!(item.views.contains(MenuView::Dir));
+    assert!(!item.views.contains(MenuView::Text));
+    assert!(!item.views.contains(MenuView::Welcome));
+}
+
+#[test]
+fn the_b_key_opens_the_snapshot_browser() {
+    assert_eq!(
+        lookup(KeyScope::DirNormal, key(KeyCode::Char('b'))),
+        Some(Cmd::OpenSnapshotBrowser),
+    );
+    let mut session = dir_session();
+    assert_eq!(
+        press(&mut session, KeyCode::Char('b')),
+        Some(SessionAction::OpenSnapshotBrowser),
+    );
+    // The command is scoped to the directory view: the text view keeps
+    // `b` free.
+    assert_eq!(lookup(KeyScope::TextNormal, key(KeyCode::Char('b'))), None);
+    let mut text = text_session();
+    assert_eq!(press(&mut text, KeyCode::Char('b')), None);
+}
+
+#[test]
+fn the_snapshot_browser_scope_owns_only_esc() {
+    // `Esc` closes the browser; the `OptionList` child owns `j`/`k`/
+    // `Enter`, so the scope must not claim them.
+    assert_eq!(
+        lookup(KeyScope::SnapshotBrowser, key(KeyCode::Esc)),
+        Some(Cmd::PanelClose),
+    );
+    for code in [KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Enter] {
+        assert_eq!(lookup(KeyScope::SnapshotBrowser, key(code)), None);
+    }
+}
+
+#[test]
+fn snapshots_menu_item_shows_only_in_the_dir_view() {
+    let item = MENUS
+        .iter()
+        .flat_map(|menu| menu.entries.iter())
+        .find_map(|entry| match entry {
+            MenuEntry::Item(item) if item.cmd == Cmd::OpenSnapshotBrowser => {
+                Some(*item)
+            }
+            _ => None,
+        })
+        .expect("a menu carries the snapshots item");
+    assert_eq!(item.label, "Snapshots\u{2026}");
+    assert!(item.views.contains(MenuView::Dir));
+    assert!(!item.views.contains(MenuView::Text));
+    assert!(!item.views.contains(MenuView::Welcome));
+}
+
+#[test]
+fn the_snapshot_diff_scope_owns_its_navigation_keys() {
+    // The read-only diff modal (issue #171) owns its navigation through
+    // the keymap: close, row moves, jumps, and page moves.
+    for code in [KeyCode::Esc, KeyCode::Char('q')] {
+        assert_eq!(
+            lookup(KeyScope::SnapshotDiff, key(code)),
+            Some(Cmd::PanelClose),
+        );
+    }
+    for (code, cmd) in [
+        (KeyCode::Char('j'), Cmd::NextRow),
+        (KeyCode::Down, Cmd::NextRow),
+        (KeyCode::Char('k'), Cmd::PrevRow),
+        (KeyCode::Up, Cmd::PrevRow),
+        (KeyCode::Home, Cmd::FirstRow),
+        (KeyCode::End, Cmd::LastRow),
+        (KeyCode::PageDown, Cmd::NextPage),
+        (KeyCode::PageUp, Cmd::PrevPage),
+    ] {
+        assert_eq!(lookup(KeyScope::SnapshotDiff, key(code)), Some(cmd),);
+    }
+    // Unclaimed keys fall through (the layer swallows them).
+    assert_eq!(
+        lookup(KeyScope::SnapshotDiff, key(KeyCode::Char('x'))),
+        None
+    );
+}
+
+#[test]
 fn save_key_presets_the_tab_title_as_session_name() {
     // Regression for issue #2 (defect 2): pressing `s` on a session entered
     // the save-name prompt with an empty buffer in both the dir and the
@@ -347,7 +464,14 @@ fn sync_confirm_scope_leaves_navigation_to_the_modal() {
 #[test]
 fn cancel_clears_the_name_filter() {
     let mut session = dir_session();
-    session.ui.name_filter = Some(NamePattern::new("txt").unwrap());
+    session.ui.name_filter = Some(
+        FilterDef {
+            pattern: "*.txt".into(),
+            ..Default::default()
+        }
+        .compile()
+        .expect("glob compiles"),
+    );
 
     assert_eq!(press(&mut session, KeyCode::Esc), Some(SessionAction::None));
     assert_eq!(session.ui.name_filter, None);
@@ -416,10 +540,14 @@ fn the_new_session_prompt_state_flows_through_app_state() {
     assert!(draft.right.is_empty());
     assert_eq!(draft.focus, NewSessionFocus::Left);
     assert!(!draft.resolving);
-    // Tab flips the focus to the right buffer and back.
-    draft.focus = draft.focus.other();
+    // Tab cycles through the four rows: buffer, picker, buffer, picker.
+    draft.focus = draft.focus.next();
+    assert_eq!(draft.focus, NewSessionFocus::LeftProfile);
+    draft.focus = draft.focus.next();
     assert_eq!(draft.focus, NewSessionFocus::Right);
-    draft.focus = draft.focus.other();
+    draft.focus = draft.focus.next();
+    assert_eq!(draft.focus, NewSessionFocus::RightProfile);
+    draft.focus = draft.focus.next();
     assert_eq!(draft.focus, NewSessionFocus::Left);
 }
 
@@ -493,8 +621,9 @@ fn filter_panel_flow_from_open_to_applied_filter() {
             if draft.statuses == DirEntryStatus::all() && draft.show_hidden)
     );
 
-    // Type a regex and apply; any non-empty pattern is compiled.
-    for c in "file".chars() {
+    // Type a token and apply; a bare `file` is a case-sensitive glob
+    // that would match no entry, so the substring match needs `re:`.
+    for c in "re:file".chars() {
         press(&mut session, KeyCode::Char(c));
     }
     assert_eq!(
@@ -502,7 +631,10 @@ fn filter_panel_flow_from_open_to_applied_filter() {
         Some(SessionAction::None)
     );
     assert_eq!(session.ui.mode, SessionMode::Normal);
-    assert_eq!(session.ui.name_filter.as_ref().unwrap().pattern, "file");
+    assert_eq!(
+        session.ui.name_filter.as_ref().unwrap().def.pattern,
+        "re:file"
+    );
 
     // The filter is effective: only `file.txt` remains visible.
     let names: Vec<&str> = session
@@ -658,4 +790,87 @@ fn swap_sides_menu_command_mirrors_a_text_session() {
     let rows = &session.text().unwrap().merged_rows;
     assert_eq!(rows[1].left.as_ref().unwrap().content, "b");
     assert_eq!(rows[1].right.as_ref().unwrap().content, "B");
+}
+
+#[test]
+fn a_rich_filter_round_trips_through_the_session_file() {
+    // Issue #97, phase 5: the panel's criteria persist through the
+    // shared session format, so a session saved by the TUI reopens (in
+    // either frontend) with the same filter.
+    let mut session = dir_session();
+    // Open the panel first (an unfiltered dir session seeds defaults),
+    // then type the criteria into the draft.
+    assert_eq!(
+        press(&mut session, KeyCode::Char('f')),
+        Some(SessionAction::None)
+    );
+    if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
+        draft.pattern = "re:src !test".into();
+        draft.file_type = FileTypeFilter::Files;
+        draft.size = "1k..500k".into();
+        draft.date = "2026-01-01..2026-06-30".into();
+        draft.content = "TODO".into();
+        draft.show_system = false;
+    } else {
+        panic!("`f` must open the filter panel");
+    }
+    assert_eq!(
+        press(&mut session, KeyCode::Enter),
+        Some(SessionAction::ScanContent),
+        "the content criterion must request a scan"
+    );
+    let saved = session
+        .ui
+        .name_filter
+        .as_ref()
+        .expect("applied filter")
+        .def
+        .clone();
+
+    let config = session_store::session_to_config(&session);
+    let toml_text = config.to_toml().expect("session file text");
+    let loaded =
+        SessionConfig::from_toml(&toml_text).expect("session file must parse");
+    let restored = FilterDef::from_settings(&loaded.settings);
+    assert_eq!(restored, saved, "rich filter must survive the round trip");
+    assert_eq!(restored.pattern, "re:src !test");
+    assert_eq!(restored.file_type, FileTypeFilter::Files);
+    assert_eq!(restored.size_min, Some(1024));
+    assert_eq!(restored.size_max, Some(500 * 1024));
+    assert_eq!(restored.content.as_deref(), Some("TODO"));
+    assert!(restored.ignore_system);
+    assert!(restored.has_extra_criteria());
+}
+
+#[test]
+fn per_side_profiles_survive_the_session_file_round_trip() {
+    // Issue #177: the prompt's per-side profile choices reach the
+    // session file through `to_provider_ref` and must survive
+    // `to_toml`/`from_toml` unchanged, so a reopened session
+    // re-resolves each side with its own credentials. The endpoints
+    // here are local (the TUI tests cannot resolve remote ones), so the
+    // profile fields are set on the config directly to stand in for a
+    // pair resolved with picked profiles.
+    let session = dir_session();
+    let mut config = session_store::session_to_config(&session);
+    config.left.profile = Some("alpha".into());
+    config.right.profile = Some("beta".into());
+    let toml_text = config.to_toml().expect("session file text");
+    assert!(
+        toml_text.contains("profile = \"alpha\""),
+        "the profile key must be written:\n{toml_text}"
+    );
+    let loaded =
+        SessionConfig::from_toml(&toml_text).expect("session file must parse");
+    assert_eq!(loaded.left.profile.as_deref(), Some("alpha"));
+    assert_eq!(loaded.right.profile.as_deref(), Some("beta"));
+    // A profile-less side (local or auto-matched without a store)
+    // round-trips as `None`, keeping the legacy behavior.
+    let plain = session_store::session_to_config(&dir_session());
+    assert_eq!(plain.left.profile, None);
+    let plain_text = plain.to_toml().expect("session file text");
+    let plain_loaded =
+        SessionConfig::from_toml(&plain_text).expect("must parse");
+    assert_eq!(plain_loaded.left.profile, None);
+    assert_eq!(plain_loaded.right.profile, None);
 }

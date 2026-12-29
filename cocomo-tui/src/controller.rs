@@ -24,18 +24,21 @@
 //! every error names the path it operated on.
 
 use std::{
+    collections::HashSet,
     future::Future,
     path::{Path, PathBuf},
 };
 
 use cocomo_lib::{
-    CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntryStatus,
-    Endpoint, FsError, FsPair, Grammar, NodeFileSystem, NullPrompter,
-    PatchResult, Prompter, Provider, SessionConfig,
-    SessionType as LibSessionType, SyncOperation, SyncResult, SyncRules,
-    TextContentEdit, apply_patch, compare_texts, default_session_dir,
-    execute_transfers, generate_unified_diff_with_settings,
-    list_saved_sessions,
+    CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntry,
+    DirEntryStatus, Endpoint, FsError, FsPair, Grammar, NodeFileSystem,
+    NullPrompter, PatchResult, Prompter, Provider, ProviderId, SessionConfig,
+    SessionType as LibSessionType, Snapshot, SnapshotManager, SyncOperation,
+    SyncResult, SyncRules, TextContentEdit, apply_patch,
+    capture_snapshot_node, compare_texts, default_session_dir,
+    default_snapshot_dir, execute_transfers,
+    filter::FilterSet,
+    generate_unified_diff_with_settings, list_saved_sessions,
     report::generate_report,
     resolve_final_target, resolve_follow_links, sanitize_session_file_name,
     session_file_exists_in,
@@ -49,10 +52,15 @@ use crate::{
     error::{Result, TuiError},
     keys::{self, Cmd, dialog_choice, handle_session_key, navigate},
     menu::{self, MenuEntry, MenuState},
+    profiles::ProfileManager,
     session_store::session_to_config,
+    snapshot_model::{
+        SnapshotDiffView, SnapshotListing, classify_entries, sort_listings,
+    },
     state::{
-        APP_STATE, AppState, DirView, NamePattern, NewSessionDraft,
-        NewSessionFocus, SessionAction, SessionContent, SessionMode,
+        APP_STATE, AppState, DirView, FilterDef, NewSessionDraft,
+        NewSessionFocus, ProfileEditorDraft, ProfileEditorFocus, ProfilesPage,
+        ProfilesState, SessionAction, SessionContent, SessionMode,
         SessionView, SettingItem, StatusFilter, TextRules, TextSide,
         TextSource, TransferChoice, TransferMenuState,
     },
@@ -175,6 +183,87 @@ async fn read_text_file(fs: &Provider, path: &Path) -> Result<String> {
     }
 }
 
+/// Files larger than this are skipped by the content scan (issue #97,
+/// phase 4): content filtering targets source-code-sized text files, and
+/// the cap keeps huge or binary files from making the scan expensive.
+const CONTENT_SCAN_SIZE_CAP: u64 = 1024 * 1024;
+
+/// Insert `rel` and every ancestor directory path into `matches`.
+///
+/// The tree gate in [`crate::state::SessionView::entry_visible`] tests
+/// directories by membership too, so a matching file must keep its whole
+/// ancestor chain visible.
+fn mark_content_match(matches: &mut HashSet<String>, rel: &str) {
+    matches.insert(rel.to_owned());
+    let mut prefix = rel;
+    while let Some(pos) = prefix.rfind('/') {
+        prefix = &prefix[..pos];
+        matches.insert(prefix.to_owned());
+    }
+}
+
+/// Walk the retained comparison tree and collect the paths whose file
+/// content passes `filter`'s content regex.
+///
+/// Directories are not read — they pass through ancestor marking of their
+/// matching descendants (a directory whose whole subtree misses the regex
+/// stays hidden). Sides larger than [`CONTENT_SCAN_SIZE_CAP`] are skipped
+/// and so never match.
+///
+/// `read` is handed the side (`0` = left, `1` = right) and the entry's
+/// `/`-separated comparison-root-relative path, and answers with the
+/// side's text content, or `None` when the side is missing or unreadable
+/// — a per-file failure only makes that file miss, it does not abort the
+/// scan. The injection keeps the walk testable without real providers.
+async fn collect_content_matches<F, Fut>(
+    entries: &[DirEntry],
+    filter: &FilterSet,
+    read: F,
+) -> HashSet<String>
+where
+    F: Fn(usize, String) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    let mut matches = std::collections::HashSet::new();
+    // Explicit stack instead of async recursion: borrowing `sub_entries`
+    // out of the owned tree across an await would otherwise require
+    // boxed futures.
+    let mut stack: Vec<(&[DirEntry], String)> = vec![(entries, String::new())];
+    while let Some((level, prefix)) = stack.pop() {
+        for entry in level {
+            let rel = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            let is_dir = entry.left.as_ref().is_some_and(|l| l.is_dir)
+                || entry.right.as_ref().is_some_and(|r| r.is_dir);
+            if is_dir {
+                if let Some(sub) = entry.sub_entries.as_deref() {
+                    stack.push((&sub.entries, rel));
+                }
+                continue;
+            }
+            // A file matches when the content on either side matches —
+            // the user searches for content in the compared pair, not on
+            // one particular side.
+            for (side, info) in [(0usize, &entry.left), (1, &entry.right)] {
+                let Some(info) = info else { continue };
+                if info.size > CONTENT_SCAN_SIZE_CAP {
+                    continue;
+                }
+                if let Some(content) = read(side, rel.clone()).await
+                    && filter.passes_content(&content)
+                {
+                    mark_content_match(&mut matches, &rel);
+                    break;
+                }
+            }
+        }
+    }
+    matches
+}
+
 /// Open a text comparison session with the given rule toggles.
 ///
 /// The file contents are retained on the session so the settings modal can
@@ -229,17 +318,23 @@ async fn run_text_comparison(
 /// Each side goes through the same parsing and resolution as
 /// [`Cli::startup`](crate::cli::Cli::startup) — local paths canonicalize,
 /// remote URLs resolve through the shared resolver chain — backed by a
-/// [`NullPrompter`]: once the UI is up, credentials must come from a
-/// profile or the keychain, never from a terminal prompt. Both endpoints
+/// [`NullPrompter`]: once the UI is up, credentials must come
+/// from a profile or the keychain, never from a terminal prompt. Each
+/// side authenticates with its picked profile id (`None` keeps the
+/// resolver's auto-matching; local and zip sides ignore the choice, as
+/// they need no credentials). Both endpoints
 /// must exist, and the pair must be two directories (opened as a folder
 /// comparison, returned as `true`) or two files (opened as a text diff,
 /// returned as `false`); a mixed pair fails.
 async fn resolve_new_session_pair(
     left: &str,
+    left_profile: Option<&str>,
     right: &str,
+    right_profile: Option<&str>,
 ) -> Result<(Endpoint, Endpoint, bool)> {
-    let left = resolve_startup_side(left, None, &NullPrompter).await?;
-    let right = resolve_startup_side(right, None, &NullPrompter).await?;
+    let left = resolve_startup_side(left, left_profile, &NullPrompter).await?;
+    let right =
+        resolve_startup_side(right, right_profile, &NullPrompter).await?;
     let left_meta = left.fs().metadata_path(left.path()).await?;
     let right_meta = right.fs().metadata_path(right.path()).await?;
     if left_meta.is_dir && right_meta.is_dir {
@@ -438,16 +533,21 @@ async fn open_dir_session(
         // Same for the follow-links override.
         dir.follow_links = config.settings.follow_links;
     }
-    // Restore the name filter; a saved pattern that no longer compiles is
-    // skipped with a warning instead of failing the whole load.
-    if let Some(raw) = config.settings.name_filter.first() {
-        match NamePattern::new(raw) {
-            Ok(pattern) => session.ui.name_filter = Some(pattern),
-            Err(e) => {
-                report_error(format!(
-                    "Ignoring invalid saved filter `{raw}`: {e}"
-                ));
-            }
+    // Restore the session filter from the quick pattern, the filter
+    // editor rules, and the typed criteria; a saved token that no longer
+    // compiles is skipped with a warning instead of failing the whole
+    // load.
+    let def = FilterDef::from_settings(&config.settings);
+    if let Some(filter) = def.compile() {
+        let errors = filter.set.compilation_errors();
+        if errors.is_empty() {
+            session.ui.name_filter = Some(filter);
+        } else {
+            report_error(format!(
+                "Ignoring invalid saved filter `{}`: {}",
+                def.tokens(),
+                errors.join("; ")
+            ));
         }
     }
 
@@ -464,6 +564,14 @@ fn report_error(msg: impl Into<String>) {
 /// therefore which nodes of which providers — the failure happened between.
 pub(crate) fn endpoints_label(left: &Endpoint, right: &Endpoint) -> String {
     format!("[left: {} | right: {}]", left.url(), right.url())
+}
+
+/// The snapshot identity of an endpoint: its provider scheme plus the
+/// profile its credentials resolved from, i.e. the `(scheme, profile)`
+/// pair [`ProviderId`] uses to reference providers from a snapshot file.
+fn snapshot_provider_id(endpoint: &Endpoint) -> ProviderId {
+    let reference = endpoint.to_provider_ref();
+    ProviderId::new(reference.provider, reference.profile)
 }
 
 /// Return the stable id of the active directory-comparison session, if any.
@@ -665,6 +773,17 @@ struct TextOpSnapshot {
 enum PostTransfer {
     Dir(Box<DirComparison>),
     Text(Box<SessionContent>),
+}
+
+/// The inputs of a pending content-regex scan (issue #97, phase 4),
+/// captured under one read lock: the endpoints address the two providers,
+/// `entries` is the retained comparison tree (cloning the top level is
+/// shallow — nested levels are shared through their `Arc`s).
+struct ContentScanInput {
+    left: Endpoint,
+    right: Endpoint,
+    entries: Vec<DirEntry>,
+    filter: FilterSet,
 }
 
 /// Apply a synchronous mutation to the session with the given id under a
@@ -959,6 +1078,85 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 );
             }
         }
+        SessionAction::ScanContent => {
+            let Some(id) = active_dir_session_id() else {
+                return;
+            };
+            // The query doubles as the staleness guard: the result is
+            // only written back while the session's content criterion
+            // still matches the one the scan ran for.
+            let Some(query) =
+                APP_STATE.state().read().session(id).and_then(|s| {
+                    s.ui.name_filter.as_ref()?.def.content.clone()
+                })
+            else {
+                return;
+            };
+            let expected_query = query.clone();
+            spawn_task(
+                move |app| {
+                    let session = app.session(id)?;
+                    let dir = session.dir()?;
+                    let filter = session.ui.name_filter.as_ref()?;
+                    Some(ContentScanInput {
+                        left: session.core.left.clone(),
+                        right: session.core.right.clone(),
+                        entries: dir.comparison.as_ref()?.entries.clone(),
+                        filter: filter.set.clone(),
+                    })
+                },
+                move |input| async move {
+                    let read = |side, rel| {
+                        let endpoint = if side == 0 {
+                            input.left.clone()
+                        } else {
+                            input.right.clone()
+                        };
+                        async move {
+                            let path = endpoint.path().join(&rel);
+                            // Per-file tolerance: a missing or unreadable
+                            // side just misses, it must not abort the
+                            // whole scan.
+                            endpoint
+                                .fs()
+                                .read_path(&path, None)
+                                .await
+                                .ok()
+                                .map(|bytes| {
+                                    String::from_utf8_lossy(&bytes)
+                                        .into_owned()
+                                })
+                        }
+                    };
+                    Ok(collect_content_matches(
+                        &input.entries,
+                        &input.filter,
+                        read,
+                    )
+                    .await)
+                },
+                move |app, matches| {
+                    let Some(session) = app.session_mut(id) else {
+                        return;
+                    };
+                    let current = session
+                        .ui
+                        .name_filter
+                        .as_ref()
+                        .and_then(|f| f.def.content.clone());
+                    // Drop the result if the filter changed while the
+                    // scan ran; the scan for the new query (if any) has
+                    // already been dispatched by the key handler.
+                    if current.as_deref() == Some(expected_query.as_str())
+                        && let Some(dir) = session.dir_mut()
+                    {
+                        dir.set_content_matches(Some(matches));
+                    }
+                },
+                "Content scan failed",
+                "Scanning content",
+            );
+        }
         SessionAction::PlanSync { operation } => {
             let Some(id) = active_dir_session_id() else {
                 return;
@@ -1101,12 +1299,71 @@ pub(crate) fn process_session_action(action: SessionAction) {
                         // Store the notice after the table swap: replacing
                         // the comparison clears the previous run's notice.
                         if let Some(dir) = s.dir_mut() {
-                            dir.sync_notice = notice;
+                            dir.operation_notice = notice;
                         }
                     }
                 },
                 "Sync execution failed",
                 "Syncing",
+            );
+        }
+        SessionAction::CaptureSnapshot => {
+            let Some(id) = active_dir_session_id() else {
+                return;
+            };
+            spawn_task(
+                move |app| {
+                    app.session(id).map(|s| {
+                        (
+                            s.core.name.clone(),
+                            s.core.left.clone(),
+                            s.core.right.clone(),
+                        )
+                    })
+                },
+                move |(name, left, right)| async move {
+                    let endpoints = endpoints_label(&left, &right);
+                    let manager = SnapshotManager::new(default_snapshot_dir());
+                    // One snapshot file per side; the file name is the
+                    // snapshot UUID, so the session identity is recorded
+                    // in the snapshot's labels instead.
+                    let mut counts = Vec::with_capacity(2);
+                    for (side, endpoint) in
+                        [("left", &left), ("right", &right)]
+                    {
+                        let mut snapshot = capture_snapshot_node(
+                            endpoint.fs(),
+                            snapshot_provider_id(endpoint),
+                            endpoint.path(),
+                        )
+                        .await
+                        .map_err(|e| {
+                            TuiError::from(e).with_context(endpoints.clone())
+                        })?;
+                        snapshot.labels = vec![format!("{name} ({side})")];
+                        let entries = snapshot.entry_count();
+                        manager.save_snapshot(&snapshot).await.map_err(
+                            |e| {
+                                TuiError::from(e)
+                                    .with_context(endpoints.clone())
+                            },
+                        )?;
+                        counts.push(entries);
+                    }
+                    Ok(format!(
+                        "snapshot captured: {} + {} entries",
+                        counts[0], counts[1],
+                    ))
+                },
+                move |app, notice| {
+                    if let Some(s) = app.session_mut(id)
+                        && let Some(dir) = s.dir_mut()
+                    {
+                        dir.operation_notice = Some(notice);
+                    }
+                },
+                "Snapshot capture failed",
+                "Capturing snapshot",
             );
         }
         SessionAction::ExecuteTextOp => {
@@ -1259,6 +1516,121 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 |app, session| app.add_session(session),
                 "Session load failed",
                 "Loading session",
+            );
+        }
+        SessionAction::OpenSnapshotBrowser => {
+            // Same app-level open as the session browser: drop any open
+            // session modal so the two browsers never coexist, then fill
+            // the list asynchronously.
+            {
+                let state = APP_STATE.state();
+                let mut app = state.write();
+                if let Some(session) = app.active_mut()
+                    && !matches!(session.ui.mode, SessionMode::Normal)
+                {
+                    session.ui.mode = SessionMode::Normal;
+                }
+                app.snapshot_browser = Some(Vec::new());
+            }
+            spawn_task(
+                |_| Some(()),
+                |_| async move {
+                    let manager = SnapshotManager::new(default_snapshot_dir());
+                    let mut files = manager.list_snapshot_files().await?;
+                    // read_dir order is unspecified; sorting by file name
+                    // gives equal-timestamp listings a stable order before
+                    // `sort_listings` sorts by time.
+                    files.sort();
+                    let mut listings = Vec::with_capacity(files.len());
+                    let mut corrupt = Vec::new();
+                    for path in files {
+                        match Snapshot::load_from_file(&path).await {
+                            Ok(snapshot) => listings
+                                .push(SnapshotListing::new(path, &snapshot)),
+                            Err(_) => corrupt.push(path),
+                        }
+                    }
+                    sort_listings(&mut listings);
+                    Ok((listings, corrupt))
+                },
+                |app, (listings, corrupt)| {
+                    // Only apply the listing while the browser is still
+                    // open; the list lives in the app-level state.
+                    if let Some(list) = &mut app.snapshot_browser {
+                        *list = listings;
+                    }
+                    // A snapshot file that fails to load is usually a
+                    // hand-edited or half-written `.snap`; report it once
+                    // so the user knows why a row is missing, without
+                    // hiding the listings that did load.
+                    if !corrupt.is_empty() {
+                        let plural = if corrupt.len() == 1 { "" } else { "s" };
+                        let names = corrupt
+                            .iter()
+                            .take(3)
+                            .map(|p| {
+                                p.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let suffix = if corrupt.len() > 3 {
+                            format!(", and {} more", corrupt.len() - 3)
+                        } else {
+                            String::new()
+                        };
+                        app.error_message = Some(format!(
+                            "Skipped {} unreadable snapshot file{plural}: \
+                             {names}{suffix}",
+                            corrupt.len(),
+                        ));
+                    }
+                },
+                "Failed to list snapshots",
+                "Listing snapshots",
+            );
+        }
+        SessionAction::CompareSnapshot { path } => {
+            // Re-capture the provider and root recorded in the snapshot
+            // (not the active session's endpoints: the browser works on
+            // the welcome screen too), then classify the old entries
+            // against the fresh ones on the UI thread.
+            spawn_task(
+                |_| Some(()),
+                move |_| async move {
+                    let snapshot = Snapshot::load_from_file(&path).await?;
+                    // Remote refs resolve without prompting: the UI owns
+                    // the terminal, so credentials must come from a
+                    // profile, the environment, or the keychain.
+                    let endpoint = resolve_endpoint_ref(
+                        snapshot.provider_id.scheme.as_str(),
+                        snapshot.provider_id.profile.as_deref(),
+                        snapshot.path.clone(),
+                        &NullPrompter,
+                    )?;
+                    let live = capture_snapshot_node(
+                        endpoint.fs(),
+                        snapshot_provider_id(&endpoint),
+                        &snapshot.path,
+                    )
+                    .await?;
+                    let listing = SnapshotListing::new(path, &snapshot);
+                    let diff =
+                        classify_entries(&snapshot.entries, &live.entries);
+                    Ok(SnapshotDiffView::new(listing, diff))
+                },
+                |app, view| {
+                    // A second comparison never lands on top of a
+                    // result: the browser closes when this task starts,
+                    // but a stale task finishing late is dropped.
+                    if app.snapshot_diff.is_none() {
+                        app.snapshot_diff = Some(view);
+                    }
+                },
+                "Snapshot comparison failed",
+                "Comparing snapshot",
             );
         }
         SessionAction::Transfer { items } => {
@@ -1729,6 +2101,345 @@ pub(crate) fn dispatch_browser_key(key: KeyEvent) -> bool {
     }
 }
 
+/// Handle a key press for the open snapshot browser modal.
+///
+/// App-level, like [`dispatch_browser_key`]: the browser owns only `Esc`,
+/// which closes it; `j`/`k`/`Enter` belong to its `OptionList` child.
+pub(crate) fn dispatch_snapshot_browser_key(key: KeyEvent) -> bool {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if app.snapshot_browser.is_none() {
+        return false;
+    }
+    let Some(cmd) = keys::lookup(keys::KeyScope::SnapshotBrowser, key) else {
+        return false;
+    };
+    match cmd {
+        Cmd::PanelClose => {
+            app.snapshot_browser = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Handle a key press for the open snapshot diff modal.
+///
+/// App-level, like [`dispatch_snapshot_browser_key`]: it works without an
+/// active session and claims only the keys of
+/// [`keys::KeyScope::SnapshotDiff`] — close (`Esc`/`q`) and the row and
+/// page moves over the change rows.
+pub(crate) fn dispatch_snapshot_diff_key(key: KeyEvent) -> bool {
+    if APP_STATE.state().read().snapshot_diff.is_none() {
+        return false;
+    }
+    let Some(cmd) = keys::lookup(keys::KeyScope::SnapshotDiff, key) else {
+        return false;
+    };
+    // The mutation helpers take the lock themselves, so the lookup above
+    // must not hold a guard while they run.
+    match cmd {
+        Cmd::PanelClose => close_snapshot_diff(),
+        Cmd::NextRow => move_snapshot_diff_selection(1),
+        Cmd::PrevRow => move_snapshot_diff_selection(-1),
+        Cmd::NextPage => move_snapshot_diff_page(true),
+        Cmd::PrevPage => move_snapshot_diff_page(false),
+        Cmd::FirstRow => move_snapshot_diff_edge(false),
+        Cmd::LastRow => move_snapshot_diff_edge(true),
+        _ => return false,
+    }
+    true
+}
+
+/// Page the snapshot diff modal's selection (`forward`) by a fixed step.
+fn move_snapshot_diff_page(forward: bool) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        view.move_page(forward);
+    }
+}
+
+/// Jump the snapshot diff modal's selection to the last row (`last`) or
+/// the first.
+fn move_snapshot_diff_edge(last: bool) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        if last {
+            view.select_last();
+        } else {
+            view.select_first();
+        }
+    }
+}
+
+/// Open the connection-profile manager modal.
+///
+/// App-level, like the session browser: profiles are global, not tied
+/// to an open session. The store is listed up front so an unreadable
+/// store (or a missing master key) is reported instead of opening an
+/// empty modal that would fail on the first save.
+pub(crate) fn open_profiles() {
+    if APP_STATE.state().read().profiles.is_some() {
+        return;
+    }
+    // Store access is synchronous and takes no lock, so it runs before
+    // the state is touched at all.
+    let manager = match ProfileManager::open_default() {
+        Ok(manager) => manager,
+        Err(e) => {
+            report_error(format!("Cannot open the profile store: {e}"));
+            return;
+        }
+    };
+    let state = match ProfilesState::new(manager) {
+        Ok(state) => state,
+        Err(e) => {
+            report_error(format!("Cannot read the profile store: {e}"));
+            return;
+        }
+    };
+    let guard = APP_STATE.state();
+    let mut app = guard.write();
+    // The modal could have opened while the store was being read (a
+    // double-fired menu item); the first listing wins.
+    if app.profiles.is_none() {
+        app.profiles = Some(state);
+    }
+}
+
+/// Handle a key press for the open profile manager modal.
+///
+/// App-level, like [`dispatch_browser_key`]. The page decides what a
+/// looked-up command means: the list selects and opens, the editor
+/// edits, and the delete confirmation answers. Text editing keys go to
+/// the focused editor row before the keymap is consulted, so `j` and
+/// `Left` are a character and a cursor move there, not row moves.
+pub(crate) fn dispatch_profiles_key(key: KeyEvent) -> bool {
+    let guard = APP_STATE.state();
+    let mut app = guard.write();
+    let Some(profiles) = app.profiles.as_mut() else {
+        return false;
+    };
+    // `Esc` is the one command whose meaning spans pages: it backs out
+    // of the editor and the confirmation and closes the modal from the
+    // list, so it is resolved here, where the modal itself is reachable.
+    if keys::lookup(keys::KeyScope::Profiles, key) == Some(Cmd::PanelClose) {
+        match profiles.page {
+            ProfilesPage::List => {
+                app.profiles = None;
+                return true;
+            }
+            ProfilesPage::Editor => {
+                profiles.editor = None;
+                profiles.error = None;
+                profiles.page = ProfilesPage::List;
+                return true;
+            }
+            ProfilesPage::ConfirmDelete => {
+                profiles.pending_delete = None;
+                profiles.page = ProfilesPage::List;
+                return true;
+            }
+        }
+    }
+    match profiles.page {
+        ProfilesPage::List => dispatch_profiles_list(profiles, key),
+        ProfilesPage::Editor => dispatch_profiles_editor(profiles, key),
+        ProfilesPage::ConfirmDelete => {
+            // The confirmation claims every key so no lower handler
+            // fires while it waits for an answer.
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    delete_pending_profile(profiles);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    profiles.pending_delete = None;
+                    profiles.page = ProfilesPage::List;
+                }
+                _ => {}
+            }
+            true
+        }
+    }
+}
+
+fn dispatch_profiles_list(
+    profiles: &mut ProfilesState,
+    key: KeyEvent,
+) -> bool {
+    let Some(cmd) = keys::lookup(keys::KeyScope::Profiles, key) else {
+        return false;
+    };
+    match cmd {
+        Cmd::NextRow => {
+            if !profiles.profiles.is_empty() {
+                profiles.selected =
+                    (profiles.selected + 1).min(profiles.profiles.len() - 1);
+            }
+            true
+        }
+        Cmd::PrevRow => {
+            profiles.selected = profiles.selected.saturating_sub(1);
+            true
+        }
+        Cmd::PanelApply => {
+            let Some(id) = profiles.selected_id().map(str::to_string) else {
+                return true;
+            };
+            match profiles.manager.get_decrypted(&id) {
+                Ok(profile) => {
+                    profiles.editor =
+                        Some(ProfileEditorDraft::from_profile(profile));
+                    profiles.error = None;
+                    profiles.page = ProfilesPage::Editor;
+                }
+                Err(e) => {
+                    profiles.error =
+                        Some(format!("Cannot open profile `{id}`: {e}"));
+                }
+            }
+            true
+        }
+        Cmd::NewProfile => {
+            profiles.editor =
+                Some(ProfileEditorDraft::new(cocomo_lib::profile::KINDS[0]));
+            profiles.error = None;
+            profiles.page = ProfilesPage::Editor;
+            true
+        }
+        Cmd::DeleteProfile => {
+            let Some(id) = profiles.selected_id().map(str::to_string) else {
+                return true;
+            };
+            profiles.pending_delete = Some(id);
+            profiles.error = None;
+            profiles.page = ProfilesPage::ConfirmDelete;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn dispatch_profiles_editor(
+    profiles: &mut ProfilesState,
+    key: KeyEvent,
+) -> bool {
+    let Some(draft) = profiles.editor.as_mut() else {
+        profiles.page = ProfilesPage::List;
+        return true;
+    };
+    // The focused text row claims editing keys before the keymap, so
+    // characters, the cursor keys, and `Backspace` edit instead of
+    // moving rows or cycling providers.
+    if let Some((value, cursor)) = draft.focused_text_mut()
+        && keys::edit_text(value, cursor, key)
+    {
+        return true;
+    }
+    let Some(cmd) = keys::lookup(keys::KeyScope::Profiles, key) else {
+        return false;
+    };
+    match cmd {
+        Cmd::PanelFocusNext | Cmd::NextRow => {
+            draft.move_focus(1);
+            true
+        }
+        Cmd::PrevRow => {
+            draft.move_focus(-1);
+            true
+        }
+        Cmd::ProviderPrev | Cmd::ProviderNext => {
+            let delta = if cmd == Cmd::ProviderPrev { -1 } else { 1 };
+            if draft.focus == ProfileEditorFocus::Provider {
+                draft.provider_type = draft.provider_cycled(delta);
+                draft.rebuild_fields();
+            } else if draft.focused_is_bool() {
+                draft.set_focused_bool(delta > 0);
+            } else {
+                // Rows the arrows do not own (the read-only id) still
+                // move the focus, so the keys are never dead.
+                draft.move_focus(delta);
+            }
+            true
+        }
+        Cmd::SaveProfile | Cmd::PanelApply => save_profile_draft(profiles),
+        Cmd::AddSecret => {
+            draft.add_secret();
+            true
+        }
+        Cmd::RemoveSecret => {
+            draft.remove_secret();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Write the editor draft to the store and return to the list.
+///
+/// A rejected secret row (blank or duplicate name) or a store failure
+/// keeps the editor open with the problem shown in place, so the draft
+/// stays editable for a correction. The messages name secrets but
+/// never carry their values.
+fn save_profile_draft(profiles: &mut ProfilesState) -> bool {
+    let Some(draft) = profiles.editor.as_ref() else {
+        profiles.page = ProfilesPage::List;
+        return true;
+    };
+    if let Some(problem) = draft.validate_secrets() {
+        profiles.error = Some(problem);
+        return true;
+    }
+    let profile = draft.to_profile();
+    let id = profile.id.clone();
+    let existing = draft.existing;
+    // The draft borrow ends here; the write goes through the manager.
+    let result = if existing {
+        profiles.manager.update(profile)
+    } else {
+        profiles.manager.add(profile)
+    };
+    match result {
+        Ok(()) => {
+            profiles.editor = None;
+            profiles.error = None;
+            profiles.page = ProfilesPage::List;
+            if let Err(e) = profiles.reload() {
+                profiles.error =
+                    Some(format!("Cannot re-read the profile store: {e}"));
+            }
+        }
+        Err(e) => {
+            profiles.error = Some(format!("Cannot save profile `{id}`: {e}"));
+        }
+    }
+    true
+}
+
+/// Delete the profile the confirmation was opened for and reload the
+/// list; a failure is shown on the list page.
+fn delete_pending_profile(profiles: &mut ProfilesState) {
+    let Some(id) = profiles.pending_delete.take() else {
+        profiles.page = ProfilesPage::List;
+        return;
+    };
+    profiles.page = ProfilesPage::List;
+    match profiles.manager.remove(&id) {
+        Ok(()) => {
+            if let Err(e) = profiles.reload() {
+                profiles.error =
+                    Some(format!("Cannot re-read the profile store: {e}"));
+            }
+        }
+        Err(e) => {
+            profiles.error =
+                Some(format!("Cannot delete profile `{id}`: {e}"));
+        }
+    }
+}
+
 /// Handle a key press on the welcome screen.
 ///
 /// The welcome screen owns only `n` (open the new-comparison prompt); any
@@ -1753,7 +2464,14 @@ pub(crate) fn dispatch_welcome_key(key: KeyEvent) -> bool {
 /// App-level, like the session browser: the prompt works on the welcome
 /// screen, where no session could carry it. Any open session modal is
 /// dropped first, so the prompt never coexists with another modal.
+///
+/// The profile pickers are seeded with the ids of the default store; an
+/// unreadable store yields no choices, leaving `Auto` (the pre-picker
+/// behavior) as the only option on both sides.
 pub(crate) fn open_new_session() {
+    let available = ProfileManager::open_default()
+        .map(|manager| profile_ids_for(&manager))
+        .unwrap_or_default();
     let state = APP_STATE.state();
     let mut app = state.write();
     if let Some(session) = app.active_mut()
@@ -1761,16 +2479,32 @@ pub(crate) fn open_new_session() {
     {
         session.ui.mode = SessionMode::Normal;
     }
-    app.new_session = Some(NewSessionDraft::default());
+    app.new_session = Some(NewSessionDraft {
+        available_profiles: available,
+        ..Default::default()
+    });
+}
+
+/// The stored profile ids in the order the new-comparison pickers cycle
+/// them (sorted, `Auto` added by the picker itself). A store that cannot
+/// be read lists no ids instead of failing the prompt.
+fn profile_ids_for(manager: &ProfileManager) -> Vec<String> {
+    let mut ids: Vec<String> = match manager.list() {
+        Ok(profiles) => profiles.into_iter().map(|p| p.id).collect(),
+        Err(_) => return Vec::new(),
+    };
+    ids.sort();
+    ids
 }
 
 /// Route a key to the open new-comparison prompt.
 ///
 /// The prompt's exclusive input layer dispatches every key here while it
-/// is open (mirroring [`dispatch_save_key`]): `Esc` closes, `Tab` switches
-/// the focused buffer, `Enter` submits, and every other key edits the
-/// focused buffer. Returns `true` when the prompt consumed the key; `false`
-/// lets the key fall through to lower layers.
+/// is open (mirroring [`dispatch_save_key`]): `Esc` closes, `Tab` cycles
+/// the focused row, `Enter` submits, the arrow keys cycle the focused
+/// profile picker, and every other key edits the focused buffer. Returns
+/// `true` when the prompt consumed the key; `false` lets the key fall
+/// through to lower layers.
 pub(crate) fn dispatch_new_session_key(key: KeyEvent) -> bool {
     let submit = {
         let state = APP_STATE.state();
@@ -1784,7 +2518,13 @@ pub(crate) fn dispatch_new_session_key(key: KeyEvent) -> bool {
                 None
             }
             KeyCode::Tab => {
-                draft.focus = draft.focus.other();
+                draft.focus = draft.focus.next();
+                None
+            }
+            KeyCode::Left | KeyCode::Right
+                if draft.focus.is_profile_picker() =>
+            {
+                draft.cycle_profile(key.code == KeyCode::Right);
                 None
             }
             KeyCode::Enter => Some(()),
@@ -1816,9 +2556,9 @@ pub(crate) fn dispatch_new_session_key(key: KeyEvent) -> bool {
 /// correction. `Enter` while a resolution is still in flight is ignored, so
 /// a double press cannot open two sessions.
 pub(crate) fn submit_new_session() {
-    // Snapshot the typed buffers and mark the draft as resolving under a
-    // single write lock.
-    let (left, right) = {
+    // Snapshot the typed buffers and picked profiles and mark the draft
+    // as resolving under a single write lock.
+    let (left, left_profile, right, right_profile) = {
         let state = APP_STATE.state();
         let mut app = state.write();
         let Some(draft) = app.new_session.as_mut() else {
@@ -1836,12 +2576,24 @@ pub(crate) fn submit_new_session() {
             return;
         }
         draft.resolving = true;
-        (left, right)
+        (
+            left,
+            draft.left_profile.clone(),
+            right,
+            draft.right_profile.clone(),
+        )
     };
     // Resolution and validation run outside any lock; only once the pair
     // validated does the prompt close and the comparison open.
     tokio::spawn(async move {
-        let action = match resolve_new_session_pair(&left, &right).await {
+        let action = match resolve_new_session_pair(
+            &left,
+            left_profile.as_deref(),
+            &right,
+            right_profile.as_deref(),
+        )
+        .await
+        {
             Ok((left, right, true)) => SessionAction::OpenDir { left, right },
             Ok((left, right, false)) => {
                 SessionAction::OpenFile { left, right }
@@ -2105,6 +2857,55 @@ pub(crate) fn load_saved_session(name: String) {
     process_session_action(SessionAction::LoadSession { path });
 }
 
+/// Start a comparison of the snapshot `listing` against its live tree
+/// and close the browser.
+///
+/// Dispatched by the snapshot browser's `Select` on `Enter` (issue #171):
+/// the browser closes so the modal — and later the busy indicator — own
+/// the screen while the live capture runs.
+pub(crate) fn compare_snapshot(listing: SnapshotListing) {
+    {
+        let state = APP_STATE.state();
+        let mut app = state.write();
+        if app.snapshot_browser.is_none() {
+            return;
+        }
+        app.snapshot_browser = None;
+    }
+    process_session_action(SessionAction::CompareSnapshot {
+        path: listing.path,
+    });
+}
+
+/// Close the snapshot diff modal.
+pub(crate) fn close_snapshot_diff() {
+    APP_STATE.state().write().snapshot_diff = None;
+}
+
+/// Move the snapshot diff modal's selection by `delta` rows, clamped.
+pub(crate) fn move_snapshot_diff_selection(delta: isize) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        view.move_selection(delta);
+    }
+}
+
+/// Select the given change row in the snapshot diff modal, clamped.
+///
+/// Dispatched by the diff modal's table on a mouse click; clicking the
+/// already-selected row moves nothing.
+pub(crate) fn select_snapshot_diff_row(index: usize) {
+    let state = APP_STATE.state();
+    let mut app = state.write();
+    if let Some(view) = &mut app.snapshot_diff {
+        let count = view.row_count();
+        if count > 0 {
+            view.selected = index.min(count - 1);
+        }
+    }
+}
+
 /// Toggle or cycle the settings modal entry `item`.
 ///
 /// Dispatched by the settings modal's `Select` on `Enter`; the modal stays
@@ -2291,29 +3092,42 @@ pub(crate) fn submit_command(input: String) -> bool {
             }
         }
         "filter" => {
-            let pattern = arg.trim();
-            let compiled = if pattern.is_empty() {
+            // The argument is the full filter token list (see the
+            // library's `compile_filters`); an empty argument clears the
+            // filter.
+            let tokens = arg.trim();
+            let def = FilterDef {
+                pattern: tokens.to_string(),
+                ..Default::default()
+            };
+            let filter = if def.tokens().is_empty() {
                 None
             } else {
-                match NamePattern::new(pattern) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        report_error(format!(
-                            "Invalid filter pattern `{pattern}`: {e}"
-                        ));
-                        return true;
+                match def.compile() {
+                    Some(filter) => {
+                        let errors = filter.set.compilation_errors();
+                        if errors.is_empty() {
+                            Some(filter)
+                        } else {
+                            report_error(format!(
+                                "Invalid filter `{tokens}`: {}",
+                                errors.join("; ")
+                            ));
+                            return true;
+                        }
                     }
+                    None => None,
                 }
             };
             if let Some(session) = APP_STATE.state().write().active_mut() {
-                session.ui.name_filter = compiled;
+                session.ui.name_filter = filter;
                 session.set_cursor(Some(0));
             }
         }
         "help" => toggle_help(),
         _ => report_error(format!(
             "Unknown command `{name}`. Available: reload, sync, filter \
-             <pattern>, help"
+             <tokens>, help"
         )),
     }
     true
@@ -2628,6 +3442,14 @@ pub(crate) fn confirm_menu_item() -> MenuOutcome {
                     drop(app);
                     open_new_session();
                     return MenuOutcome::Handled;
+                } else if cmd == Cmd::OpenProfiles {
+                    // App-level command: profiles are global, so the
+                    // manager works on the welcome screen too. Drop the
+                    // guard first; the opener takes the state lock
+                    // itself.
+                    drop(app);
+                    open_profiles();
+                    return MenuOutcome::Handled;
                 } else if cmd == Cmd::CloseAllSessions {
                     // App-level command: close every tab and land on the
                     // welcome screen. Deliberately not a quit and not
@@ -2680,6 +3502,10 @@ pub(crate) fn paste_into_mode(text: &str) -> bool {
             NewSessionFocus::Left => (&mut draft.left, &mut draft.left_cursor),
             NewSessionFocus::Right => {
                 (&mut draft.right, &mut draft.right_cursor)
+            }
+            // A paste cannot choose a profile; the pickers only cycle.
+            NewSessionFocus::LeftProfile | NewSessionFocus::RightProfile => {
+                return false;
             }
         };
         // The whole buffer is replaced, so the caret lands at the end of
@@ -2859,6 +3685,15 @@ pub(crate) fn cancel_quit() {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use cocomo_lib::{
+        EntryInfo,
+        filter::{OtherFilters, compile_filters},
+    };
     use ratatui_kit::crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
@@ -2896,6 +3731,199 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TuiError::Lib(_)));
+    }
+
+    /// A compiled [`FilterSet`] whose only criterion is a content regex.
+    fn content_set(regex: &str) -> FilterSet {
+        compile_filters(
+            "",
+            &[],
+            OtherFilters {
+                regular_expression: Some(regex.to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("content regex compiles")
+    }
+
+    /// A file entry with an optional side; `None` content marks the side
+    /// as absent, otherwise the recorded size (for cap tests) is 1.
+    fn scan_file(
+        name: &str,
+        left: Option<&str>,
+        right: Option<&str>,
+    ) -> DirEntry {
+        let info = |content: Option<&str>| {
+            content.map(|_| EntryInfo {
+                name: name.to_string(),
+                path: name.to_string(),
+                size: 1,
+                ..Default::default()
+            })
+        };
+        DirEntry {
+            name: name.to_string(),
+            status: DirEntryStatus::Equal,
+            left: info(left),
+            right: info(right),
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        }
+    }
+
+    /// A directory entry whose children are `sub`.
+    fn scan_dir(name: &str, sub: Vec<DirEntry>) -> DirEntry {
+        DirEntry {
+            name: name.to_string(),
+            status: DirEntryStatus::Equal,
+            left: Some(EntryInfo {
+                name: name.to_string(),
+                path: name.to_string(),
+                is_dir: true,
+                ..Default::default()
+            }),
+            right: Some(EntryInfo {
+                name: name.to_string(),
+                path: name.to_string(),
+                is_dir: true,
+                ..Default::default()
+            }),
+            center: None,
+            sub_entries: Some(std::sync::Arc::new(DirComparison {
+                entries: sub,
+                ..Default::default()
+            })),
+            name_conflict: false,
+        }
+    }
+
+    /// The reader half of [`fake_reader`]: an injected side-content map,
+    /// paired with the log of `(side, path)` reads it recorded.
+    type FakeReader = (
+        Box<dyn Fn(usize, String) -> std::future::Ready<Option<String>>>,
+        Arc<Mutex<Vec<(usize, String)>>>,
+    );
+
+    /// An injected reader over a fixed side-content map, recording every
+    /// `(side, path)` it was asked to read.
+    fn fake_reader(contents: &[(&str, &[Option<&str>])]) -> FakeReader {
+        let map: HashMap<(usize, String), Option<String>> = contents
+            .iter()
+            .flat_map(|(path, sides)| {
+                sides.iter().enumerate().filter_map(move |(side, c)| {
+                    c.map(|c| ((side, (*path).to_owned()), Some(c.to_owned())))
+                })
+            })
+            .collect();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let reads_in = Arc::clone(&reads);
+        let reader = move |side: usize, rel: String| {
+            reads_in.lock().unwrap().push((side, rel.clone()));
+            std::future::ready(map.get(&(side, rel)).cloned().flatten())
+        };
+        (Box::new(reader), reads)
+    }
+
+    #[tokio::test]
+    async fn content_scan_matches_either_side() {
+        let entries = vec![
+            scan_file("left.txt", Some("a TODO here"), Some("clean")),
+            scan_file("both.txt", Some("clean"), Some("clean")),
+            scan_file("right.txt", None, Some("TODO on the right")),
+        ];
+        let (reader, _reads) = fake_reader(&[
+            ("left.txt", &[Some("a TODO here"), Some("clean")]),
+            ("both.txt", &[Some("clean"), Some("clean")]),
+            ("right.txt", &[None, Some("TODO on the right")]),
+        ]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        assert_eq!(
+            matches,
+            ["left.txt", "right.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_scan_marks_ancestor_directories() {
+        let entries = vec![scan_dir(
+            "sub",
+            vec![
+                scan_dir(
+                    "dir",
+                    vec![scan_file("deep.txt", Some("TODO"), None)],
+                ),
+                scan_file("miss.txt", Some("nope"), None),
+            ],
+        )];
+        let (reader, _reads) = fake_reader(&[
+            ("sub/dir/deep.txt", &[Some("TODO"), None]),
+            ("sub/miss.txt", &[Some("nope"), None]),
+        ]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        // The hit plus its whole ancestor chain; the sibling file and
+        // every unmarked directory stay out.
+        assert_eq!(
+            matches,
+            ["sub", "sub/dir", "sub/dir/deep.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_scan_skips_dirs_and_oversized_files() {
+        let mut huge = scan_file("huge.txt", Some("TODO"), None);
+        huge.left.as_mut().unwrap().size = CONTENT_SCAN_SIZE_CAP + 1;
+        let entries = vec![
+            scan_dir("sub", vec![huge]),
+            scan_file("ok.txt", Some("TODO"), None),
+        ];
+        let (reader, reads) = fake_reader(&[
+            ("sub/huge.txt", &[Some("TODO"), None]),
+            ("ok.txt", &[Some("TODO"), None]),
+        ]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        // The oversized file is never read and never matches; the
+        // directory itself is never read either.
+        let read_paths = reads.lock().unwrap();
+        assert!(!read_paths.iter().any(|(_, p)| p.contains("huge")));
+        assert!(!read_paths.iter().any(|(_, p)| p == "sub"));
+        drop(read_paths);
+        assert_eq!(
+            matches,
+            ["ok.txt"].into_iter().map(String::from).collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_scan_survives_unreadable_sides() {
+        // A `None` from the reader models a missing or unreadable side:
+        // that file misses (when no side yields content) but the scan
+        // keeps going.
+        let entries = vec![
+            scan_file("gone.txt", Some("x"), Some("x")),
+            scan_file("right-hit.txt", Some("x"), Some("TODO")),
+        ];
+        let (reader, _reads) =
+            fake_reader(&[("right-hit.txt", &[None, Some("TODO")])]);
+        let matches =
+            collect_content_matches(&entries, &content_set("TODO"), reader)
+                .await;
+        assert_eq!(
+            matches,
+            ["right-hit.txt"].into_iter().map(String::from).collect()
+        );
     }
 
     #[cfg(unix)]
@@ -3426,6 +4454,119 @@ mod tests {
                 TuiError::UnsupportedSessionType(LibSessionType::DirMerge)
             )),
         }
+    }
+
+    /// Dir-compare config over `left`/`right` with the given filter
+    /// settings; the GUI keeps the filter history in `name_filter`
+    /// (newest entry current) and the editor tokens in `filter_rules`.
+    fn dir_config_with_filter(
+        left: &Path,
+        right: &Path,
+        name_filter: &[&str],
+        filter_rules: &[&str],
+    ) -> SessionConfig {
+        let mut config = dir_config(left, right);
+        config.settings.name_filter =
+            name_filter.iter().map(|t| (*t).to_string()).collect();
+        config.settings.filter_rules =
+            filter_rules.iter().map(|t| (*t).to_string()).collect();
+        config
+    }
+
+    /// Two temp dirs with `keep.rs` on both sides and `skip.txt` as a
+    /// left orphan.
+    fn write_filter_fixture(dir: &Path) {
+        fs_err::create_dir_all(dir.join("left")).unwrap();
+        fs_err::create_dir_all(dir.join("right")).unwrap();
+        fs_err::write(dir.join("left/keep.rs"), "a\n").unwrap();
+        fs_err::write(dir.join("right/keep.rs"), "a\n").unwrap();
+        fs_err::write(dir.join("left/skip.txt"), "b\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_dir_session_restores_filter_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        write_filter_fixture(dir.path());
+        let config = dir_config_with_filter(
+            &dir.path().join("left"),
+            &dir.path().join("right"),
+            &["*.rs"],
+            &["!skip.txt"],
+        );
+
+        let session = create_session_from_config(&config).await.unwrap();
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.pattern, "*.rs");
+        assert_eq!(filter.def.rules, ["!skip.txt"]);
+        assert!(filter.set.compilation_errors().is_empty());
+
+        // The restored tokens are effective: the exclude drops the txt
+        // orphan, the include drops nothing else among the .rs entries.
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["keep.rs"]);
+        assert!(
+            APP_STATE.state().read().error_message.is_none(),
+            "a valid saved filter must not report an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_dir_session_skips_a_broken_token_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        write_filter_fixture(dir.path());
+        // The GUI keeps the current quick pattern as the newest
+        // `name_filter` entry; when it no longer compiles (an invalid
+        // regex behind `re:`), the session still opens, only without the
+        // filter and with a warning.
+        let mut config = dir_config_with_filter(
+            &dir.path().join("left"),
+            &dir.path().join("right"),
+            &["*.rs", "re:("],
+            &[],
+        );
+        config.settings.file_type = "files".into();
+
+        let session = create_session_from_config(&config).await.unwrap();
+        assert!(
+            session.ui.name_filter.is_none(),
+            "a broken saved filter must not be applied"
+        );
+        let error = APP_STATE.state().read().error_message.clone();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|e| e.contains("Ignoring invalid saved filter")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_dir_session_applies_gui_written_tokens() {
+        // GUI token compatibility: patterns saved by the GUI's filter
+        // editor — bare case-sensitive globs with `!` excludes and an
+        // explicit `re:` pattern — load identically in the TUI.
+        let dir = tempfile::tempdir().unwrap();
+        write_filter_fixture(dir.path());
+        let config = dir_config_with_filter(
+            &dir.path().join("left"),
+            &dir.path().join("right"),
+            &["re:keep"],
+            &["!*.txt"],
+        );
+
+        let session = create_session_from_config(&config).await.unwrap();
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert!(filter.set.compilation_errors().is_empty());
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["keep.rs"]);
     }
 
     #[test]
@@ -4082,6 +5223,30 @@ mod tests {
         assert!(!draft.resolving);
     }
 
+    #[tokio::test]
+    async fn confirm_menu_item_opens_the_snapshot_browser() {
+        APP_STATE.set(dir_app_state());
+        open_menu(menu_index("Session"));
+        let sessions = menu::menu_at(menu_index("Session")).unwrap();
+        let snapshots = sessions
+            .entries
+            .iter()
+            .position(|e| e.cmd() == Some(Cmd::OpenSnapshotBrowser))
+            .unwrap();
+        let steps = (0..=snapshots)
+            .filter(|&i| sessions.entries[i].selectable())
+            .count()
+            - 1;
+        move_menu_item(steps as isize);
+        assert_eq!(confirm_menu_item(), MenuOutcome::Handled);
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert_eq!(app.menu, None);
+        // The browser opened at app level; the listing task may already
+        // have filled it, so only the open slot is asserted.
+        assert!(app.snapshot_browser.is_some());
+    }
+
     #[test]
     fn confirm_menu_item_skips_report_without_a_session() {
         APP_STATE.set(AppState::new());
@@ -4147,6 +5312,141 @@ mod tests {
             SessionMode::SaveSession { name, cursor }
                 if name == "left vs right" && *cursor == 13
         ));
+    }
+
+    #[test]
+    fn dispatch_snapshot_browser_key_closes_on_esc_without_a_session() {
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        APP_STATE.set(app);
+        // `Esc` closes the browser even on the welcome screen.
+        assert!(dispatch_snapshot_browser_key(browser_key(KeyCode::Esc)));
+        assert_eq!(APP_STATE.state().read().snapshot_browser, None);
+        // With the browser closed, no key is claimed.
+        assert!(!dispatch_snapshot_browser_key(browser_key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn dispatch_snapshot_browser_key_leaves_navigation_to_the_list() {
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        APP_STATE.set(app);
+        // `j`/`k`/`Enter` belong to the browser's `OptionList` child, so
+        // the dispatch must not claim them and the browser stays open.
+        for code in [KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Enter] {
+            assert!(!dispatch_snapshot_browser_key(browser_key(code)));
+        }
+        assert!(APP_STATE.state().read().snapshot_browser.is_some());
+    }
+
+    #[tokio::test]
+    async fn compare_snapshot_closes_the_browser_and_reports_failures() {
+        use crate::snapshot_model::SnapshotListing;
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        APP_STATE.set(app);
+        compare_snapshot(SnapshotListing {
+            path: "/snaps/missing.snap".into(),
+            id: "11111111-2222-4333-8444-555555555555".into(),
+            created_at: chrono::Local::now(),
+            provider: "file".into(),
+            root: "/srv/data".into(),
+            labels: Vec::new(),
+            entry_count: 0,
+        });
+        // The browser closes right away; the comparison task loads the
+        // file in the background.
+        assert_eq!(APP_STATE.state().read().snapshot_browser, None);
+        // The load of the missing file fails; its error must not be
+        // mistaken for a comparison result.
+        wait_for_tasks().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert!(app.snapshot_diff.is_none());
+        assert!(app.error_message.is_some());
+    }
+
+    #[test]
+    fn close_snapshot_diff_clears_the_view() {
+        let mut app = AppState::new();
+        app.snapshot_diff = Some(diff_view(3));
+        APP_STATE.set(app);
+        close_snapshot_diff();
+        assert!(APP_STATE.state().read().snapshot_diff.is_none());
+    }
+
+    #[test]
+    fn dispatch_snapshot_diff_key_navigates_and_closes() {
+        let mut app = AppState::new();
+        app.snapshot_diff = Some(diff_view(15));
+        APP_STATE.set(app);
+        // Unbound keys fall through to whatever is behind the modal.
+        assert!(!dispatch_snapshot_diff_key(browser_key(KeyCode::Char('x'))));
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Char('j'))));
+        assert_eq!(selected_diff_row(), 1);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Down)));
+        assert_eq!(selected_diff_row(), 2);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Char('k'))));
+        assert_eq!(selected_diff_row(), 1);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::PageDown)));
+        assert_eq!(
+            selected_diff_row(),
+            1 + crate::snapshot_model::DIFF_PAGE_STEP
+        );
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::PageUp)));
+        assert_eq!(selected_diff_row(), 1);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::End)));
+        assert_eq!(selected_diff_row(), 14);
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Home)));
+        assert_eq!(selected_diff_row(), 0);
+        // `Esc` closes the modal; afterwards no key is claimed.
+        assert!(dispatch_snapshot_diff_key(browser_key(KeyCode::Esc)));
+        assert!(APP_STATE.state().read().snapshot_diff.is_none());
+        assert!(!dispatch_snapshot_diff_key(browser_key(KeyCode::Char('j'))));
+    }
+
+    /// A diff view with `rows` added-entry change rows for key tests.
+    fn diff_view(rows: usize) -> crate::snapshot_model::SnapshotDiffView {
+        use cocomo_lib::SnapshotEntryStatus;
+
+        use crate::snapshot_model::{
+            SnapshotDiff, SnapshotDiffRow, SnapshotDiffView, SnapshotListing,
+        };
+        SnapshotDiffView::new(
+            SnapshotListing {
+                path: "/snaps/example.snap".into(),
+                id: "11111111-2222-4333-8444-555555555555".into(),
+                created_at: chrono::Local::now(),
+                provider: "file".into(),
+                root: "/srv/data".into(),
+                labels: Vec::new(),
+                entry_count: rows,
+            },
+            SnapshotDiff {
+                rows: (0..rows)
+                    .map(|i| SnapshotDiffRow {
+                        status: SnapshotEntryStatus::Added,
+                        path: format!("{i}.txt"),
+                        snapshot_size: None,
+                        live_size: Some(i as u64),
+                    })
+                    .collect(),
+                counts: crate::snapshot_model::SnapshotDiffCounts {
+                    added: rows,
+                    ..Default::default()
+                },
+            },
+        )
+    }
+
+    fn selected_diff_row() -> usize {
+        APP_STATE
+            .state()
+            .read()
+            .snapshot_diff
+            .as_ref()
+            .unwrap()
+            .selected
     }
 
     /// A press with no modifiers, for the save-name prompt's layer.
@@ -4256,7 +5556,9 @@ mod tests {
         assert!(dispatch_new_session_key(new_session_key(KeyCode::Char(
             'a'
         ))));
-        // Tab switches to the right buffer; the left buffer is kept.
+        // Two Tabs cross the left picker to the right buffer; the left
+        // buffer is kept.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Tab)));
         assert!(dispatch_new_session_key(new_session_key(KeyCode::Tab)));
         assert!(dispatch_new_session_key(new_session_key(KeyCode::Char(
             'b'
@@ -4276,6 +5578,56 @@ mod tests {
         assert!(!dispatch_new_session_key(new_session_key(KeyCode::Char(
             'x'
         ))));
+    }
+
+    #[test]
+    fn dispatch_new_session_key_cycles_the_focused_picker() {
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            available_profiles: vec!["alpha".into(), "beta".into()],
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        // On a picker row the arrows cycle the choice instead of moving
+        // the cursor, and they claim the key.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Right)));
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Right)));
+        {
+            let state = APP_STATE.state();
+            let app = state.read();
+            let draft = app.new_session.as_ref().unwrap();
+            assert_eq!(draft.left_profile.as_deref(), Some("beta"));
+            assert!(draft.left.is_empty(), "a cycle must not edit a buffer");
+        }
+        // Backward cycles back; Tab leaves the picker alone.
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Left)));
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Tab)));
+        let state = APP_STATE.state();
+        let app = state.read();
+        let draft = app.new_session.as_ref().unwrap();
+        assert_eq!(draft.left_profile.as_deref(), Some("alpha"));
+        assert_eq!(draft.focus, NewSessionFocus::Right);
+    }
+
+    #[test]
+    fn arrows_edit_the_buffers_while_a_buffer_is_focused() {
+        // The arrows only belong to the pickers: on a text row a focused
+        // buffer keeps its cursor-movement keys.
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: "abc".into(),
+            left_cursor: 3,
+            available_profiles: vec!["alpha".into()],
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        assert!(dispatch_new_session_key(new_session_key(KeyCode::Left)));
+        let state = APP_STATE.state();
+        let app = state.read();
+        let draft = app.new_session.as_ref().unwrap();
+        assert_eq!(draft.left_cursor, 2, "the cursor should have moved");
+        assert_eq!(draft.left_profile, None, "the picker must stay Auto");
     }
 
     #[test]
@@ -4328,6 +5680,40 @@ mod tests {
             session.core.right.path(),
             right.canonicalize().unwrap().as_path()
         );
+    }
+
+    #[tokio::test]
+    async fn submit_new_session_opens_local_sides_with_a_stale_profile() {
+        // A picked profile never blocks local sides: resolution ignores
+        // the choice (and the store) for paths, so the session opens.
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+        let mut app = AppState::new();
+        app.new_session = Some(NewSessionDraft {
+            left: left.to_str().unwrap().to_string(),
+            right: right.to_str().unwrap().to_string(),
+            left_profile: Some("alpha".into()),
+            right_profile: Some("beta".into()),
+            available_profiles: vec!["alpha".into(), "beta".into()],
+            ..Default::default()
+        });
+        APP_STATE.set(app);
+        submit_new_session();
+        wait_for_new_session_outcome().await;
+        let state = APP_STATE.state();
+        let app = state.read();
+        assert!(app.error_message.is_none(), "{:?}", app.error_message);
+        assert!(app.new_session.is_none());
+        assert_eq!(app.sessions.len(), 1);
+        let session = &app.sessions[0];
+        // The endpoints stayed local and carry no profile.
+        assert!(session.core.left.is_local());
+        assert!(session.core.right.is_local());
+        assert_eq!(session.core.left.profile_id(), None);
+        assert_eq!(session.core.right.profile_id(), None);
     }
 
     #[tokio::test]
@@ -4450,10 +5836,13 @@ mod tests {
         let right = dir.path().join("right");
         fs_err::create_dir_all(&left).unwrap();
         fs_err::create_dir_all(&right).unwrap();
-        // Two directories: a dir session, with canonicalized paths.
+        // Two directories: a dir session, with canonicalized paths. The
+        // `None` profiles keep the resolver's auto-matching.
         let (l, r, is_dir) = resolve_new_session_pair(
             left.to_str().unwrap(),
+            None,
             right.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap();
@@ -4466,16 +5855,22 @@ mod tests {
         let b = dir.path().join("b.txt");
         fs_err::write(&a, "a").unwrap();
         fs_err::write(&b, "b").unwrap();
-        let (_, _, is_dir) =
-            resolve_new_session_pair(a.to_str().unwrap(), b.to_str().unwrap())
-                .await
-                .unwrap();
+        let (_, _, is_dir) = resolve_new_session_pair(
+            a.to_str().unwrap(),
+            None,
+            b.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!is_dir);
 
         // A mixed pair is rejected.
         let err = resolve_new_session_pair(
             left.to_str().unwrap(),
+            None,
             a.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap_err();
@@ -4491,7 +5886,9 @@ mod tests {
         // A missing path is named in the error.
         let err = resolve_new_session_pair(
             "/definitely-not-here",
+            None,
             right.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap_err();
@@ -4503,7 +5900,9 @@ mod tests {
         // An unsupported scheme is named in the error.
         let err = resolve_new_session_pair(
             "gopher://host.example/pub",
+            None,
             right.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap_err();
@@ -4528,8 +5927,20 @@ mod tests {
             assert_eq!(draft.left, "/pasted/path");
             assert_eq!(draft.left_cursor, "/pasted/path".chars().count());
         }
-        // Tab moves the focus, and the next paste lands in the right
-        // buffer instead.
+        // Tabbing across the left picker to the right buffer moves the
+        // next paste there; on the picker row itself a paste is refused
+        // (the choice cycles with the arrows, it is not typed).
+        dispatch_new_session_key(new_session_key(KeyCode::Tab));
+        assert!(
+            !paste_into_mode("ftp://host/pub"),
+            "a paste cannot choose a profile"
+        );
+        {
+            let state = APP_STATE.state();
+            let app = state.read();
+            let draft = app.new_session.as_ref().unwrap();
+            assert_eq!(draft.left, "/pasted/path", "the paste must not land");
+        }
         dispatch_new_session_key(new_session_key(KeyCode::Tab));
         assert!(paste_into_mode("ftp://host/pub"));
         let state = APP_STATE.state();
@@ -4669,5 +6080,310 @@ mod tests {
         assert_eq!(APP_STATE.state().read().menu, None);
         // Without an open menu the click is inert.
         assert_eq!(pick_menu_item(0), MenuOutcome::Handled);
+    }
+
+    /// A profile state backed by a temp-file store with a known master
+    /// key; the temp dir must outlive the state's renders and saves.
+    fn profiles_state() -> (tempfile::TempDir, ProfilesState) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ProfileManager::new_with_key(
+            dir.path().join("profiles.toml"),
+            vec![0xaau8; 32],
+        );
+        let state = ProfilesState::new(manager).unwrap();
+        (dir, state)
+    }
+
+    /// A stored profile with the given id and FTP host.
+    fn ftp_profile(id: &str, host: &str) -> cocomo_lib::PlainProfile {
+        let mut profile =
+            cocomo_lib::Profile::new(id, cocomo_lib::ProviderType::Ftp);
+        profile.set_setting("host".to_string(), host.to_string());
+        profile
+    }
+
+    fn profiles_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn profiles_key_ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn dispatch_profiles_key_closes_the_modal_on_esc() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+        assert!(APP_STATE.state().read().profiles.is_none());
+        // With the modal closed, no key is claimed.
+        assert!(!dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn dispatch_profiles_list_moves_and_opens_the_editor() {
+        let (dir, manager_seed) = {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = ProfileManager::new_with_key(
+                dir.path().join("profiles.toml"),
+                vec![0xaau8; 32],
+            );
+            manager.add(ftp_profile("dev", "dev.example.com")).unwrap();
+            manager
+                .add(ftp_profile("prod", "prod.example.com"))
+                .unwrap();
+            (dir, manager)
+        };
+        let mut app = AppState::new();
+        app.profiles = Some(ProfilesState::new(manager_seed).unwrap());
+        APP_STATE.set(app);
+        // `j` moves the selection down and `k` back up.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('j'))));
+        let guard = APP_STATE.state();
+        assert_eq!(guard.read().profiles.as_ref().unwrap().selected, 1);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('k'))));
+        let guard = APP_STATE.state();
+        assert_eq!(guard.read().profiles.as_ref().unwrap().selected, 0);
+        // `Enter` opens the editor over the stored profile: the id is
+        // known and immutable, and the host came along decrypted.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Enter)));
+        let guard = APP_STATE.state();
+        let app = guard.read();
+        let profiles = app.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::Editor);
+        let draft = profiles.editor.as_ref().unwrap();
+        assert_eq!(draft.id, "dev");
+        assert!(draft.existing);
+        let host = draft.fields.iter().find(|f| f.key == "host").unwrap();
+        assert_eq!(host.value, "dev.example.com");
+        drop(app);
+        // `Esc` backs out to the list; the modal itself stays open.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.editor.is_none());
+        drop(read);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Esc)));
+        assert!(APP_STATE.state().read().profiles.is_none());
+        drop(dir);
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_types_cycles_and_saves() {
+        let (dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        // `n` opens a blank editor on the first provider kind.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert!(!draft.existing);
+        assert_eq!(draft.provider_type, cocomo_lib::profile::KINDS[0]);
+        drop(read);
+        // Characters edit the focused id buffer; on the editor page they
+        // win over the list's keymap.
+        for c in "dev".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        // `Tab` focuses the provider row, where the arrows cycle the
+        // kind and rebuild the field rows.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Tab)));
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Right)));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert_eq!(draft.provider_type, cocomo_lib::profile::KINDS[1]);
+        assert!(!draft.fields.is_empty());
+        drop(read);
+        // `Ctrl+s` writes the new profile and returns to the list.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let profiles = guard.read().profiles.clone().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.editor.is_none());
+        assert_eq!(profiles.profiles.len(), 1);
+        assert_eq!(profiles.profiles[0].id, "dev");
+        drop(dir);
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_keeps_the_draft_when_saving_fails() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        // A new profile without an id cannot be stored: the editor
+        // stays open and the draft stays editable.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::Editor);
+        assert!(profiles.editor.is_some());
+        assert!(profiles.error.is_some());
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_adds_and_removes_secret_rows() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        // The first kind (FTP) seeds its suggested `password` row.
+        assert_eq!(draft.secrets.len(), 1);
+        assert_eq!(draft.secrets[0].name, "password");
+        drop(read);
+        // `Ctrl+a` appends a blank row with its name focused ...
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('a'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert_eq!(draft.secrets.len(), 2);
+        assert_eq!(draft.secrets[1].name, "");
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretName(1));
+        drop(read);
+        // ... and `Ctrl+x` removes the focused row again.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('x'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let draft = read.profiles.as_ref().unwrap().editor.as_ref().unwrap();
+        assert_eq!(draft.secrets.len(), 1);
+        assert_eq!(draft.secrets[0].name, "password");
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_saves_named_secrets() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        for c in "dev".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        // `Ctrl+a` focuses the new row's name; type a name, `Tab` to
+        // its value row, type the secret, and save.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('a'))));
+        for c in "token".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Tab)));
+        for c in "tok3n".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        let stored = profiles.manager.get_decrypted("dev").unwrap();
+        assert_eq!(stored.secrets.get("token").unwrap(), "tok3n");
+        // The untouched, empty seeded row is not stored.
+        assert!(!stored.secrets.contains_key("password"));
+        assert_eq!(stored.secrets.len(), 1);
+    }
+
+    #[test]
+    fn dispatch_profiles_editor_rejects_duplicate_secret_names() {
+        let (_dir, state) = profiles_state();
+        let mut app = AppState::new();
+        app.profiles = Some(state);
+        APP_STATE.set(app);
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        for c in "dev".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        // A second row typed to the seeded name duplicates it: the
+        // save is refused, the editor stays open, and the error names
+        // the secret without echoing a value.
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('a'))));
+        for c in "password".chars() {
+            assert!(dispatch_profiles_key(profiles_key(KeyCode::Char(c))));
+        }
+        assert!(dispatch_profiles_key(profiles_key_ctrl(KeyCode::Char('s'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::Editor);
+        assert!(profiles.editor.is_some());
+        assert_eq!(
+            profiles.error.as_deref(),
+            Some("Duplicate secret name `password`.")
+        );
+        assert!(profiles.manager.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dispatch_profiles_delete_confirms_and_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ProfileManager::new_with_key(
+            dir.path().join("profiles.toml"),
+            vec![0xaau8; 32],
+        );
+        manager.add(ftp_profile("dev", "dev.example.com")).unwrap();
+        let mut app = AppState::new();
+        app.profiles = Some(ProfilesState::new(manager).unwrap());
+        APP_STATE.set(app);
+        // `x` arms the confirmation naming the selected profile.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('x'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::ConfirmDelete);
+        assert_eq!(profiles.pending_delete.as_deref(), Some("dev"));
+        drop(read);
+        // A foreign key claims itself without answering.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('j'))));
+        assert!(
+            APP_STATE
+                .state()
+                .read()
+                .profiles
+                .as_ref()
+                .unwrap()
+                .pending_delete
+                .is_some()
+        );
+        // `n` cancels and returns to the list.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('n'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.pending_delete.is_none());
+        assert_eq!(profiles.profiles.len(), 1);
+        drop(read);
+        // `y` deletes and reloads the list.
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('x'))));
+        assert!(dispatch_profiles_key(profiles_key(KeyCode::Char('y'))));
+        let guard = APP_STATE.state();
+        let read = guard.read();
+        let profiles = read.profiles.as_ref().unwrap();
+        assert_eq!(profiles.page, ProfilesPage::List);
+        assert!(profiles.profiles.is_empty());
+        drop(read);
+        assert!(
+            APP_STATE
+                .state()
+                .read()
+                .profiles
+                .as_ref()
+                .unwrap()
+                .manager
+                .list()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

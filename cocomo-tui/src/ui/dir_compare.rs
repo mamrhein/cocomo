@@ -108,9 +108,10 @@ pub(super) fn DirCompareView(
                 s.core.id,
                 d.comparison_revision,
                 d.tree_revision,
+                d.content_revision,
                 d.display.show_statuses,
                 d.display.show_hidden,
-                s.ui.name_filter.as_ref().map(|f| f.pattern.clone()),
+                s.ui.name_filter.as_ref().map(|f| f.def.tokens()),
             )
         })
     });
@@ -144,8 +145,12 @@ pub(super) fn DirCompareView(
     let mode = session.ui.mode.clone();
     let show_same = dir.shows_equal();
     let display = dir.display.clone();
-    let name_filter =
-        session.ui.name_filter.as_ref().map(|f| f.pattern.clone());
+    let name_filter = session.ui.name_filter.as_ref().map(|f| f.def.tokens());
+    let has_extra_filter_criteria = session
+        .ui
+        .name_filter
+        .as_ref()
+        .is_some_and(|f| f.def.has_extra_criteria());
     let left_path_str = session.core.left.display().to_string();
     let right_path_str = session.core.right.display().to_string();
     let show_help = app.show_help;
@@ -160,7 +165,7 @@ pub(super) fn DirCompareView(
         )
     });
     let comparison_is_none = dir.comparison.is_none();
-    let sync_notice = dir.sync_notice.clone();
+    let operation_notice = dir.operation_notice.clone();
     let busy_label = app.busy_label();
 
     drop(app);
@@ -173,10 +178,12 @@ pub(super) fn DirCompareView(
         comparison_stats.unwrap_or_else(|| "No data".to_string()),
     ));
 
-    // The skip notice of the last sync run leads the bar until a fresh
-    // comparison drops it; the skipped entries are absent from the table,
-    // so the bar is the only place explaining why they were not synced.
-    if let Some(notice) = sync_notice {
+    // The completion notice of the last directory operation (a sync's
+    // skip notice, a snapshot capture's entry counts) leads the bar until
+    // a fresh comparison drops it; a sync's skipped entries are absent
+    // from the table, so the bar is the only place explaining why they
+    // were not synced.
+    if let Some(notice) = operation_notice {
         let mut spans =
             vec![Span::styled(notice, theme.sync_status), Span::raw("  |  ")];
         spans.append(&mut status_bar_line.spans);
@@ -193,8 +200,15 @@ pub(super) fn DirCompareView(
 
     // The shown filter states render as the table's state-column glyphs,
     // right-aligned in the same row (hidden first, then the status groups
-    // in panel order).
-    let filter_line = filter_symbols(&display, &theme);
+    // in panel order). Extra criteria the glyphs cannot show (type, size,
+    // dates, system files, content regex) append a funnel tag (issue #97,
+    // phase 5).
+    let mut filter_line = filter_symbols(&display, &theme);
+    if has_extra_filter_criteria {
+        filter_line
+            .spans
+            .push(Span::styled(" \u{25bd}", theme.filter_tag));
+    }
 
     // -- Build help bar lines ------------------------------------------------
     // Mode-specific hints stay hand-written (they fit a single line); the

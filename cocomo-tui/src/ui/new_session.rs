@@ -10,10 +10,12 @@
 //! New-comparison prompt: the `n` entry point and Session menu item for
 //! creating a session.
 //!
-//! The prompt edits the two endpoint buffers of the app-level
+//! The prompt edits the app-level
 //! [`NewSessionDraft`](crate::state::NewSessionDraft): a left and a right
-//! path or URL. `Tab` switches which buffer owns the keys (its label
-//! carries the `>` pointer, as in the filter panel), `Enter` submits, and
+//! path or URL, each followed by the profile picker that side
+//! authenticates with. `Tab` cycles which row owns the keys (its label
+//! carries the `>` pointer, as in the filter panel), the arrow keys cycle
+//! the focused picker (`Auto` and the stored ids), `Enter` submits, and
 //! `Esc` closes. Unlike the save-name prompt this one lives at app level,
 //! so it works on the welcome screen, where no session could carry it.
 //!
@@ -22,8 +24,8 @@
 //! editable right away, mirroring
 //! [`SaveInput`](super::save_input::SaveInput).
 //! All keys are forwarded to [`controller::dispatch_new_session_key`],
-//! which edits the focused buffer, cancels on `Esc`, switches focus on
-//! `Tab`, and submits on `Enter`.
+//! which edits the focused buffer, cycles the focused picker, cancels on
+//! `Esc`, switches focus on `Tab`, and submits on `Enter`.
 //!
 //! The child `Input`s are render-only (controlled `tui_input` displays);
 //! the handler above owns the keys, mirroring the `FilterPanel` idiom.
@@ -33,20 +35,25 @@ use ratatui_kit::{
     prelude::*,
     ratatui::{
         layout::{Constraint, Direction},
-        text::Line,
+        text::{Line, Span},
         widgets::Padding,
     },
 };
 
-use super::{filter_panel::focus_line, frame::hint_line, theme::CocomoTheme};
+use super::{
+    filter_panel::{focus_line, focus_marker},
+    frame::hint_line,
+    theme::CocomoTheme,
+};
 use crate::{
     controller::dispatch_new_session_key,
     state::{APP_STATE, NewSessionFocus},
 };
 
-/// Fixed modal height: two border rows, the padding, and the five content
-/// rows (left label, left input, blank, right label, right input).
-const MODAL_HEIGHT: u16 = 9;
+/// Fixed modal height: two border rows, the padding, and the seven
+/// content rows (left label, left input, left picker, blank, right
+/// label, right input, right picker).
+const MODAL_HEIGHT: u16 = 11;
 
 /// New-comparison prompt rendered above the active view.
 #[component]
@@ -93,12 +100,24 @@ pub(super) fn NewSessionModal(
         return element!(Modal(open: false)).into_any();
     };
 
-    // The focused buffer's label carries the `>` pointer and its input the
-    // cursor; the other buffer pads and hides its cursor.
+    // The focused row's label carries the `>` pointer; only the focused
+    // buffer shows its cursor.
     let left_label =
         focus_line("Left:", draft.focus == NewSessionFocus::Left, &theme);
     let right_label =
         focus_line("Right:", draft.focus == NewSessionFocus::Right, &theme);
+    let left_picker = picker_line(
+        "Profile: ",
+        draft.left_profile.as_deref(),
+        draft.focus == NewSessionFocus::LeftProfile,
+        &theme,
+    );
+    let right_picker = picker_line(
+        "Profile: ",
+        draft.right_profile.as_deref(),
+        draft.focus == NewSessionFocus::RightProfile,
+        &theme,
+    );
     let left_input = tui_input::Input::new(draft.left.clone())
         .with_cursor(draft.left_cursor);
     let right_input = tui_input::Input::new(draft.right.clone())
@@ -119,7 +138,8 @@ pub(super) fn NewSessionModal(
                     .style(theme.title)
                     .centered(),
                 bottom_title: hint_line(&[
-                    ("Tab", "side"),
+                    ("Tab", "field"),
+                    ("\u{2190}/\u{2192}", "profile"),
                     ("Enter", "open"),
                     ("Esc", "cancel"),
                 ])
@@ -133,6 +153,7 @@ pub(super) fn NewSessionModal(
                     placeholder: "Path or URL...".to_string(),
                     hide_cursor: draft.focus != NewSessionFocus::Left,
                 )
+                Text(text: left_picker)
                 Text(text: Line::from(""))
                 Text(text: right_label)
                 Input(
@@ -140,10 +161,27 @@ pub(super) fn NewSessionModal(
                     placeholder: "Path or URL...".to_string(),
                     hide_cursor: draft.focus != NewSessionFocus::Right,
                 )
+                Text(text: right_picker)
             }
         }
     )
     .into_any()
+}
+
+/// One profile-picker row: the focus pointer, a static label, and the
+/// current choice — the stored id, or `Auto` (resolver auto-matching,
+/// dimmed like the placeholder) when no profile is picked.
+fn picker_line(
+    label: &'static str,
+    profile: Option<&str>,
+    focused: bool,
+    theme: &CocomoTheme,
+) -> Line<'static> {
+    let choice = match profile {
+        Some(id) => Span::raw(id.to_string()),
+        None => Span::styled("Auto", theme.dim),
+    };
+    Line::from(vec![focus_marker(focused, theme), Span::raw(label), choice])
 }
 
 #[cfg(test)]
@@ -171,7 +209,7 @@ mod tests {
                 NewSessionModal()
             }),
             60,
-            12,
+            13,
             1,
         )
     }
@@ -216,14 +254,14 @@ mod tests {
     #[test]
     fn the_focused_buffer_carries_the_pointer() {
         // The left buffer has focus by default: its label carries the `>`
-        // pointer, the right one pads instead.
+        // pointer, the other rows pad instead.
         let text = buf_text(&render(NewSessionDraft::default()));
         assert!(text.contains("> Left:"), "left pointer missing:\n{text}");
         assert!(
             !text.contains("> Right:"),
             "right must not carry the pointer:\n{text}"
         );
-        // Tab moves the focus to the right buffer.
+        // Focus on the right buffer moves the pointer to its label.
         let draft = NewSessionDraft {
             focus: NewSessionFocus::Right,
             ..Default::default()
@@ -233,6 +271,68 @@ mod tests {
         assert!(
             !text.contains("> Left:"),
             "left must not carry the pointer:\n{text}"
+        );
+    }
+
+    #[test]
+    fn each_side_shows_a_profile_picker_defaulting_to_auto() {
+        let text = buf_text(&render(NewSessionDraft::default()));
+        // Both pickers render, one under each endpoint input, and an
+        // unpicked side shows the `Auto` default.
+        assert_eq!(
+            text.matches("Profile:").count(),
+            2,
+            "one picker per side expected:\n{text}"
+        );
+        assert_eq!(
+            text.matches("Profile: Auto").count(),
+            2,
+            "both pickers should read Auto:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_picked_profile_shows_its_id() {
+        let draft = NewSessionDraft {
+            left_profile: Some("alpha".into()),
+            right_profile: Some("beta".into()),
+            available_profiles: vec!["alpha".into(), "beta".into()],
+            ..Default::default()
+        };
+        let text = buf_text(&render(draft));
+        assert!(
+            text.contains("Profile: alpha"),
+            "left choice missing:\n{text}"
+        );
+        assert!(
+            text.contains("Profile: beta"),
+            "right choice missing:\n{text}"
+        );
+    }
+
+    #[test]
+    fn the_focused_picker_carries_the_pointer() {
+        let draft = NewSessionDraft {
+            focus: NewSessionFocus::RightProfile,
+            ..Default::default()
+        };
+        let text = buf_text(&render(draft));
+        assert!(
+            text.contains("> Profile:"),
+            "picker pointer missing:\n{text}"
+        );
+        assert!(
+            !text.contains("> Left:") && !text.contains("> Right:"),
+            "no other row may carry the pointer:\n{text}"
+        );
+    }
+
+    #[test]
+    fn the_hints_mention_the_profile_picker_keys() {
+        let text = buf_text(&render(NewSessionDraft::default()));
+        assert!(
+            text.contains("\u{2190}/\u{2192}"),
+            "picker cycling hint missing:\n{text}"
         );
     }
 }

@@ -703,21 +703,29 @@ mod tests {
         assert_eq!(buf[(rect.x + 1, rect.y + 2)].symbol(), "\u{25b8}");
         assert_eq!(cell(3, 2).bg, Some(cocomo_palette().selection));
         assert_eq!(buf[(rect.x + 3, rect.y + 2)].symbol(), "O");
-        // The "Swap sides" row (seventh entry) needs a session, so it is
+        // The "Swap sides" row (eighth entry) needs a session, so it is
         // dimmed on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 7)].symbol(), "S");
-        assert_eq!(cell(3, 7).fg, Some(cocomo_palette().fg_dim));
-        // The "Reload" row (eighth entry) also needs a session.
-        assert_eq!(buf[(rect.x + 3, rect.y + 8)].symbol(), "R");
+        assert_eq!(buf[(rect.x + 3, rect.y + 8)].symbol(), "S");
         assert_eq!(cell(3, 8).fg, Some(cocomo_palette().fg_dim));
-        // The "Go up" row (ninth entry) is directory-only and dimmed
-        // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 9)].symbol(), "G");
+        // The "Reload" row (ninth entry) also needs a session.
+        assert_eq!(buf[(rect.x + 3, rect.y + 9)].symbol(), "R");
         assert_eq!(cell(3, 9).fg, Some(cocomo_palette().fg_dim));
-        // The "Report…" row (eleventh entry) is directory-only and dimmed
-        // on the welcome screen.
-        assert_eq!(buf[(rect.x + 3, rect.y + 11)].symbol(), "R");
+        // The "Capture snapshot…" row (tenth entry) is directory-only
+        // and dimmed on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 10)].symbol(), "C");
+        assert_eq!(cell(3, 10).fg, Some(cocomo_palette().fg_dim));
+        // The "Snapshots…" row (eleventh entry) is directory-only and
+        // dimmed on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 11)].symbol(), "S");
         assert_eq!(cell(3, 11).fg, Some(cocomo_palette().fg_dim));
+        // The "Go up" row (twelfth entry) is directory-only and dimmed
+        // on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 12)].symbol(), "G");
+        assert_eq!(cell(3, 12).fg, Some(cocomo_palette().fg_dim));
+        // The "Report…" row (fourteenth entry) is directory-only and
+        // dimmed on the welcome screen.
+        assert_eq!(buf[(rect.x + 3, rect.y + 14)].symbol(), "R");
+        assert_eq!(cell(3, 14).fg, Some(cocomo_palette().fg_dim));
         // The box is drawn closed on the right, i.e. it is wide enough for
         // its longest label.
         assert_eq!(

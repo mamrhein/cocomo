@@ -19,22 +19,27 @@
 
 use std::{
     collections::HashSet,
+    fmt,
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use chrono::{DateTime, Utc};
 pub use cocomo_lib::TextSide;
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, Grammar,
     MergedDiffRow, MergedRowStatus, SessionSettings, SummaryBucket,
     SyncOperation, SyncResult, TextCompareSettings, TextContentEdit, TextDiff,
     TransferAction, TransferItem, WhitespaceMode, compare_texts,
-    filter::DisplayFilters,
+    filter::{
+        DisplayFilters, FileTypeFilter, FilterSet, OtherFilters,
+        compile_filters,
+    },
+    format_size, parse_size,
     report::{ReportConfig, ReportFormat},
     resolve_copy_options, resolve_follow_links,
 };
 use ratatui_kit::{Atom, components::table::TableState};
-use regex::RegexBuilder;
 
 use crate::menu::MenuView;
 
@@ -420,66 +425,392 @@ impl SessionMode {
     }
 }
 
-/// A compiled, case-insensitive regex used as the directory view's name
-/// filter.
+/// A compiled session filter over directory entries.
 ///
-/// The pattern text is kept alongside the compiled form so the filter can
-/// be displayed, edited, persisted, and compared cheaply (`PartialEq`
-/// compares the text only, since `Regex` is not comparable).
+/// `def` keeps the raw tokens and typed criteria so the filter can be
+/// displayed, re-seeded into the filter panel, persisted, and compared
+/// cheaply; `set` is the compiled form that [`Self::def`]'s criteria are
+/// evaluated through.
 #[derive(Clone, Debug)]
-pub struct NamePattern {
-    /// The pattern text as the user entered it.
-    pub pattern: String,
-    /// The case-insensitive compiled form.
-    regex: regex::Regex,
+pub struct SessionFilter {
+    /// The filter criteria in their raw form.
+    pub def: FilterDef,
+    /// The compiled form of `def`.
+    pub set: FilterSet,
 }
 
-impl NamePattern {
-    /// Compile `pattern` into a case-insensitive name filter.
-    pub fn new(pattern: impl Into<String>) -> Result<Self, regex::Error> {
-        let pattern = pattern.into();
-        let regex =
-            RegexBuilder::new(&pattern).case_insensitive(true).build()?;
-        Ok(Self { pattern, regex })
-    }
-
-    /// Returns `true` when `name` matches the pattern.
-    pub fn is_match(&self, name: &str) -> bool {
-        self.regex.is_match(name)
-    }
-}
-
-impl PartialEq for NamePattern {
+impl PartialEq for SessionFilter {
+    /// Compares the raw criteria only, since `FilterSet` is not
+    /// comparable and two compiled forms of equal criteria are equal.
     fn eq(&self, other: &Self) -> bool {
-        self.pattern == other.pattern
+        self.def == other.def
+    }
+}
+
+/// The raw filter criteria of a folder session, mirroring
+/// [`cocomo_lib::session::SessionSettings`] so a filter round-trips
+/// through a saved session without re-parsing.
+///
+/// `pattern` holds the quick-pattern token string; `rules` holds extra
+/// tokens, one per entry, mirroring the GUI's `filter_rules` field. The
+/// GUI and TUI share these settings fields, so the token forms must stay
+/// compatible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilterDef {
+    /// Whitespace-separated filter tokens (see
+    /// [`compile_filters`](cocomo_lib::filter::compile_filters)).
+    pub pattern: String,
+    /// Extra filter tokens, one per entry.
+    pub rules: Vec<String>,
+    /// File-type criterion.
+    pub file_type: FileTypeFilter,
+    /// Hide operating-system metadata entries.
+    pub ignore_system: bool,
+    /// Inclusive minimum size in bytes.
+    pub size_min: Option<u64>,
+    /// Inclusive maximum size in bytes.
+    pub size_max: Option<u64>,
+    /// Inclusive earliest modification date.
+    pub date_after: Option<DateTime<Utc>>,
+    /// Inclusive latest modification date.
+    pub date_before: Option<DateTime<Utc>>,
+    /// Content-regex criterion (matches file content).
+    pub content: Option<String>,
+}
+
+/// Inclusive `(after, before)` modification-date bounds, the shared shape
+/// of the panel's parsed and seeded date criteria.
+type DateBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
+impl FilterDef {
+    /// Read the filter criteria out of session settings.
+    ///
+    /// The GUI stores the quick pattern as the newest entry of
+    /// [`SessionSettings::name_filter`] (oldest first, the full token
+    /// string per entry) and the filter editor tokens in `filter_rules`,
+    /// so loading follows the same convention. A date string that does
+    /// not parse as RFC 3339 drops that criterion instead of failing
+    /// the load.
+    pub fn from_settings(settings: &SessionSettings) -> Self {
+        let date = |value: &Option<String>| {
+            value
+                .as_deref()
+                .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                .map(|ts| ts.with_timezone(&Utc))
+        };
+        Self {
+            pattern: settings.name_filter.last().cloned().unwrap_or_default(),
+            rules: settings.filter_rules.clone(),
+            file_type: file_type_from_name(&settings.file_type),
+            ignore_system: settings.ignore_system,
+            size_min: settings.size_min,
+            size_max: settings.size_max,
+            date_after: date(&settings.date_after),
+            date_before: date(&settings.date_before),
+            content: settings.content_filter.clone(),
+        }
+    }
+
+    /// Whether any criterion beyond the name tokens is active.
+    ///
+    /// The tree's status glyphs already report the name filter, so the
+    /// extra-filter status indicator fires only on the criteria they
+    /// cannot show: file type, system-file hiding, size, dates and the
+    /// content regex (issue #97, phase 5).
+    pub fn has_extra_criteria(&self) -> bool {
+        self.file_type != FileTypeFilter::All
+            || self.ignore_system
+            || self.size_min.is_some()
+            || self.size_max.is_some()
+            || self.date_after.is_some()
+            || self.date_before.is_some()
+            || self.content.is_some()
+    }
+
+    /// Returns the quick-pattern and rule tokens as one token list.
+    ///
+    /// Tokens never contain whitespace, so joining the pattern and the
+    /// rules with a space and re-splitting it is lossless; the filter
+    /// panel seeds its single field with the result.
+    pub fn tokens(&self) -> String {
+        let mut tokens = self.pattern.clone();
+        for rule in &self.rules {
+            if !tokens.is_empty() {
+                tokens.push(' ');
+            }
+            tokens.push_str(rule);
+        }
+        tokens
+    }
+
+    /// The settings-compatible rules list: the quick-pattern tokens as
+    /// individual entries, kept for the `filter_rules` persistence field.
+    pub fn rule_tokens(&self) -> impl Iterator<Item = String> + '_ {
+        self.pattern
+            .split_whitespace()
+            .chain(self.rules.iter().map(String::as_str))
+            .map(str::to_owned)
+    }
+
+    /// Build the [`OtherFilters`] the criteria select.
+    ///
+    /// The persisted size and date bounds are inclusive; `OtherFilters`
+    /// uses half-open ranges, so the inclusive ends become the next
+    /// value. A `u64::MAX` size or a date at `DateTime::MAX` stays
+    /// open-ended rather than wrapping.
+    fn other_filters(&self) -> OtherFilters {
+        let size_range = match (self.size_min, self.size_max) {
+            (Some(min), Some(max)) => Some(min..max.saturating_add(1)),
+            (Some(min), None) => Some(min..u64::MAX),
+            (None, Some(max)) => Some(0..max.saturating_add(1)),
+            (None, None) => None,
+        };
+        let date_range = match (self.date_after, self.date_before) {
+            (Some(after), Some(before)) => {
+                let end = before
+                    .checked_add_signed(chrono::Duration::nanoseconds(1))
+                    .unwrap_or(before);
+                Some(after..end)
+            }
+            (Some(after), None) => Some(after..DateTime::<Utc>::MAX_UTC),
+            (None, Some(before)) => Some(
+                DateTime::<Utc>::MIN_UTC
+                    ..before
+                        .checked_add_signed(chrono::Duration::nanoseconds(1))
+                        .unwrap_or(before),
+            ),
+            (None, None) => None,
+        };
+        OtherFilters {
+            size_range,
+            date_range,
+            file_type: self.file_type,
+            status: Vec::new(),
+            regular_expression: self.content.clone(),
+            ignore_hidden: false,
+            ignore_system: self.ignore_system,
+        }
+    }
+
+    /// The size bounds as the panel's `min..max` text (the inverse of
+    /// [`Self::parse_sizes`]), empty when no bound is set.
+    pub fn size_text(&self) -> String {
+        match (self.size_min, self.size_max) {
+            (Some(min), Some(max)) => {
+                format!("{}..{}", format_size(min), format_size(max))
+            }
+            (Some(min), None) => format!("{}..", format_size(min)),
+            (None, Some(max)) => format!("..{}", format_size(max)),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The date bounds as the panel's `after..before` text (the inverse
+    /// of [`Self::parse_dates`]), empty when no bound is set. Dates are
+    /// rendered as plain `YYYY-MM-DD`; a time component is only produced
+    /// when the bound does not fall on midnight.
+    pub fn date_text(&self) -> String {
+        let date = |ts: &DateTime<Utc>| {
+            let midnight = ts.date_naive().and_hms_opt(0, 0, 0).unwrap();
+            if ts.naive_utc() == midnight {
+                ts.format("%Y-%m-%d").to_string()
+            } else {
+                ts.to_rfc3339()
+            }
+        };
+        match (self.date_after, self.date_before) {
+            (Some(after), Some(before)) => {
+                format!("{}..{}", date(&after), date(&before))
+            }
+            (Some(after), None) => format!("{}..", date(&after)),
+            (None, Some(before)) => format!("..{}", date(&before)),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// The content regex, or the empty string when no criterion is set.
+    pub fn content_text(&self) -> String {
+        self.content.clone().unwrap_or_default()
+    }
+
+    /// Parse the panel's `min..max` size text into the inclusive bounds.
+    ///
+    /// Both ends are optional (`..500k`, `10k..`, `10k..500k`); a single
+    /// number without `..` sets the minimum only. Empty input clears both
+    /// bounds. Each end goes through
+    /// [`human::parse_size`](cocomo_lib::human::parse_size), so plain
+    /// byte counts and `K`/`M`/`G` units are accepted. An unparsable end
+    /// or a minimum above the maximum is a `String` error.
+    pub fn parse_sizes(
+        text: &str,
+    ) -> Result<(Option<u64>, Option<u64>), String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok((None, None));
+        }
+        let parse_end = |end: &str| -> Result<Option<u64>, String> {
+            let end = end.trim();
+            if end.is_empty() {
+                return Ok(None);
+            }
+            parse_size(end)
+                .map(Some)
+                .map_err(|e| format!("invalid size {end:?}: {e}"))
+        };
+        let (min, max) = match text.split_once("..") {
+            Some((min, max)) => (parse_end(min)?, parse_end(max)?),
+            None => (parse_end(text)?, None),
+        };
+        if let (Some(min), Some(max)) = (min, max)
+            && min > max
+        {
+            return Err("minimum size above maximum".to_string());
+        }
+        Ok((min, max))
+    }
+
+    /// Parse the panel's `after..before` date text into the inclusive
+    /// bounds.
+    ///
+    /// Both ends are optional, like in [`Self::parse_sizes`], and each
+    /// end accepts `YYYY-MM-DD` (midnight UTC) or a full RFC 3339
+    /// timestamp. An unparsable end or a minimum date above the maximum
+    /// is a `String` error.
+    pub fn parse_dates(text: &str) -> Result<DateBounds, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok((None, None));
+        }
+        let parse_end = |end: &str| -> Result<Option<DateTime<Utc>>, String> {
+            let end = end.trim();
+            if end.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(date) =
+                chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d")
+            {
+                let midnight =
+                    date.and_hms_opt(0, 0, 0).expect("midnight is valid");
+                return Ok(Some(midnight.and_utc()));
+            }
+            DateTime::parse_from_rfc3339(end)
+                .map(|ts| Some(ts.with_timezone(&Utc)))
+                .map_err(|_| {
+                    format!("invalid date {end:?} (expected YYYY-MM-DD)")
+                })
+        };
+        let (after, before) = match text.split_once("..") {
+            Some((after, before)) => (parse_end(after)?, parse_end(before)?),
+            None => (parse_end(text)?, None),
+        };
+        if let (Some(after), Some(before)) = (after, before)
+            && after > before
+        {
+            return Err("earliest date after latest date".to_string());
+        }
+        Ok((after, before))
+    }
+
+    /// Compile the criteria into a [`SessionFilter`].
+    ///
+    /// Returns `None` when the def carries no criteria at all: an empty
+    /// filter is the absence of a filter, not a filter matching nothing.
+    /// Broken tokens still compile a set carrying
+    /// [`FilterSet::compilation_errors`], so callers can surface them.
+    pub fn compile(&self) -> Option<SessionFilter> {
+        let other = self.other_filters();
+        let set = compile_filters(&self.pattern, &self.rules, other)?;
+        Some(SessionFilter {
+            def: self.clone(),
+            set,
+        })
+    }
+}
+
+/// Map the settings' `file_type` string onto a [`FileTypeFilter`].
+///
+/// The GUI persists the file-type filter as a lowercase string; unknown
+/// values fall back to showing everything, matching the settings default.
+pub(crate) fn file_type_from_name(name: &str) -> FileTypeFilter {
+    match name {
+        "files" => FileTypeFilter::Files,
+        "dirs" => FileTypeFilter::Dirs,
+        "symlinks" => FileTypeFilter::Symlinks,
+        _ => FileTypeFilter::All,
+    }
+}
+
+/// The settings-compatible name for `file_type` (the inverse of
+/// [`file_type_from_name`]).
+pub(crate) fn file_type_name(file_type: FileTypeFilter) -> &'static str {
+    match file_type {
+        FileTypeFilter::All => "all",
+        FileTypeFilter::Files => "files",
+        FileTypeFilter::Dirs => "dirs",
+        FileTypeFilter::Symlinks => "symlinks",
     }
 }
 
 /// Which section of the filter panel owns the keys.
+///
+/// The folder panel cycles through every variant (`Tab` in panel order:
+/// pattern, file type, size, date, content, checkboxes); the text panel
+/// only ever holds [`Self::Checks`], as it has no field sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FilterFocus {
-    /// The regex pattern field.
+    /// The filter token field.
     #[default]
     Pattern,
-    /// The "Show items:" checkbox list.
-    Statuses,
+    /// The file-type cycle row.
+    FileType,
+    /// The size-range text field.
+    Size,
+    /// The date-range text field.
+    Date,
+    /// The content-regex text field.
+    Content,
+    /// The "Show items:" checkbox list (the "Show chunks:" list in a
+    /// text session).
+    Checks,
 }
 
 /// Draft state of the filter panel modal (`f`).
 ///
-/// The fields stay `PartialEq` (neither a compiled `Regex` nor
+/// The fields stay `PartialEq` (neither a compiled [`FilterSet`] nor
 /// [`DisplayFilters`] is comparable); `statuses` and `show_hidden` mirror
 /// the two [`DisplayFilters`] fields they will replace on apply, `chunks`
-/// the text view's chunk show-mask. A text session has no name pattern, so
-/// its draft leaves `pattern` empty and the panel drops that section. The
-/// panel applies the draft to the session on `Enter`; an invalid regex
-/// keeps the panel open with [`Self::error`] set.
+/// the text view's chunk show-mask. The folder panel edits five field
+/// sections on top of the checkbox list: the token buffer (`pattern`), the
+/// file-type cycle, the size text (`min..max`, parsed through
+/// [`FilterDef::parse_sizes`]), the date text (`after..before`, parsed
+/// through [`FilterDef::parse_dates`]) and the content regex; each text
+/// field owns its cursor. A text session has no filter tokens, so
+/// its draft leaves the fields empty and the panel drops that section. The
+/// panel applies the draft to the session on `Enter`; an invalid token,
+/// size, date, or regex keeps the panel open with [`Self::error`] set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterDraft {
-    /// Name pattern text.
+    /// Filter token text (see [`compile_filters`] in the library).
     pub pattern: String,
     /// Cursor position within [`Self::pattern`] (character index).
     pub cursor: usize,
+    /// Draft of [`FilterDef::file_type`].
+    pub file_type: FileTypeFilter,
+    /// Size range text (`min..max`), see [`FilterDef::parse_sizes`].
+    pub size: String,
+    /// Cursor position within [`Self::size`] (character index).
+    pub size_cursor: usize,
+    /// Date range text (`after..before`), see
+    /// [`FilterDef::parse_dates`].
+    pub date: String,
+    /// Cursor position within [`Self::date`] (character index).
+    pub date_cursor: usize,
+    /// Content regex text, see [`FilterDef::content`].
+    pub content: String,
+    /// Cursor position within [`Self::content`] (character index).
+    pub content_cursor: usize,
+    /// Draft of [`FilterDef::ignore_system`].
+    pub show_system: bool,
     /// Draft of `DisplayFilters::show_statuses`.
     pub statuses: DirEntryStatus,
     /// Draft of `DisplayFilters::show_hidden`.
@@ -489,9 +820,9 @@ pub struct FilterDraft {
     /// Which section owns the keys.
     pub focus: FilterFocus,
     /// Index of the highlighted checkbox row (into [`FilterRow::rows`])
-    /// while [`FilterFocus::Statuses`] owns the keys.
+    /// while [`FilterFocus::Checks`] owns the keys.
     pub selected: usize,
-    /// Validation message shown in the panel (e.g. an invalid regex).
+    /// Validation message shown in the panel (e.g. a broken `re:` token).
     pub error: Option<String>,
 }
 
@@ -500,6 +831,14 @@ impl Default for FilterDraft {
         Self {
             pattern: String::new(),
             cursor: 0,
+            file_type: FileTypeFilter::All,
+            size: String::new(),
+            size_cursor: 0,
+            date: String::new(),
+            date_cursor: 0,
+            content: String::new(),
+            content_cursor: 0,
+            show_system: true,
             statuses: DirEntryStatus::all(),
             show_hidden: true,
             chunks: ChunkStatus::all(),
@@ -515,6 +854,7 @@ impl FilterDraft {
     pub fn row_shown(&self, row: FilterRow) -> bool {
         match row {
             FilterRow::Hidden => self.show_hidden,
+            FilterRow::System => self.show_system,
             FilterRow::Status(filter) => filter.is_shown(self.statuses),
             FilterRow::Chunk(filter) => filter.is_shown(self.chunks),
         }
@@ -525,6 +865,7 @@ impl FilterDraft {
     pub fn toggle_row(&mut self, row: FilterRow) {
         match row {
             FilterRow::Hidden => self.show_hidden = !self.show_hidden,
+            FilterRow::System => self.show_system = !self.show_system,
             FilterRow::Status(filter) => {
                 self.statuses = filter.toggle(self.statuses);
             }
@@ -532,6 +873,24 @@ impl FilterDraft {
                 self.chunks = filter.toggle(self.chunks);
             }
         }
+    }
+
+    /// Advance the file-type cycle by `delta`, wrapping (`all` → `files` →
+    /// `dirs` → `symlinks` → `all`).
+    pub fn cycle_file_type(&mut self, delta: isize) {
+        const ORDER: [FileTypeFilter; 4] = [
+            FileTypeFilter::All,
+            FileTypeFilter::Files,
+            FileTypeFilter::Dirs,
+            FileTypeFilter::Symlinks,
+        ];
+        let index = ORDER
+            .iter()
+            .position(|kind| *kind == self.file_type)
+            .unwrap_or(0);
+        self.file_type = ORDER[(index as isize + delta)
+            .rem_euclid(ORDER.len() as isize)
+            as usize];
     }
 
     /// Move the checkbox cursor by `delta`, wrapping at both ends.
@@ -746,6 +1105,10 @@ impl StatusFilter {
 pub enum FilterRow {
     /// The hidden (dot-prefixed) entries toggle; not a status bit.
     Hidden,
+    /// The operating-system metadata entries toggle; like [`Self::Hidden`]
+    /// not a status bit, but it drives [`FilterDef::ignore_system`]
+    /// instead of the display mask.
+    System,
     /// A status-class checkbox.
     Status(StatusFilter),
     /// A chunk-group checkbox of the text view.
@@ -754,8 +1117,9 @@ pub enum FilterRow {
 
 impl FilterRow {
     /// The checkbox rows of the folder panel, in panel and menu order.
-    pub const DIR_ROWS: [Self; 8] = [
+    pub const DIR_ROWS: [Self; 9] = [
         Self::Hidden,
+        Self::System,
         Self::Status(StatusFilter::Equal),
         Self::Status(StatusFilter::Different),
         Self::Status(StatusFilter::LeftNewer),
@@ -790,6 +1154,7 @@ impl FilterRow {
     pub fn label(self) -> &'static str {
         match self {
             Self::Hidden => "hidden",
+            Self::System => "system",
             Self::Status(StatusFilter::Equal) => "same / equal",
             Self::Status(StatusFilter::Different) => "different",
             Self::Status(StatusFilter::LeftNewer) => "left newer",
@@ -885,12 +1250,20 @@ pub enum SessionAction {
     GoUp,
     /// Reload the current session's comparison.
     Reload,
+    /// Scan both sides of the active directory session for file content
+    /// matching the session filter's content regex (issue #97, phase 4);
+    /// dispatched when the filter panel applies a draft with a content
+    /// criterion. The results gate the tree rows once the scan finishes.
+    ScanContent,
     /// Plan a sync (dry-run), then ask for approval of the execution in
     /// the confirmation modal.
     PlanSync { operation: SyncOperation },
     /// Execute the planned sync; dispatched when the confirmation modal is
     /// approved.
     ExecuteSync,
+    /// Capture point-in-time snapshots of both endpoints of the active
+    /// directory session into the default snapshot directory (issue #95).
+    CaptureSnapshot,
     /// Write the pending content-level edit of the active text session
     /// back to its files; dispatched when the content-edit confirmation
     /// modal is approved (issue #114).
@@ -906,6 +1279,13 @@ pub enum SessionAction {
     OpenSessionBrowser,
     /// Load a session config from a file.
     LoadSession { path: PathBuf },
+    /// Open the app-level snapshot browser and list snapshot files
+    /// (issue #170).
+    OpenSnapshotBrowser,
+    /// Compare the live tree of the snapshot the browser selected against
+    /// it (issue #171): the controller re-captures the snapshot's provider
+    /// and root, classifies the entries, and opens the diff modal.
+    CompareSnapshot { path: PathBuf },
     /// Execute the transfers the dialog confirmed on the selected entry,
     /// then re-run the comparison so the view reflects the change.
     Transfer { items: Vec<TransferItem> },
@@ -1004,6 +1384,19 @@ pub struct DirView {
     /// Bumped on every expand/collapse. Together with
     /// [`Self::comparison_revision`] keys the dir-row memoization.
     pub tree_revision: u64,
+    /// Relative paths (`/`-separated, comparison-root based) of the files
+    /// whose content matched the active filter's content regex, plus
+    /// their ancestor directories.
+    ///
+    /// This is the result of the async content scan (issue #97, phase 4):
+    /// `None` while no scan result is available — no content regex is
+    /// set, or the scan has not finished — and `Some(set)` gates
+    /// [`SessionView::entry_visible`] while it is current.
+    pub content_matches: Option<HashSet<String>>,
+    /// Bumped on every replacement of [`Self::content_matches`]; part of
+    /// the dir-row memoization key beside [`Self::comparison_revision`]
+    /// and [`Self::tree_revision`].
+    pub content_revision: u64,
     /// Compare file contents (vs. meta data only).
     pub compare_content: bool,
     /// Which entry statuses and hidden entries the tree displays (driven
@@ -1018,13 +1411,13 @@ pub struct DirView {
     /// drives the `sync` command-line command, and is snapshotted by the
     /// execute task).
     pub sync_operation: SyncOperation,
-    /// Completion notice of the last executed sync, shown in the status
-    /// bar.
+    /// Completion notice of the last directory operation (sync, snapshot
+    /// capture), shown in the status bar.
     ///
-    /// Set only when the run left entries untouched because the target
-    /// side alone was newer; a run that skipped nothing and any fresh
-    /// comparison reset it to `None`.
-    pub sync_notice: Option<String>,
+    /// A sync sets it only when the run left entries untouched because the
+    /// target side alone was newer; a run that skipped nothing and any
+    /// fresh comparison reset it to `None`.
+    pub operation_notice: Option<String>,
     /// Per-session override of the global "Follow links" comparison
     /// default. `None` inherits the global default.
     pub follow_links: Option<bool>,
@@ -1082,6 +1475,16 @@ impl DirView {
             },
             global,
         )
+    }
+
+    /// Replace the content-scan results and bump the memoization
+    /// revision so the tree re-derives its rows.
+    ///
+    /// `None` puts the view into the no-result state: the content rule
+    /// is not applied until a scan completes (issue #97, phase 4).
+    pub fn set_content_matches(&mut self, matches: Option<HashSet<String>>) {
+        self.content_matches = matches;
+        self.content_revision += 1;
     }
 }
 
@@ -1367,7 +1770,7 @@ pub struct TextDiffView {
     /// issue #94), shown once in the status bar. Cleared whenever the
     /// diff is replaced, so a stale notice never outlives the diff it
     /// describes; unlike the error path, which reports through the
-    /// `AlertModal`. Modeled on [`DirView::sync_notice`].
+    /// `AlertModal`. Modeled on [`DirView::operation_notice`].
     pub last_patch_result: Option<String>,
 }
 
@@ -1475,8 +1878,8 @@ pub struct UiState {
     pub selection_anchor: Option<usize>,
     /// Current input mode (owns the save-name buffer and the panel drafts).
     pub mode: SessionMode,
-    /// Active name filter. `None` means no filter.
-    pub name_filter: Option<NamePattern>,
+    /// Active session filter. `None` means no filter.
+    pub name_filter: Option<SessionFilter>,
 }
 
 /// Monotonic counter assigning stable ids to sessions.
@@ -1508,13 +1911,15 @@ impl SessionView {
             content: SessionContent::Dir(DirView {
                 comparison: None,
                 comparison_revision: 0,
+                content_matches: None,
+                content_revision: 0,
                 expanded: HashSet::new(),
                 tree_revision: 0,
                 compare_content,
                 display: DisplayFilters::all(),
                 pending_sync: None,
                 sync_operation: SyncOperation::default(),
-                sync_notice: None,
+                operation_notice: None,
                 follow_links: None,
                 copy_preserve_links: None,
                 copy_preserve_mode: None,
@@ -1610,9 +2015,13 @@ impl SessionView {
             // one; the modal cannot be open here, since the session is
             // busy until this task completes.
             dir.pending_sync = None;
+            // It invalidates the content-scan results just the same:
+            // entries may have changed and the scan that produced the
+            // set is stale (issue #97, phase 4).
+            dir.content_matches = None;
             // The notice describes what a previous sync did to the old
             // table; once the table is re-derived it no longer applies.
-            dir.sync_notice = None;
+            dir.operation_notice = None;
             self.set_cursor(Some(0));
         }
     }
@@ -1793,7 +2202,7 @@ impl SessionView {
         };
         let visible: Vec<&DirEntry> = entries
             .iter()
-            .filter(|e| self.entry_visible(dir, e))
+            .filter(|e| self.entry_visible(dir, path_prefix, e))
             .collect();
         let count = visible.len();
         for (i, entry) in visible.into_iter().enumerate() {
@@ -1836,8 +2245,17 @@ impl SessionView {
         }
     }
 
-    /// Whether an entry passes the display and name filters.
-    fn entry_visible(&self, dir: &DirView, entry: &DirEntry) -> bool {
+    /// Whether an entry passes the display, name and content filters.
+    ///
+    /// `path_prefix` is the entry's parent path relative to the
+    /// comparison root (`""` at the top level), used to build the entry's
+    /// relative path for the content-match lookup.
+    fn entry_visible(
+        &self,
+        dir: &DirView,
+        path_prefix: &str,
+        entry: &DirEntry,
+    ) -> bool {
         // Hide entries whose status is switched off in the display filters.
         if !dir.display.should_show(&entry.status) {
             return false;
@@ -1851,14 +2269,31 @@ impl SessionView {
             return false;
         }
 
-        // Apply the name filter (a case-insensitive regex).
+        // Apply the session filter (compiled name tokens and criteria).
         if self
             .ui
             .name_filter
             .as_ref()
-            .is_some_and(|f| !f.is_match(&entry.name))
+            .is_some_and(|f| !f.set.passes_entry(entry))
         {
             return false;
+        }
+
+        // Apply the content criterion from the completed scan's results
+        // (issue #97, phase 4). While `content_matches` is `None` the
+        // rule is not applied — either no content regex is set or the
+        // scan is still running (the busy spinner tells the user). The
+        // scan records matching files *and* their ancestor directories,
+        // so a plain membership test keeps the path to each hit visible.
+        if let Some(matches) = &dir.content_matches {
+            let rel_path = if path_prefix.is_empty() {
+                entry.name.as_str()
+            } else {
+                &format!("{path_prefix}/{}", entry.name)
+            };
+            if !matches.contains(rel_path) {
+                return false;
+            }
         }
 
         true
@@ -2099,33 +2534,56 @@ impl SessionView {
     }
 }
 
-/// Which endpoint buffer of the new-comparison prompt owns the keys.
+/// Which row of the new-comparison prompt owns the keys.
+///
+/// `Tab` cycles the four rows in declaration order (issue #177): each
+/// endpoint buffer is followed by its profile picker, so the fields of
+/// one side stay together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NewSessionFocus {
     /// The left endpoint buffer.
     #[default]
     Left,
+    /// The left profile picker.
+    LeftProfile,
     /// The right endpoint buffer.
     Right,
+    /// The right profile picker.
+    RightProfile,
 }
 
 impl NewSessionFocus {
-    /// The other buffer; `Tab` switches between the two.
-    pub fn other(self) -> Self {
+    /// The next row; `Tab` cycles through the four rows.
+    pub fn next(self) -> Self {
         match self {
-            Self::Left => Self::Right,
-            Self::Right => Self::Left,
+            Self::Left => Self::LeftProfile,
+            Self::LeftProfile => Self::Right,
+            Self::Right => Self::RightProfile,
+            Self::RightProfile => Self::Left,
         }
+    }
+
+    /// Whether the keys address a profile picker rather than a text
+    /// buffer: pickers are cycled with the arrow keys, not edited.
+    pub fn is_profile_picker(self) -> bool {
+        matches!(self, Self::LeftProfile | Self::RightProfile)
     }
 }
 
-/// The open new-comparison prompt's draft: the two endpoint buffers.
+/// The open new-comparison prompt's draft: the two endpoint buffers and
+/// the two profile pickers.
 ///
 /// Modeled on [`SessionMode::SaveSession`]: each buffer carries its own
 /// cursor position (character index), and [`Self::focus`] decides which
-/// buffer the editing keys address. Like [`AppState::session_browser`]
+/// row the editing keys address. Like [`AppState::session_browser`]
 /// the prompt lives at app level, so it works on the welcome screen,
 /// where no session could carry it.
+///
+/// Each side authenticates with `Auto` (no explicit profile: the resolver
+/// auto-matches the store, the pre-picker behavior) or one stored profile
+/// (issue #177). The pickers cycle through `Auto` plus the ids in
+/// [`Self::available_profiles`]; local and zip inputs ignore the choice,
+/// since they need no credentials.
 #[derive(Clone, Debug, Default)]
 pub struct NewSessionDraft {
     /// Left endpoint buffer (a path or URL).
@@ -2136,11 +2594,636 @@ pub struct NewSessionDraft {
     pub right: String,
     /// Cursor position (character index) within `right`.
     pub right_cursor: usize,
-    /// Which buffer owns the editing keys.
+    /// Profile id the left side authenticates with, `None` for `Auto`
+    /// (resolver auto-matching).
+    pub left_profile: Option<String>,
+    /// Profile id the right side authenticates with, `None` for `Auto`.
+    pub right_profile: Option<String>,
+    /// Ids of the stored profiles the pickers cycle through (sorted);
+    /// seeded when the prompt opens. An unreadable store leaves this
+    /// empty, so only `Auto` remains on both sides.
+    pub available_profiles: Vec<String>,
+    /// Which row owns the editing keys.
     pub focus: NewSessionFocus,
     /// Whether a submission is still resolving. `Enter` is ignored while
     /// this is set, so a double press cannot open two sessions.
     pub resolving: bool,
+}
+
+impl NewSessionDraft {
+    /// Cycles the profile choice of the focused picker: `forward` walks
+    /// the choices `Auto` → first id → … → `Auto`, wrapping at both
+    /// ends. Keys on a text row do nothing.
+    pub fn cycle_profile(&mut self, forward: bool) {
+        let current = match self.focus {
+            NewSessionFocus::LeftProfile => &mut self.left_profile,
+            NewSessionFocus::RightProfile => &mut self.right_profile,
+            _ => return,
+        };
+        // The choices are `Auto` at index 0 and every stored id after it;
+        // a selected id that is no longer stored (a profile deleted since
+        // the prompt opened) counts as `Auto`.
+        let choices = self.available_profiles.len() + 1;
+        let index = current
+            .as_ref()
+            .and_then(|id| {
+                self.available_profiles
+                    .iter()
+                    .position(|stored| stored == id)
+            })
+            .map_or(0, |i| i + 1);
+        let next = if forward {
+            (index + 1) % choices
+        } else {
+            (index + choices - 1) % choices
+        };
+        *current = next
+            .checked_sub(1)
+            .map(|i| self.available_profiles[i].clone());
+    }
+}
+
+/// Which line of the profile modal is shown (issue #96).
+///
+/// The three lines share one modal slot: the list of stored profiles is
+/// the home line, the editor opens over it, and the delete confirmation
+/// opens over the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfilesPage {
+    /// The stored profiles.
+    List,
+    /// A new or existing profile being edited.
+    Editor,
+    /// The delete confirmation for the selected profile.
+    ConfirmDelete,
+}
+
+/// Which editor row owns the editing keys (issue #96).
+///
+/// The rows are the id row, the provider row, the provider's fields,
+/// and, for providers with a secret, two rows per secret (its name and
+/// its masked value); `Tab`/`Down`/`Up` cycle through them. Text
+/// editing keys belong to the focused field and never reach the keymap,
+/// so the provider row and the Bool switches are the only rows the
+/// arrow keys adjust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileEditorFocus {
+    /// The id row owns the keys (editable for a new profile only).
+    Id,
+    /// The provider row owns the keys; the arrow keys cycle the kind.
+    Provider,
+    /// The field with this index among the provider's fields.
+    Field(usize),
+    /// The name row of the secret with this index owns the keys.
+    SecretName(usize),
+    /// The masked value row of the secret with this index owns the keys.
+    SecretValue(usize),
+}
+
+/// One settings row of the profile editor.
+#[derive(Clone, Debug)]
+pub struct ProfileFieldDraft {
+    /// The settings key this row writes (see
+    /// [`cocomo_lib::profile::fields_for`]).
+    pub key: &'static str,
+    /// The row label.
+    pub label: &'static str,
+    /// The control kind; `Bool` rows render as a switch and cycle with
+    /// the arrow keys instead of taking text.
+    pub kind: cocomo_lib::profile::FieldKind,
+    /// The current value. For `Bool` rows always `"true"` or `"false"`,
+    /// mirroring how the store writes switches.
+    pub value: String,
+    /// The text cursor within `value` (ignored on `Bool` rows).
+    pub cursor: usize,
+}
+
+/// One encrypted secret row of the profile editor (issue #179).
+///
+/// The name is the key the secret is stored under (`"password"`,
+/// `"key_file"`, or an arbitrary user-chosen name); the value is
+/// plaintext only while the editor is open and is never rendered or
+/// logged in clear. Saving rebuilds the profile's whole secret set
+/// from the rows, so editing a name renames the secret and deleting a
+/// row deletes it.
+#[derive(Clone)]
+pub struct ProfileSecretDraft {
+    /// The secret name.
+    pub name: String,
+    /// The text cursor within `name`.
+    pub name_cursor: usize,
+    /// The secret value ("" = unset); never rendered in clear.
+    pub value: String,
+    /// The text cursor within `value`.
+    pub cursor: usize,
+}
+
+impl fmt::Debug for ProfileSecretDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Show the name but never the value, like the lib's secrets Debug.
+        f.debug_struct("ProfileSecretDraft")
+            .field("name", &self.name)
+            .field(
+                "value",
+                &format_args!("<{} chars>", self.value.chars().count()),
+            )
+            .finish()
+    }
+}
+
+/// A new or edited connection profile (issue #96).
+///
+/// Mirrors [`NewSessionDraft`]: the modal is only mounted while
+/// `AppState::profiles` holds an editor draft, so its exclusive input
+/// layer routes the editing keys to the focused row. Editors load via
+/// the decrypted store read, so the stored secrets carry through an
+/// edit untouched until the user changes them.
+#[derive(Clone, Debug)]
+pub struct ProfileEditorDraft {
+    /// The profile id. Immutable once the profile exists: the store
+    /// keys everything (including the secret encryption) by id.
+    pub id: String,
+    /// The text cursor within `id` (0 while the profile exists, since
+    /// the row is then read-only).
+    pub id_cursor: usize,
+    /// Whether `id` names a stored profile (`update` on save) or a new
+    /// one (`add` on save).
+    pub existing: bool,
+    /// The provider kind, cycled with the arrow keys on its row.
+    pub provider_type: cocomo_lib::ProviderType,
+    /// The settings rows for `provider_type`, in field order. Changing
+    /// the provider rebuilds them, carrying over same-key values.
+    pub fields: Vec<ProfileFieldDraft>,
+    /// The secret rows, shown for providers that have secrets. Saving
+    /// writes exactly these rows (empty ones skipped), so deleting a
+    /// row deletes the stored secret.
+    pub secrets: Vec<ProfileSecretDraft>,
+    /// Which row owns the editing keys.
+    pub focus: ProfileEditorFocus,
+}
+
+/// The open profile modal (issue #96).
+///
+/// Keeps the modal's page, list selection, editor draft, and pending
+/// delete together so every transition is a controller mutation, like
+/// the browser modals. `profiles` caches the store listing (rows,
+/// selection, and delete all address it); it is reloaded after every
+/// save or delete.
+#[derive(Clone, Debug)]
+pub struct ProfilesState {
+    /// The store the modal manages (see [`ProfileManager`]).
+    pub manager: crate::profiles::ProfileManager,
+    /// The line the modal shows.
+    pub page: ProfilesPage,
+    /// Which list row is selected (0 for an empty list).
+    pub selected: usize,
+    /// The cached store listing, sorted by id.
+    pub profiles: Vec<cocomo_lib::StoredProfile>,
+    /// The editor draft while [`ProfilesPage::Editor`] is shown.
+    pub editor: Option<ProfileEditorDraft>,
+    /// An inline error above the current page (store failures shown in
+    /// place, so the draft under an editor failure stays editable).
+    pub error: Option<String>,
+    /// The id awaiting the delete confirmation.
+    pub pending_delete: Option<String>,
+}
+
+impl ProfilesState {
+    /// Opens the modal on the list page with `manager`'s current
+    /// listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`cocomo_lib::ProfileError`] variant when the store
+    /// cannot be read, so the opener can report it instead of showing
+    /// an empty list of the wrong file.
+    pub fn new(
+        manager: crate::profiles::ProfileManager,
+    ) -> std::result::Result<Self, cocomo_lib::ProfileError> {
+        let mut state = Self {
+            manager,
+            page: ProfilesPage::List,
+            selected: 0,
+            profiles: Vec::new(),
+            editor: None,
+            error: None,
+            pending_delete: None,
+        };
+        state.reload()?;
+        Ok(state)
+    }
+
+    /// Reloads the cached listing, keeping the selected profile (or
+    /// clamping to the first row once it is gone).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`cocomo_lib::ProfileError`] variant when the store
+    /// cannot be read; the previous listing stays visible then.
+    pub fn reload(
+        &mut self,
+    ) -> std::result::Result<(), cocomo_lib::ProfileError> {
+        let keep = self.selected_id().map(str::to_string);
+        let mut profiles = self.manager.list()?;
+        profiles.sort_by(|a, b| a.id.cmp(&b.id));
+        self.profiles = profiles;
+        self.selected = match keep {
+            Some(id) => {
+                self.profiles.iter().position(|p| p.id == id).unwrap_or(0)
+            }
+            None => 0,
+        };
+        Ok(())
+    }
+
+    /// The id of the selected list row, `None` for an empty list.
+    pub fn selected_id(&self) -> Option<&str> {
+        self.profiles
+            .get(self.selected)
+            .or_else(|| self.profiles.last())
+            .map(|p| p.id.as_str())
+    }
+}
+
+/// The secret names a profile editor suggests for `kind`, in the order
+/// rows are seeded and named: the login secret the provider resolves
+/// from, plus the private key SFTP can additionally store as a secret.
+fn suggested_secret_names(
+    kind: cocomo_lib::ProviderType,
+) -> &'static [&'static str] {
+    use cocomo_lib::ProviderType;
+    match kind {
+        ProviderType::Ftp | ProviderType::WebDav => &["password"],
+        ProviderType::Sftp => &["password", "key_file"],
+        _ => &[],
+    }
+}
+
+impl ProfileEditorDraft {
+    /// A draft for a new profile, with a row for every suggested
+    /// secret name of `provider_type`.
+    pub fn new(provider_type: cocomo_lib::ProviderType) -> Self {
+        let mut draft = Self {
+            id: String::new(),
+            id_cursor: 0,
+            existing: false,
+            provider_type,
+            fields: Vec::new(),
+            secrets: Vec::new(),
+            focus: ProfileEditorFocus::Id,
+        };
+        // `rebuild_fields` seeds the suggested secret rows as well.
+        draft.rebuild_fields();
+        draft
+    }
+
+    /// A draft editing the decrypted `profile`; the stored secrets
+    /// carry through so saving without touching them keeps them.
+    pub fn from_profile(profile: cocomo_lib::PlainProfile) -> Self {
+        let id = profile.id.clone();
+        let mut draft = Self::new(profile.provider_type);
+        draft.id = id;
+        draft.existing = true;
+        for field in &mut draft.fields {
+            if let Some(value) = profile.setting(field.key) {
+                field.value = value.to_string();
+            }
+        }
+        draft.secrets = profile
+            .secrets
+            .keys()
+            .map(|name| ProfileSecretDraft {
+                name: name.to_string(),
+                name_cursor: 0,
+                value: profile
+                    .secrets
+                    .get(name)
+                    .unwrap_or_default()
+                    .to_string(),
+                cursor: 0,
+            })
+            .collect();
+        draft.seed_suggested_secrets();
+        draft
+    }
+
+    /// Whether the provider takes secrets at all (see
+    /// [`cocomo_lib::profile::has_secret`]): its editor can add rows
+    /// and gets the lib's suggested names seeded.
+    pub fn has_secrets(&self) -> bool {
+        cocomo_lib::profile::has_secret(self.provider_type)
+    }
+
+    /// Appends a row for every suggested secret name that has no row
+    /// yet, so the editor always offers the provider's names without
+    /// the user typing them.
+    fn seed_suggested_secrets(&mut self) {
+        if !self.has_secrets() {
+            return;
+        }
+        for name in suggested_secret_names(self.provider_type) {
+            if !self.secrets.iter().any(|s| s.name == *name) {
+                self.secrets.push(ProfileSecretDraft {
+                    name: (*name).to_string(),
+                    name_cursor: 0,
+                    value: String::new(),
+                    cursor: 0,
+                });
+            }
+        }
+    }
+
+    /// Appends a secret row named with the first suggested name that
+    /// is still free (blank once they are all used, for an arbitrary
+    /// name), focuses the new row, and returns whether the provider
+    /// takes secrets at all.
+    pub fn add_secret(&mut self) -> bool {
+        if !self.has_secrets() {
+            return false;
+        }
+        let name = suggested_secret_names(self.provider_type)
+            .iter()
+            .find(|n| !self.secrets.iter().any(|s| s.name == **n))
+            .unwrap_or(&"")
+            .to_string();
+        let index = self.secrets.len();
+        self.secrets.push(ProfileSecretDraft {
+            name: name.clone(),
+            name_cursor: name.chars().count(),
+            value: String::new(),
+            cursor: 0,
+        });
+        // A blank name gets the focus so the user can type it; a
+        // suggested name skips ahead to the value.
+        self.focus = if name.is_empty() {
+            ProfileEditorFocus::SecretName(index)
+        } else {
+            ProfileEditorFocus::SecretValue(index)
+        };
+        true
+    }
+
+    /// Removes the secret row the focus sits on and moves the focus to
+    /// the value row of the neighbouring secret (or back to the
+    /// provider row once the last one is gone); `false` if the focus
+    /// is not on a secret row.
+    pub fn remove_secret(&mut self) -> bool {
+        let index = match self.focus {
+            ProfileEditorFocus::SecretName(i)
+            | ProfileEditorFocus::SecretValue(i) => i,
+            _ => return false,
+        };
+        if index >= self.secrets.len() {
+            return false;
+        }
+        self.secrets.remove(index);
+        self.focus = if self.secrets.is_empty() {
+            ProfileEditorFocus::Provider
+        } else if index == self.secrets.len() {
+            ProfileEditorFocus::SecretValue(index - 1)
+        } else {
+            ProfileEditorFocus::SecretValue(index)
+        };
+        self.park_cursor();
+        true
+    }
+
+    /// The first secret-name violation, or `None` when the rows can
+    /// be saved: every row with a value needs a name and names must
+    /// be unique. Blank rows are skipped (saving ignores them). The
+    /// message names the offending secret but never carries a value.
+    pub fn validate_secrets(&self) -> Option<String> {
+        let mut names: Vec<&str> = Vec::new();
+        for (i, secret) in self.secrets.iter().enumerate() {
+            let name = secret.name.trim();
+            if name.is_empty() {
+                if secret.value.is_empty() {
+                    continue;
+                }
+                return Some(format!(
+                    "Secret #{} has a value but no name.",
+                    i + 1
+                ));
+            }
+            if names.contains(&name) {
+                return Some(format!("Duplicate secret name `{name}`."));
+            }
+            names.push(name);
+        }
+        None
+    }
+
+    /// The number of editor rows: id and provider, plus the provider's
+    /// fields, plus two rows per secret row (name and value).
+    pub fn row_count(&self) -> usize {
+        2 + self.fields.len() + 2 * self.secrets.len()
+    }
+
+    /// The index of the focused row in the editor's row list.
+    fn focus_index(&self) -> usize {
+        let secrets_start = 2 + self.fields.len();
+        match self.focus {
+            ProfileEditorFocus::Id => 0,
+            ProfileEditorFocus::Provider => 1,
+            ProfileEditorFocus::Field(i) => 2 + i,
+            ProfileEditorFocus::SecretName(i) => secrets_start + 2 * i,
+            ProfileEditorFocus::SecretValue(i) => secrets_start + 2 * i + 1,
+        }
+    }
+
+    /// The row at index `i` of the editor's row list.
+    fn focus_at(&self, i: usize) -> ProfileEditorFocus {
+        let secrets_start = 2 + self.fields.len();
+        if i < secrets_start {
+            match i {
+                0 => ProfileEditorFocus::Id,
+                1 => ProfileEditorFocus::Provider,
+                i => ProfileEditorFocus::Field(i - 2),
+            }
+        } else {
+            let offset = i - secrets_start;
+            if offset % 2 == 0 {
+                ProfileEditorFocus::SecretName(offset / 2)
+            } else {
+                ProfileEditorFocus::SecretValue(offset / 2)
+            }
+        }
+    }
+
+    /// Moves the focus by `delta` rows, wrapping, and parks the text
+    /// cursor at the end of the newly focused value.
+    pub fn move_focus(&mut self, delta: isize) {
+        let rows = self.row_count() as isize;
+        if rows == 0 {
+            self.focus = ProfileEditorFocus::Id;
+            return;
+        }
+        let next =
+            (self.focus_index() as isize + delta).rem_euclid(rows) as usize;
+        self.focus = self.focus_at(next);
+        self.park_cursor();
+    }
+
+    /// Parks the focused row's text cursor at the end of its value —
+    /// the line-editor idiom for moving onto a row. `keys::edit_text`
+    /// keeps the cursor in step while the row is edited.
+    fn park_cursor(&mut self) {
+        if let Some((value, cursor)) = self.focused_text_mut() {
+            *cursor = value.chars().count();
+        }
+    }
+
+    /// The text buffer and cursor of the focused row, `None` on rows
+    /// that take no text (the provider row and Bool switches).
+    pub fn focused_text_mut(&mut self) -> Option<(&mut String, &mut usize)> {
+        match self.focus {
+            ProfileEditorFocus::Id if !self.existing => {
+                Some((&mut self.id, &mut self.id_cursor))
+            }
+            ProfileEditorFocus::Field(i) => match self.fields.get_mut(i) {
+                Some(field)
+                    if field.kind == cocomo_lib::profile::FieldKind::Text =>
+                {
+                    Some((&mut field.value, &mut field.cursor))
+                }
+                _ => None,
+            },
+            ProfileEditorFocus::SecretName(i) => self
+                .secrets
+                .get_mut(i)
+                .map(|s| (&mut s.name, &mut s.name_cursor)),
+            ProfileEditorFocus::SecretValue(i) => self
+                .secrets
+                .get_mut(i)
+                .map(|s| (&mut s.value, &mut s.cursor)),
+            _ => None,
+        }
+    }
+
+    /// Whether the focused row is a `Bool` switch (arrow keys set it
+    /// instead of editing text).
+    pub fn focused_is_bool(&self) -> bool {
+        matches!(
+            self.focus,
+            ProfileEditorFocus::Field(i)
+                if matches!(self.fields.get(i).map(|f| f.kind), Some(cocomo_lib::profile::FieldKind::Bool { .. }))
+        )
+    }
+
+    /// Sets the focused `Bool` row to `value` (ignored elsewhere).
+    pub fn set_focused_bool(&mut self, value: bool) {
+        if let ProfileEditorFocus::Field(i) = self.focus
+            && let Some(field) = self.fields.get_mut(i)
+            && matches!(
+                field.kind,
+                cocomo_lib::profile::FieldKind::Bool { .. }
+            )
+        {
+            field.value = value.to_string();
+        }
+    }
+
+    /// Rebuilds the settings rows for `provider_type`, carrying over
+    /// the value of every same-key row; `Bool` rows start at the kind's
+    /// resolver default.
+    pub fn rebuild_fields(&mut self) {
+        let previous = std::mem::take(&mut self.fields);
+        self.fields = cocomo_lib::profile::fields_for(self.provider_type)
+            .iter()
+            .map(|spec| {
+                let value = match spec.kind {
+                    cocomo_lib::profile::FieldKind::Text => previous
+                        .iter()
+                        .find(|f| f.key == spec.key)
+                        .map(|f| f.value.clone())
+                        .unwrap_or_default(),
+                    cocomo_lib::profile::FieldKind::Bool { default } => {
+                        previous
+                            .iter()
+                            .find(|f| f.key == spec.key)
+                            .map(|f| f.value.clone())
+                            .filter(|v| v == "true" || v == "false")
+                            .unwrap_or_else(|| default.to_string())
+                    }
+                };
+                ProfileFieldDraft {
+                    key: spec.key,
+                    label: spec.label,
+                    kind: spec.kind,
+                    cursor: 0,
+                    value,
+                }
+            })
+            .collect();
+        // Cycling onto a kind with secrets offers its suggested
+        // secret rows; cycling off keeps any rows the draft already
+        // has so their values are never silently dropped.
+        self.seed_suggested_secrets();
+        // Only a focus on a row that no longer exists needs to move
+        // (rows are never dropped here, so this just clamps).
+        if self.secrets.is_empty()
+            && matches!(
+                self.focus,
+                ProfileEditorFocus::SecretName(_)
+                    | ProfileEditorFocus::SecretValue(_)
+            )
+        {
+            self.focus =
+                ProfileEditorFocus::Field(self.fields.len().saturating_sub(1));
+            self.park_cursor();
+        }
+    }
+
+    /// The provider kind after cycling by `delta` through
+    /// [`cocomo_lib::profile::KINDS`].
+    pub fn provider_cycled(&self, delta: isize) -> cocomo_lib::ProviderType {
+        let kinds = cocomo_lib::profile::KINDS;
+        let current = kinds
+            .iter()
+            .position(|k| *k == self.provider_type)
+            .unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(kinds.len() as isize)
+            as usize;
+        kinds[next]
+    }
+
+    /// Builds the profile to write to the store: text values trimmed
+    /// and skipped when empty (matching the GUI editor), bool values
+    /// always written, and the non-empty secret rows collected into
+    /// the profile's `PlainSecrets` (the store encrypts them on the
+    /// way out). Saving writes exactly the named, valued rows, so a
+    /// deleted row deletes the stored secret.
+    pub fn to_profile(&self) -> cocomo_lib::PlainProfile {
+        let mut profile =
+            cocomo_lib::Profile::new(self.id.trim(), self.provider_type);
+        for field in &self.fields {
+            match field.kind {
+                cocomo_lib::profile::FieldKind::Text => {
+                    let value = field.value.trim();
+                    if !value.is_empty() {
+                        profile.set_setting(
+                            field.key.to_string(),
+                            value.to_string(),
+                        );
+                    }
+                }
+                cocomo_lib::profile::FieldKind::Bool { .. } => {
+                    profile.set_setting(
+                        field.key.to_string(),
+                        field.value.clone(),
+                    );
+                }
+            }
+        }
+        for secret in &self.secrets {
+            let name = secret.name.trim();
+            if name.is_empty() || secret.value.is_empty() {
+                continue;
+            }
+            profile.secrets.set(name.to_string(), secret.value.clone());
+        }
+        profile
+    }
 }
 
 /// Top-level application state.
@@ -2168,6 +3251,22 @@ pub struct AppState {
     /// The browser lives at app level (not in a session mode) so it works
     /// on the welcome screen, where no session could carry it.
     pub session_browser: Option<Vec<String>>,
+    /// The open snapshot browser modal.
+    ///
+    /// `None` means the browser is closed; `Some` holds the snapshot
+    /// listings the browser shows, empty until the listing task fills
+    /// them. Like [`AppState::session_browser`] it lives at app level (not
+    /// in a session mode) so it works on the welcome screen, where no
+    /// session could carry it.
+    pub snapshot_browser: Option<Vec<crate::snapshot_model::SnapshotListing>>,
+    /// The open snapshot diff modal (issue #171).
+    ///
+    /// `None` means no comparison result is displayed; `Some` holds the
+    /// [`SnapshotDiffView`] the modal renders: the compared snapshot's
+    /// listing, the classification result, and the row selection. Like
+    /// [`AppState::snapshot_browser`] it lives at app level so a
+    /// comparison result survives closing the last tab.
+    pub snapshot_diff: Option<crate::snapshot_model::SnapshotDiffView>,
     /// The open new-comparison prompt.
     ///
     /// `None` means the prompt is closed; `Some` holds the two endpoint
@@ -2175,6 +3274,13 @@ pub struct AppState {
     /// app level (not in a session mode) so it works on the welcome
     /// screen, where no session could carry it.
     pub new_session: Option<NewSessionDraft>,
+    /// The open profile modal (issue #96).
+    ///
+    /// `None` means the modal is closed; `Some` holds the
+    /// [`ProfilesState`]: page, list selection, and editor draft. Like
+    /// [`AppState::session_browser`] it lives at app level so it works
+    /// on the welcome screen, where no session could carry it.
+    pub profiles: Option<ProfilesState>,
     /// Whether the bottom help bar is shown.
     ///
     /// Hidden by default so the main view area gets the row; toggled with
@@ -2248,7 +3354,10 @@ impl AppState {
             active_tab: 0,
             menu: None,
             session_browser: None,
+            snapshot_browser: None,
+            snapshot_diff: None,
             new_session: None,
+            profiles: None,
             show_help: false,
             show_shortcuts: false,
             error_message: None,
@@ -2422,6 +3531,24 @@ mod tests {
         }
     }
 
+    /// A plain file entry present on both sides (no subtree).
+    fn file_entry(name: &str, status: DirEntryStatus) -> DirEntry {
+        let info = || EntryInfo {
+            name: name.to_string(),
+            path: name.to_string(),
+            ..Default::default()
+        };
+        DirEntry {
+            name: name.to_string(),
+            status,
+            left: Some(info()),
+            right: Some(info()),
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        }
+    }
+
     /// A nested tree for tree tests: dir `a` contains dir `a1` (with
     /// `deep.txt`) and `b.txt`; at the top level there is also `top2.txt`.
     fn nested_tree() -> Vec<DirEntry> {
@@ -2528,20 +3655,20 @@ mod tests {
     }
 
     #[test]
-    fn set_comparison_clears_the_sync_notice() {
+    fn set_comparison_clears_the_operation_notice() {
         let mut session = dir_session();
-        session.dir_mut().unwrap().sync_notice =
+        session.dir_mut().unwrap().operation_notice =
             Some("sync skipped: 2 newer on target".to_string());
 
         // Any fresh comparison invalidates the notice of the previous
         // sync run, whichever path replaces the table.
         session.set_comparison(Some(comparison(&[])));
-        assert_eq!(session.dir().unwrap().sync_notice, None);
+        assert_eq!(session.dir().unwrap().operation_notice, None);
 
-        session.dir_mut().unwrap().sync_notice =
+        session.dir_mut().unwrap().operation_notice =
             Some("sync skipped: 2 newer on target".to_string());
         session.set_comparison_keeping_selection(comparison(&[]));
-        assert_eq!(session.dir().unwrap().sync_notice, None);
+        assert_eq!(session.dir().unwrap().operation_notice, None);
     }
 
     #[test]
@@ -2596,12 +3723,15 @@ mod tests {
     }
 
     #[test]
-    fn new_session_focus_toggles_between_the_buffers() {
-        // `Tab` switches between the two endpoint buffers; the toggle is
-        // its own inverse.
-        assert_eq!(NewSessionFocus::Left.other(), NewSessionFocus::Right);
-        assert_eq!(NewSessionFocus::Right.other(), NewSessionFocus::Left);
+    fn new_session_focus_starts_on_the_left_buffer() {
+        // The four rows are cycled with `next` (see the cycle test); the
+        // default lands on the left endpoint buffer and only the profile
+        // rows are pickers.
         assert_eq!(NewSessionFocus::default(), NewSessionFocus::Left);
+        assert!(!NewSessionFocus::Left.is_profile_picker());
+        assert!(NewSessionFocus::LeftProfile.is_profile_picker());
+        assert!(!NewSessionFocus::Right.is_profile_picker());
+        assert!(NewSessionFocus::RightProfile.is_profile_picker());
     }
 
     #[test]
@@ -2633,15 +3763,371 @@ mod tests {
             .remove(DirEntryStatus::EQUAL);
         assert_eq!(session.visible_rows().len(), 2);
 
-        // The name filter is a case-insensitive regex and combines with
-        // the display filters.
-        session.ui.name_filter = Some(NamePattern::new("^b").unwrap());
+        // The session filter combines with the display filters; `re:^B`
+        // keeps the old starts-with semantics (globs are case-sensitive).
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "re:^B".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
         let names: Vec<&str> = session
             .visible_rows()
             .iter()
             .map(|r| r.entry.name.as_str())
             .collect();
         assert_eq!(names, ["Beta"]);
+    }
+
+    #[test]
+    fn visible_rows_applies_include_and_exclude_tokens() {
+        let mut session = dir_session();
+        session.set_comparison(Some(comparison(&[
+            ("keep.txt", DirEntryStatus::Equal),
+            ("skip.log", DirEntryStatus::Equal),
+            ("notes.txt", DirEntryStatus::Equal),
+        ])));
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "*.txt !skip.*".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("tokens compile"),
+        );
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["keep.txt", "notes.txt"]);
+    }
+
+    /// A session filter carrying only a content regex (issue #97,
+    /// phase 4).
+    fn content_filter(regex: &str) -> SessionFilter {
+        FilterDef {
+            content: Some(regex.to_owned()),
+            ..Default::default()
+        }
+        .compile()
+        .expect("content regex compiles")
+    }
+
+    #[test]
+    fn content_gate_hides_entries_without_a_match() {
+        let mut session = dir_session();
+        let sub = comparison(&[("hit.txt", DirEntryStatus::Equal)]);
+        session.set_comparison(Some(DirComparison {
+            entries: vec![
+                dir_entry("sub", DirEntryStatus::LeftNewer, Some(sub)),
+                file_entry("top.txt", DirEntryStatus::Equal),
+                file_entry("miss.txt", DirEntryStatus::Equal),
+            ],
+            ..Default::default()
+        }));
+        session.ui.name_filter = Some(content_filter("TODO"));
+        session.dir_mut().unwrap().expanded.insert("sub".into());
+
+        // While the scan is pending (`content_matches` is `None`) the
+        // content rule is not applied: every row stays visible.
+        assert_eq!(session.visible_rows().len(), 4);
+
+        // A finished scan keeps only matched files and the ancestors
+        // the scan marked for them.
+        let all = session.visible_rows().len();
+        session.dir_mut().unwrap().set_content_matches(Some(
+            ["sub", "sub/hit.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ));
+        let names: Vec<&str> = session
+            .visible_rows()
+            .iter()
+            .map(|r| r.entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["sub", "hit.txt"]);
+        // Clearing the matches lifts the gate again.
+        session.dir_mut().unwrap().set_content_matches(None);
+        assert_eq!(session.visible_rows().len(), all);
+    }
+
+    #[test]
+    fn content_gate_hides_a_whole_subtree_of_misses() {
+        let mut session = dir_session();
+        let sub = comparison(&[("miss.txt", DirEntryStatus::Equal)]);
+        session.set_comparison(Some(DirComparison {
+            entries: vec![dir_entry(
+                "sub",
+                DirEntryStatus::LeftNewer,
+                Some(sub),
+            )],
+            ..Default::default()
+        }));
+        session.ui.name_filter = Some(content_filter("TODO"));
+        session.dir_mut().unwrap().expanded.insert("sub".into());
+        // The scan found nothing in the subtree, so neither the
+        // directory nor its children are marked.
+        session
+            .dir_mut()
+            .unwrap()
+            .set_content_matches(Some(Default::default()));
+        assert!(session.visible_rows().is_empty());
+    }
+
+    #[test]
+    fn set_comparison_clears_content_matches() {
+        // Recompare, reload and swap all run through `set_comparison`,
+        // so one clearing point covers them (issue #97, phase 4).
+        let mut session = dir_session();
+        session.set_comparison(Some(comparison(&[(
+            "a.txt",
+            DirEntryStatus::Equal,
+        )])));
+        session.dir_mut().unwrap().set_content_matches(Some(
+            ["a.txt"].into_iter().map(String::from).collect(),
+        ));
+        session.set_comparison(Some(comparison(&[])));
+        assert!(session.dir().unwrap().content_matches.is_none());
+    }
+
+    #[test]
+    fn set_content_matches_bumps_the_revision() {
+        let mut session = dir_session();
+        let revision = session.dir().unwrap().content_revision;
+        session
+            .dir_mut()
+            .unwrap()
+            .set_content_matches(Some(Default::default()));
+        assert_eq!(session.dir().unwrap().content_revision, revision + 1);
+        session.dir_mut().unwrap().set_content_matches(None);
+        assert_eq!(session.dir().unwrap().content_revision, revision + 2);
+    }
+
+    #[test]
+    fn filter_def_tokens_stay_lossless() {
+        let def = FilterDef {
+            pattern: "*.txt !skip.*".into(),
+            rules: vec!["re:^a".into()],
+            ..Default::default()
+        };
+        // Tokens never contain whitespace, so joining and re-splitting is
+        // lossless and the panel can seed one field from the whole def.
+        assert_eq!(def.tokens(), "*.txt !skip.* re:^a");
+        let reseeded = FilterDef {
+            pattern: def.tokens(),
+            ..Default::default()
+        };
+        assert!(reseeded.compile().is_some());
+        // An empty def is the absence of a filter, not a filter that
+        // matches nothing.
+        assert!(FilterDef::default().compile().is_none());
+    }
+
+    #[test]
+    fn file_type_names_round_trip() {
+        for file_type in [
+            FileTypeFilter::All,
+            FileTypeFilter::Files,
+            FileTypeFilter::Dirs,
+            FileTypeFilter::Symlinks,
+        ] {
+            assert_eq!(
+                file_type_from_name(file_type_name(file_type)),
+                file_type
+            );
+        }
+    }
+
+    #[test]
+    fn has_extra_criteria_detects_every_non_name_criterion() {
+        assert!(!FilterDef::default().has_extra_criteria());
+        // Name tokens alone are reported by the status glyphs already.
+        let name_only = FilterDef {
+            pattern: "*.rs".into(),
+            ..Default::default()
+        };
+        assert!(!name_only.has_extra_criteria());
+        let cases = [
+            FilterDef {
+                file_type: FileTypeFilter::Files,
+                ..Default::default()
+            },
+            FilterDef {
+                ignore_system: true,
+                ..Default::default()
+            },
+            FilterDef {
+                size_min: Some(1),
+                ..Default::default()
+            },
+            FilterDef {
+                size_max: Some(10),
+                ..Default::default()
+            },
+            FilterDef {
+                date_after: Some(chrono::Utc::now()),
+                ..Default::default()
+            },
+            FilterDef {
+                date_before: Some(chrono::Utc::now()),
+                ..Default::default()
+            },
+            FilterDef {
+                content: Some("TODO".into()),
+                ..Default::default()
+            },
+        ];
+        for def in cases {
+            assert!(def.has_extra_criteria(), "{def:?}");
+        }
+    }
+
+    #[test]
+    fn parse_sizes_accepts_open_and_closed_ranges() {
+        assert_eq!(FilterDef::parse_sizes(""), Ok((None, None)));
+        assert_eq!(
+            FilterDef::parse_sizes("10k..500k"),
+            Ok((Some(10 * 1024), Some(500 * 1024)))
+        );
+        assert_eq!(
+            FilterDef::parse_sizes("..500k"),
+            Ok((None, Some(500 * 1024)))
+        );
+        // A single number without `..` is the minimum only; unit suffixes
+        // are binary (`K` = 1024).
+        assert_eq!(FilterDef::parse_sizes("10"), Ok((Some(10), None)));
+        assert_eq!(FilterDef::parse_sizes("1k.."), Ok((Some(1024), None)));
+    }
+
+    #[test]
+    fn parse_sizes_rejects_invalid_ranges() {
+        assert!(FilterDef::parse_sizes("abc").is_err());
+        assert!(FilterDef::parse_sizes("5k..10").is_err());
+        assert!(FilterDef::parse_sizes("..1k..2k").is_err());
+    }
+
+    #[test]
+    fn size_text_round_trips_through_parse() {
+        let def = FilterDef {
+            size_min: Some(1024),
+            size_max: Some(500 * 1024),
+            ..Default::default()
+        };
+        assert_eq!(def.size_text(), "1.0K..500.0K");
+        assert_eq!(
+            FilterDef::parse_sizes(&def.size_text()),
+            Ok((Some(1024), Some(500 * 1024)))
+        );
+        // One-sided and empty bounds round trip as well.
+        let open = FilterDef {
+            size_min: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(open.size_text(), "10B..");
+        assert_eq!(
+            FilterDef::parse_sizes(&open.size_text()),
+            Ok((Some(10), None))
+        );
+        assert_eq!(
+            FilterDef::parse_sizes(&FilterDef::default().size_text()),
+            Ok((None, None))
+        );
+    }
+
+    #[test]
+    fn parse_dates_accepts_dates_and_timestamps() {
+        let day = |text: &str| {
+            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+        };
+        assert_eq!(FilterDef::parse_dates(""), Ok((None, None)));
+        assert_eq!(
+            FilterDef::parse_dates("2026-01-02..2026-03-04"),
+            Ok((Some(day("2026-01-02")), Some(day("2026-03-04"))))
+        );
+        // Both ends are optional; a full RFC 3339 timestamp is accepted.
+        let (after, before) =
+            FilterDef::parse_dates("2026-01-02T08:00:00Z..").unwrap();
+        assert!(after.is_some());
+        assert_eq!(before, None);
+        // A plain date seeds the other helper too.
+        let (after, before) = FilterDef::parse_dates("2026-05-06").unwrap();
+        assert_eq!(after, Some(day("2026-05-06")));
+        assert_eq!(before, None);
+    }
+
+    #[test]
+    fn parse_dates_rejects_invalid_ranges() {
+        assert!(FilterDef::parse_dates("not-a-date").is_err());
+        assert!(FilterDef::parse_dates("2026-03-04..2026-01-02").is_err());
+    }
+
+    #[test]
+    fn date_text_round_trips_through_parse() {
+        let midnight = |text: &str| {
+            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+        };
+        let def = FilterDef {
+            date_after: Some(midnight("2026-01-02")),
+            date_before: None,
+            ..Default::default()
+        };
+        assert_eq!(def.date_text(), "2026-01-02..");
+        assert_eq!(
+            FilterDef::parse_dates(&def.date_text()),
+            Ok((Some(midnight("2026-01-02")), None))
+        );
+        // A bound off midnight keeps its time through an RFC 3339 text.
+        let timed = FilterDef {
+            date_after: Some(
+                DateTime::parse_from_rfc3339("2026-01-02T08:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            FilterDef::parse_dates(&timed.date_text()).unwrap().0,
+            timed.date_after
+        );
+    }
+
+    #[test]
+    fn cycle_file_type_wraps_in_display_order() {
+        let mut draft = FilterDraft::default();
+        assert_eq!(draft.file_type, FileTypeFilter::All);
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::Files);
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::Dirs);
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::Symlinks);
+        // The cycle wraps at both ends.
+        draft.cycle_file_type(1);
+        assert_eq!(draft.file_type, FileTypeFilter::All);
+        draft.cycle_file_type(-1);
+        assert_eq!(draft.file_type, FileTypeFilter::Symlinks);
+    }
+
+    #[test]
+    fn system_row_toggles_the_draft_flag() {
+        let mut draft = FilterDraft::default();
+        assert!(draft.row_shown(FilterRow::System));
+        draft.toggle_row(FilterRow::System);
+        assert!(!draft.row_shown(FilterRow::System));
+        draft.toggle_row(FilterRow::System);
+        assert!(draft.row_shown(FilterRow::System));
     }
 
     #[test]
@@ -2762,7 +4248,14 @@ mod tests {
         session.dir_mut().unwrap().display.show_hidden = false;
         assert_eq!(session.visible_summary().unwrap().total, 2);
 
-        session.ui.name_filter = Some(NamePattern::new("alpha").unwrap());
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "alpha".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
         assert_eq!(
             session.visible_summary().unwrap(),
             StatusSummary {
@@ -2976,8 +4469,15 @@ mod tests {
             .collect();
         assert_eq!(names, ["sub", "keep.txt"]);
 
-        // A directory hidden by the name filter hides its whole subtree.
-        session.ui.name_filter = Some(NamePattern::new("keep").unwrap());
+        // A directory hidden by the session filter hides its whole subtree.
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "*keep*".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
         assert!(session.visible_rows().is_empty());
     }
 
@@ -4084,5 +5584,334 @@ mod tests {
         app.pending_tasks.clear();
         assert!(!app.is_busy());
         assert_eq!(app.busy_label(), None);
+    }
+
+    // -- Profile editor secret rows (issue #179). --
+
+    fn secret_names(draft: &ProfileEditorDraft) -> Vec<&str> {
+        draft.secrets.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn new_drafts_seed_the_suggested_secret_rows() {
+        use cocomo_lib::ProviderType;
+        assert_eq!(
+            secret_names(&ProfileEditorDraft::new(ProviderType::Ftp)),
+            ["password"]
+        );
+        assert_eq!(
+            secret_names(&ProfileEditorDraft::new(ProviderType::WebDav)),
+            ["password"]
+        );
+        assert_eq!(
+            secret_names(&ProfileEditorDraft::new(ProviderType::Sftp)),
+            ["password", "key_file"]
+        );
+        for kind in [ProviderType::Local, ProviderType::S3, ProviderType::Zip]
+        {
+            assert!(
+                ProfileEditorDraft::new(kind).secrets.is_empty(),
+                "{kind} must not seed secret rows"
+            );
+        }
+    }
+
+    #[test]
+    fn from_profile_carries_stored_secrets_and_tops_up() {
+        let mut profile =
+            cocomo_lib::Profile::new("dev", cocomo_lib::ProviderType::Sftp);
+        profile.secrets.set("token".to_string(), "t0".to_string());
+        profile
+            .secrets
+            .set("password".to_string(), "pw".to_string());
+        let draft = ProfileEditorDraft::from_profile(profile);
+        let mut names = secret_names(&draft);
+        names.sort_unstable();
+        // Both stored rows carry through and the missing suggestion is
+        // seeded on top.
+        assert_eq!(names, ["key_file", "password", "token"]);
+        let password =
+            draft.secrets.iter().find(|s| s.name == "password").unwrap();
+        assert_eq!(password.value, "pw");
+        let token = draft.secrets.iter().find(|s| s.name == "token").unwrap();
+        assert_eq!(token.value, "t0");
+    }
+
+    #[test]
+    fn from_profile_keeps_stored_secrets_without_a_secreting_kind() {
+        let mut profile =
+            cocomo_lib::Profile::new("box", cocomo_lib::ProviderType::S3);
+        profile.secrets.set("token".to_string(), "t0".to_string());
+        let draft = ProfileEditorDraft::from_profile(profile);
+        // The editor seeds nothing for S3 but keeps the stored row,
+        // and saving writes it back out, so nothing is dropped.
+        assert_eq!(secret_names(&draft), ["token"]);
+        let profile = draft.to_profile();
+        assert_eq!(profile.secrets.get("token").unwrap(), "t0");
+    }
+
+    #[test]
+    fn add_secret_reuses_freed_names_then_blanks() {
+        use cocomo_lib::ProviderType;
+        let mut draft = ProfileEditorDraft::new(ProviderType::Sftp);
+        // Drop the seeded `password` row; adding re-suggests it.
+        draft.focus = ProfileEditorFocus::SecretValue(0);
+        assert!(draft.remove_secret());
+        assert_eq!(secret_names(&draft), ["key_file"]);
+        assert!(draft.add_secret());
+        assert_eq!(secret_names(&draft), ["key_file", "password"]);
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretValue(1));
+        // Once every suggested name is used, new rows are blank and
+        // their name row gets the focus for typing.
+        assert!(draft.add_secret());
+        assert_eq!(secret_names(&draft), ["key_file", "password", ""]);
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretName(2));
+        // A provider without secrets refuses the row.
+        let mut local = ProfileEditorDraft::new(ProviderType::Local);
+        assert!(!local.add_secret());
+        assert!(local.secrets.is_empty());
+    }
+
+    #[test]
+    fn remove_secret_moves_the_focus_and_refuses_other_rows() {
+        let mut draft =
+            ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        // Removing the last row parks the focus on the provider row.
+        draft.focus = ProfileEditorFocus::SecretName(1);
+        assert!(draft.remove_secret());
+        assert_eq!(secret_names(&draft), ["password"]);
+        assert_eq!(draft.focus, ProfileEditorFocus::SecretValue(0));
+        assert!(draft.remove_secret());
+        assert!(draft.secrets.is_empty());
+        assert_eq!(draft.focus, ProfileEditorFocus::Provider);
+        // Rows that are not secret rows are refused.
+        assert!(!draft.remove_secret());
+        draft.focus = ProfileEditorFocus::Id;
+        assert!(!draft.remove_secret());
+    }
+
+    #[test]
+    fn the_focus_cycles_over_the_secret_rows() {
+        let mut draft =
+            ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        let rows = draft.row_count();
+        assert_eq!(rows, 2 + draft.fields.len() + 4);
+        // One full `Tab` tour visits the rows in their rendered order
+        // and lands back on the id.
+        let mut seen = Vec::new();
+        for _ in 0..rows {
+            draft.move_focus(1);
+            seen.push(draft.focus);
+        }
+        let mut expected = vec![ProfileEditorFocus::Provider];
+        expected
+            .extend((0..draft.fields.len()).map(ProfileEditorFocus::Field));
+        expected.extend([
+            ProfileEditorFocus::SecretName(0),
+            ProfileEditorFocus::SecretValue(0),
+            ProfileEditorFocus::SecretName(1),
+            ProfileEditorFocus::SecretValue(1),
+            ProfileEditorFocus::Id,
+        ]);
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn the_secret_rows_own_their_text_buffers() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        draft.focus = ProfileEditorFocus::SecretValue(0);
+        let (value, cursor) = draft.focused_text_mut().unwrap();
+        value.push_str("pw");
+        *cursor = 2;
+        draft.focus = ProfileEditorFocus::SecretName(0);
+        let (value, cursor) = draft.focused_text_mut().unwrap();
+        assert_eq!(*cursor, 0);
+        value.push('x');
+        assert_eq!(draft.secrets[0].name, "passwordx");
+        assert_eq!(draft.secrets[0].value, "pw");
+    }
+
+    #[test]
+    fn cycling_the_provider_seeds_secret_rows_and_keeps_entered_ones() {
+        use cocomo_lib::ProviderType;
+        // KINDS is [Ftp, Sftp, S3, WebDav, Zip], so one step from S3
+        // lands on the secreting WebDav.
+        let mut draft = ProfileEditorDraft::new(ProviderType::S3);
+        assert!(draft.secrets.is_empty());
+        draft.provider_type = draft.provider_cycled(1);
+        draft.rebuild_fields();
+        assert_eq!(draft.provider_type, ProviderType::WebDav);
+        assert_eq!(secret_names(&draft), ["password"]);
+        // Cycling on to a kind without secrets keeps the entered row
+        // so its value survives an unedited save.
+        draft.secrets[0].value = "pw".into();
+        draft.provider_type = draft.provider_cycled(1);
+        draft.rebuild_fields();
+        assert_eq!(draft.provider_type, ProviderType::Zip);
+        assert_eq!(draft.secrets[0].value, "pw");
+    }
+
+    #[test]
+    fn validate_secrets_accepts_named_or_blank_rows() {
+        let draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        // Suggested rows without a value yet are blank, not broken.
+        assert_eq!(draft.validate_secrets(), None);
+    }
+
+    #[test]
+    fn validate_secrets_rejects_an_unnamed_value() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        assert!(draft.add_secret());
+        draft.secrets[1].value = "s3cr3t".into();
+        let problem = draft.validate_secrets().unwrap();
+        assert_eq!(problem, "Secret #2 has a value but no name.");
+        assert!(
+            !problem.contains("s3cr3t"),
+            "the message must not echo the value: {problem}"
+        );
+    }
+
+    #[test]
+    fn validate_secrets_rejects_a_duplicate_name() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        draft.secrets[0].value = "a".into();
+        assert!(draft.add_secret());
+        draft.secrets[1].name = "password".into();
+        draft.secrets[1].value = "b".into();
+        let problem = draft.validate_secrets().unwrap();
+        assert_eq!(problem, "Duplicate secret name `password`.");
+        // A blank second row is skipped, not a duplicate.
+        draft.secrets[1].name = "  ".into();
+        draft.secrets[1].value = String::new();
+        assert_eq!(draft.validate_secrets(), None);
+    }
+
+    #[test]
+    fn to_profile_writes_the_named_secret_rows() {
+        let mut draft =
+            ProfileEditorDraft::new(cocomo_lib::ProviderType::Sftp);
+        draft.id = "dev".into();
+        draft.secrets[0].value = "pw".into();
+        draft.secrets[1].name = "identity".into();
+        draft.secrets[1].value = "KEYDATA".into();
+        assert!(draft.add_secret());
+        draft.secrets[2].name = "token".into();
+        draft.secrets[2].value = "tok".into();
+        let profile = draft.to_profile();
+        assert_eq!(profile.secrets.get("password").unwrap(), "pw");
+        assert_eq!(profile.secrets.get("identity").unwrap(), "KEYDATA");
+        assert_eq!(profile.secrets.get("token").unwrap(), "tok");
+        assert_eq!(profile.secrets.len(), 3);
+        // A removed row is not written, so saving drops its secret.
+        draft.secrets.remove(0);
+        let profile = draft.to_profile();
+        assert!(!profile.secrets.contains_key("password"));
+        assert_eq!(profile.secrets.len(), 2);
+    }
+
+    #[test]
+    fn the_secret_draft_debug_never_shows_the_value() {
+        let mut draft = ProfileEditorDraft::new(cocomo_lib::ProviderType::Ftp);
+        draft.secrets[0].value = "s3cr3t".into();
+        let text = format!("{draft:?}");
+        assert!(
+            !text.contains("s3cr3t"),
+            "Debug must not echo secret values:\n{text}"
+        );
+        assert!(text.contains("password"), "the name should show:\n{text}");
+    }
+
+    /// Draft with two stored profile ids and the given picker focused.
+    fn draft_with_profiles(focus: NewSessionFocus) -> NewSessionDraft {
+        NewSessionDraft {
+            available_profiles: vec!["alpha".into(), "beta".into()],
+            focus,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tab_cycles_the_four_new_session_rows_in_order() {
+        // Each endpoint buffer is followed by its profile picker.
+        let mut focus = NewSessionFocus::Left;
+        for _ in 0..4 {
+            focus = focus.next();
+        }
+        assert_eq!(focus, NewSessionFocus::Left, "Tab must wrap");
+        assert_eq!(NewSessionFocus::Left.next(), NewSessionFocus::LeftProfile);
+        assert_eq!(
+            NewSessionFocus::LeftProfile.next(),
+            NewSessionFocus::Right
+        );
+        assert_eq!(
+            NewSessionFocus::Right.next(),
+            NewSessionFocus::RightProfile
+        );
+        assert_eq!(
+            NewSessionFocus::RightProfile.next(),
+            NewSessionFocus::Left
+        );
+    }
+
+    #[test]
+    fn the_profile_picker_cycles_auto_and_the_stored_ids() {
+        let mut draft = draft_with_profiles(NewSessionFocus::LeftProfile);
+        // Forward: Auto -> alpha -> beta -> Auto, wrapping.
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile.as_deref(), Some("alpha"));
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile.as_deref(), Some("beta"));
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile, None, "must wrap back to Auto");
+        // Backward from Auto lands on the last id.
+        draft.cycle_profile(false);
+        assert_eq!(draft.left_profile.as_deref(), Some("beta"));
+        // The right side is independent of the left.
+        assert_eq!(draft.right_profile, None);
+    }
+
+    #[test]
+    fn the_right_profile_picker_cycles_separately() {
+        let mut draft = draft_with_profiles(NewSessionFocus::RightProfile);
+        draft.cycle_profile(true);
+        assert_eq!(draft.right_profile.as_deref(), Some("alpha"));
+        assert_eq!(draft.left_profile, None);
+    }
+
+    #[test]
+    fn cycling_without_stored_profiles_keeps_auto() {
+        // An unreadable store leaves only `Auto` to cycle.
+        let mut draft = NewSessionDraft {
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        };
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile, None);
+        draft.cycle_profile(false);
+        assert_eq!(draft.left_profile, None);
+    }
+
+    #[test]
+    fn cycling_on_a_text_row_does_nothing() {
+        let mut draft = draft_with_profiles(NewSessionFocus::Left);
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile, None);
+        draft.focus = NewSessionFocus::Right;
+        draft.cycle_profile(true);
+        assert_eq!(draft.right_profile, None);
+    }
+
+    #[test]
+    fn a_stale_selection_cycles_from_auto() {
+        // A profile deleted after the prompt opened is not a choice
+        // anymore: cycling forward from it lands on the first stored id.
+        let mut draft = NewSessionDraft {
+            available_profiles: vec!["alpha".into()],
+            left_profile: Some("gone".into()),
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        };
+        draft.cycle_profile(true);
+        assert_eq!(draft.left_profile.as_deref(), Some("alpha"));
     }
 }

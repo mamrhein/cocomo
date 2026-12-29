@@ -35,11 +35,14 @@ use super::{
         dropdown_rect, flyout_rect, menu_title,
     },
     new_session::NewSessionModal,
+    profiles::ProfilesModal,
     report_modal::ReportModal,
     save_overwrite::SaveOverwriteModal,
     session_browser::SessionBrowser,
     session_info::SessionInfoModal,
     settings_modal::SettingsModal,
+    snapshot_browser::SnapshotBrowser,
+    snapshot_diff::SnapshotDiffModal,
     sync_confirm::SyncConfirmModal,
     tab_bar::TabBar,
     text_confirm::TextConfirmModal,
@@ -622,6 +625,17 @@ pub(crate) fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             // open at a time).
             FilterPanel()
             SessionBrowser()
+            // Connection-profile manager (issue #178), driven by the
+            // app-level profile state so it also works on the welcome
+            // screen.
+            ProfilesModal()
+            // Snapshot browser (issue #170) and the snapshot diff modal
+            // (issue #171), both driven by app-level slots so they also
+            // work on the welcome screen. The browser closes itself on
+            // selection; the diff modal opens once the comparison task
+            // lands its result.
+            SnapshotBrowser()
+            SnapshotDiffModal()
             SettingsModal()
             ReportModal()
             ExportPatchModal()
@@ -849,7 +863,7 @@ mod render_tests {
     use cocomo_lib::{
         CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint,
         EntryInfo, Grammar, SyncResult, TransferAction, TransferItem,
-        compare_texts,
+        compare_texts, filter::FileTypeFilter,
     };
     use ratatui_kit::{ratatui::buffer::Buffer, test_util::render_frames};
 
@@ -858,7 +872,7 @@ mod render_tests {
         menu::{MenuEntry, MenuView},
         state::{
             APP_STATE, AppState, ApplyPatchDraft, ChunkFilter,
-            ExportPatchDraft, NamePattern, NewSessionDraft, SessionMode,
+            ExportPatchDraft, FilterDef, NewSessionDraft, SessionMode,
             SessionView, TextRules, TextSide, TextSource, TransferOp,
         },
         ui::{frame::SPINNER_FRAMES, theme::cocomo_palette},
@@ -954,12 +968,42 @@ mod render_tests {
     }
 
     #[test]
-    fn sync_notice_leads_the_status_bar() {
+    fn extra_filter_criteria_tag_the_status_bar() {
+        // The status glyphs only report the name filter, so any extra
+        // criterion (type, size, dates, system files, content) shows as
+        // a funnel tag on the filter line (issue #97, phase 5).
+        let tagged = |def: FilterDef| {
+            let mut app = dir_session_state();
+            app.active_mut().unwrap().ui.name_filter =
+                Some(def.compile().expect("token compiles"));
+            buf_text(&render_buf(app))
+        };
+        let plain = buf_text(&render_buf(dir_session_state()));
+        assert!(
+            tagged(FilterDef {
+                size_min: Some(1),
+                ..Default::default()
+            })
+            .contains('\u{25bd}'),
+            "size criterion missing the funnel tag"
+        );
+        assert!(
+            !plain.contains('\u{25bd}'),
+            "funnel tag rendered without criteria:\n{plain}"
+        );
+    }
+
+    #[test]
+    fn operation_notice_leads_the_status_bar() {
         // The skipped-newer notice of the last sync run must be visible
         // on the status bar; the skipped entries are absent from the
         // table, so the bar is the only place reporting them.
         let mut app = dir_session_state();
-        app.active_mut().unwrap().dir_mut().unwrap().sync_notice =
+        app.active_mut()
+            .unwrap()
+            .dir_mut()
+            .unwrap()
+            .operation_notice =
             Some("sync skipped: 2 newer on target".to_string());
         let text = render(app);
         assert!(
@@ -1419,6 +1463,123 @@ mod render_tests {
         assert!(!screen.contains('\u{25b8}'), "{screen}");
     }
 
+    /// A listing with a fixed timestamp for render assertions.
+    fn snapshot_listing(root: &str) -> crate::snapshot_model::SnapshotListing {
+        use chrono::{Local, TimeZone};
+        crate::snapshot_model::SnapshotListing {
+            path: format!("/snaps/{root}.snap").into(),
+            id: "11111111-2222-4333-8444-555555555555".into(),
+            created_at: Local
+                .with_ymd_and_hms(2026, 12, 20, 9, 30, 0)
+                .unwrap(),
+            provider: "file".into(),
+            root: root.into(),
+            labels: vec!["before-deploy".into()],
+            entry_count: 7,
+        }
+    }
+
+    #[test]
+    fn snapshot_browser_lists_the_snapshots_newest_first() {
+        let mut app = AppState::new();
+        let mut older = snapshot_listing("/srv/older");
+        older.created_at -= chrono::Duration::hours(24);
+        app.snapshot_browser =
+            Some(vec![snapshot_listing("/srv/newer"), older]);
+        let screen = render(app);
+        assert!(screen.contains("Snapshots"), "{screen}");
+        assert!(screen.contains("/srv/newer"), "{screen}");
+        assert!(screen.contains("/srv/older"), "{screen}");
+        // The rows carry the short id and the hint column; the first row
+        // is the newest, seeded with the cursor.
+        let newer_row = row_with(&screen, "/srv/newer");
+        assert!(newer_row.contains("11111111"), "{newer_row}");
+        assert!(newer_row.contains('\u{25b8}'), "{newer_row}");
+        assert!(newer_row.contains("file \u{b7} 7 items"), "{newer_row}");
+        assert!(screen.contains("Enter compare"), "{screen}");
+        assert!(screen.contains("Esc cancel"), "{screen}");
+    }
+
+    #[test]
+    fn snapshot_browser_placeholders_while_the_list_is_empty() {
+        // Like the session browser the listing arrives asynchronously, so
+        // the modal opens with a placeholder and no cursor row.
+        let mut app = AppState::new();
+        app.snapshot_browser = Some(Vec::new());
+        let screen = render(app);
+        assert!(screen.contains("No snapshots yet"), "{screen}");
+        assert!(!screen.contains('\u{25b8}'), "{screen}");
+    }
+
+    #[test]
+    fn snapshot_diff_modal_shows_the_change_rows_and_summary() {
+        use cocomo_lib::SnapshotEntryStatus;
+
+        use crate::snapshot_model::{
+            SnapshotDiff, SnapshotDiffCounts, SnapshotDiffRow,
+            SnapshotDiffView,
+        };
+        let mut app = AppState::new();
+        app.snapshot_diff = Some(SnapshotDiffView::new(
+            snapshot_listing("/srv/data"),
+            SnapshotDiff {
+                rows: vec![
+                    SnapshotDiffRow {
+                        status: SnapshotEntryStatus::Modified,
+                        path: "notes.txt".into(),
+                        snapshot_size: Some(1024),
+                        live_size: Some(2048),
+                    },
+                    SnapshotDiffRow {
+                        status: SnapshotEntryStatus::Deleted,
+                        path: "gone.txt".into(),
+                        snapshot_size: Some(7),
+                        live_size: None,
+                    },
+                ],
+                counts: SnapshotDiffCounts {
+                    modified: 1,
+                    deleted: 1,
+                    unchanged: 5,
+                    ..Default::default()
+                },
+            },
+        ));
+        let screen = render(app);
+        assert!(screen.contains("Snapshot Comparison"), "{screen}");
+        // The header names the compared snapshot's provider and root.
+        assert!(screen.contains("file:/srv/data"), "{screen}");
+        assert!(screen.contains("notes.txt"), "{screen}");
+        assert!(screen.contains("modified"), "{screen}");
+        assert!(screen.contains("deleted"), "{screen}");
+        // A deleted entry shows an em-dash-style placeholder on the live
+        // side; the sizes render human-readable.
+        assert!(screen.contains("1.0K"), "{screen}");
+        assert!(screen.contains("2.0K"), "{screen}");
+        // The footer summarizes the classes; the first row is selected.
+        assert!(
+            screen.contains("1 modified \u{b7} 1 deleted \u{b7} 5 unchanged"),
+            "{screen}"
+        );
+        assert!(screen.contains("Esc close"), "{screen}");
+    }
+
+    #[test]
+    fn snapshot_diff_modal_placeholders_without_changes() {
+        use crate::snapshot_model::{SnapshotDiff, SnapshotDiffView};
+        let mut app = AppState::new();
+        app.snapshot_diff = Some(SnapshotDiffView::new(
+            snapshot_listing("/srv/data"),
+            SnapshotDiff::default(),
+        ));
+        let screen = render(app);
+        assert!(
+            screen.contains("The snapshot matches the live tree."),
+            "{screen}"
+        );
+        assert!(screen.contains("No changes."), "{screen}");
+    }
+
     #[test]
     fn settings_modal_shows_the_values_and_toggle_keys() {
         let mut app = dir_session_state();
@@ -1524,14 +1685,27 @@ mod render_tests {
                 | DirEntryStatus::Unresolvable
                 | DirEntryStatus::ORPHAN;
             dir.display.show_hidden = false;
-            session.ui.name_filter = Some(NamePattern::new("^log").unwrap());
+            session.ui.name_filter = Some(
+                FilterDef {
+                    pattern: "re:^log".into(),
+                    file_type: FileTypeFilter::Files,
+                    size_min: Some(1024),
+                    content: Some("TODO".into()),
+                    ..Default::default()
+                }
+                .compile()
+                .expect("token compiles"),
+            );
             session.ui.mode = SessionMode::Info;
         }
         let screen = render(app);
         assert!(screen.contains("Comparison: not loaded yet"), "{screen}");
         assert!(screen.contains("Filters: different, orphans"), "{screen}");
         assert!(screen.contains("Hidden items: hidden"), "{screen}");
-        assert!(screen.contains("Name filter: ^log"), "{screen}");
+        assert!(screen.contains("Name: re:^log"), "{screen}");
+        assert!(screen.contains("Type: files"), "{screen}");
+        assert!(screen.contains("Size: 1K.."), "{screen}");
+        assert!(screen.contains("Content: /TODO/"), "{screen}");
     }
 
     /// Text session over a diff with one changed and one inserted line,

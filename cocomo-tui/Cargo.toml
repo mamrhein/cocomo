@@ -12,6 +12,7 @@ categories.workspace = true
 [dependencies]
 anyhow.workspace = true
 bitflags = "2"
+chrono.workspace = true
 clap.workspace = true
 cocomo-lib.workspace = true
 dirs.workspace = true
@@ -24,4 +25,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 ratatui-kit = { version = "0.12", features = ["full", "test-util"] }
+temp-env = "0.3"
 tempfile.workspace = true

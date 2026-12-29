@@ -249,6 +249,7 @@ pub const MENUS: &[MenuDef] = &[
                 MenuViews::ALL,
             ),
             item("Open\u{2026}", Cmd::OpenSessionBrowser, MenuViews::ALL),
+            item("Profiles\u{2026}", Cmd::OpenProfiles, MenuViews::ALL),
             item("Save\u{2026}", Cmd::StartSaveSession, MenuViews::SESSION),
             MenuEntry::Separator,
             item(
@@ -259,6 +260,16 @@ pub const MENUS: &[MenuDef] = &[
             MenuEntry::Separator,
             item("Swap sides", Cmd::SwapSides, MenuViews::SESSION),
             item("Reload", Cmd::Reload, MenuViews::SESSION),
+            item(
+                "Capture snapshot\u{2026}",
+                Cmd::CaptureSnapshot,
+                MenuViews::DIR,
+            ),
+            item(
+                "Snapshots\u{2026}",
+                Cmd::OpenSnapshotBrowser,
+                MenuViews::DIR,
+            ),
             item("Go up", Cmd::GoUp, MenuViews::DIR),
             MenuEntry::Separator,
             item("Report\u{2026}", Cmd::OpenReport, MenuViews::DIR),

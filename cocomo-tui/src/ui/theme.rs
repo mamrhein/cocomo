@@ -66,6 +66,9 @@ pub(super) struct CocomoTheme {
     pub data: Style,
     /// Yellow bold style for the sync status line.
     pub sync_status: Style,
+    /// Yellow style for the extra-filter indicator in the status bar,
+    /// matching the filter panel's active state.
+    pub filter_tag: Style,
     /// Red bold style for removed (left-side) diff content.
     pub diff_removed: Style,
     /// Green bold style for added (right-side) diff content.
@@ -125,6 +128,9 @@ impl ComponentTheme for CocomoTheme {
             dim: Style::new().fg(palette.fg_dim),
             data: Style::new().fg(palette.warning),
             sync_status: Style::new()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+            filter_tag: Style::new()
                 .fg(palette.warning)
                 .add_modifier(Modifier::BOLD),
             diff_removed: Style::new()

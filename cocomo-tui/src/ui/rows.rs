@@ -46,6 +46,11 @@ pub(super) struct CellRow {
 }
 
 impl CellRow {
+    /// Wrap pre-computed cells (shared through an `Arc` across frames).
+    pub(super) fn new(index: usize, cells: Arc<[TableCell]>) -> Self {
+        Self { index, cells }
+    }
+
     /// Return the row's cells for the `Table` renderer.
     pub fn cells(&self) -> Vec<TableCell> {
         self.cells.to_vec()

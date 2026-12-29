@@ -16,6 +16,7 @@
 //! bindings to the two session views, [`KeyScope::Menu`] to an open menu
 //! dropdown, [`KeyScope::Dialog`] to the open
 //! transfer dialog, [`KeyScope::FilterPanel`], [`KeyScope::SessionBrowser`],
+//! [`KeyScope::SnapshotBrowser`],
 //! [`KeyScope::Settings`] and [`KeyScope::Report`] to the modal panels,
 //! [`KeyScope::SyncConfirm`] to the sync approval modal,
 //! [`KeyScope::SaveOverwrite`] to the save-overwrite prompt,
@@ -46,8 +47,8 @@ use ratatui_kit::{
 use crate::{
     diff_model::diff_group_starts,
     state::{
-        ApplyPatchDraft, ChunkFilter, ExportPatchDraft, FilterDraft,
-        FilterFocus, FilterRow, NamePattern, NewSessionDraft, NewSessionFocus,
+        ApplyPatchDraft, ChunkFilter, ExportPatchDraft, FilterDef,
+        FilterDraft, FilterFocus, FilterRow, NewSessionDraft, NewSessionFocus,
         ReportDraft, ReportFocus, ReportSelection, SessionAction,
         SessionContent, SessionMode, SessionView, StatusFilter, TextSide,
         TransferChoice, TransferOp, transferable_sides,
@@ -95,6 +96,17 @@ pub enum KeyScope {
     /// The session browser modal is open. `j`/`k`/`Enter` are owned by its
     /// `OptionList` child and deliberately not listed.
     SessionBrowser,
+    /// The snapshot browser modal is open. `j`/`k`/`Enter` are owned by
+    /// its `OptionList` child and deliberately not listed.
+    SnapshotBrowser,
+    /// The connection profile manager is open (issue #178). Its list and
+    /// editor rows share the navigation keys; text editing belongs to the
+    /// focused field and is deliberately not listed.
+    Profiles,
+    /// A snapshot comparison result is displayed full-screen. This scope
+    /// owns `Esc`/`q` (close) and the row and page moves over the change
+    /// rows (`j`/`k`, the arrows, `Home`/`End`, `PageUp`/`PageDown`).
+    SnapshotDiff,
     /// The new-comparison prompt is open. `Tab` switches the focused
     /// buffer; the editing keys belong to the focused `Input` and are
     /// deliberately not listed.
@@ -177,6 +189,10 @@ pub enum Cmd {
     NextRow,
     /// Move the selection one row up.
     PrevRow,
+    /// Move the selection one page down (modal row lists).
+    NextPage,
+    /// Move the selection one page up (modal row lists).
+    PrevPage,
     /// Select the first row.
     FirstRow,
     /// Select the last row.
@@ -217,8 +233,36 @@ pub enum Cmd {
     ToggleChunkFilter(ChunkFilter),
     /// Enter save-session mode.
     StartSaveSession,
+    /// Open the connection profile manager (Session menu; issue #178).
+    /// App-level: the store works without an active session.
+    OpenProfiles,
+    /// Open the profile editor for a new profile (`n` in the profile
+    /// manager; scoped to the manager).
+    NewProfile,
+    /// Validate and persist the profile editor's draft (`Enter` in the
+    /// editor; scoped to the manager).
+    SaveProfile,
+    /// Ask for deletion of the highlighted profile (`x` in the profile
+    /// list; scoped to the manager).
+    DeleteProfile,
+    /// Cycle the profile editor's provider to the previous kind (`\u{2190}`
+    /// on the provider row; sets a Bool field false on a Bool row; scoped
+    /// to the manager).
+    ProviderPrev,
+    /// Cycle the profile editor's provider to the next kind (`\u{2192}` on
+    /// the provider row; sets a Bool field true on a Bool row; scoped to
+    /// the manager).
+    ProviderNext,
+    /// Append a secret row to the profile editor (`Ctrl+a`; scoped to
+    /// the manager).
+    AddSecret,
+    /// Remove the secret row the profile editor focuses (`Ctrl+x`;
+    /// scoped to the manager).
+    RemoveSecret,
     /// Open the session browser modal and list saved sessions (`O`).
     OpenSessionBrowser,
+    /// Open the snapshot browser modal and list snapshot files (`b`).
+    OpenSnapshotBrowser,
     /// Open the settings modal (`,`).
     OpenSettings,
     /// Open the report modal (`R`).
@@ -231,6 +275,9 @@ pub enum Cmd {
     OpenSessionInfo,
     /// Re-run the current comparison.
     Reload,
+    /// Capture snapshots of both session endpoints into the default
+    /// snapshot directory (`t`, Session menu; issue #95).
+    CaptureSnapshot,
     /// Exchange the left and right sides of the session (`X`).
     SwapSides,
     /// Open the selected entry in a new session.
@@ -533,6 +580,20 @@ const KEYMAP: &[KeyBinding] = &[
         scope: KeyScope::DirNormal,
         cmd: Cmd::Reload,
         help: Some(("r", "reload")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('t'),
+        modifiers: NONE,
+        scope: KeyScope::DirNormal,
+        cmd: Cmd::CaptureSnapshot,
+        help: Some(("t", "snapshot")),
+    },
+    KeyBinding {
+        key: KeyCode::Char('b'),
+        modifiers: NONE,
+        scope: KeyScope::DirNormal,
+        cmd: Cmd::OpenSnapshotBrowser,
+        help: Some(("b", "snapshots")),
     },
     KeyBinding {
         key: KeyCode::Char('s'),
@@ -882,6 +943,86 @@ const KEYMAP: &[KeyBinding] = &[
         cmd: Cmd::SessionNew,
         help: None,
     },
+    // -- Snapshot browser modal. --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotBrowser,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    // -- Snapshot diff modal (owned by `dispatch_snapshot_diff_key`:
+    //    close, plus the row and page moves over the change rows). --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('q'),
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('j'),
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Down,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('k'),
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Up,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Home,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::FirstRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::End,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::LastRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::PageDown,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::NextPage,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::PageUp,
+        modifiers: NONE,
+        scope: KeyScope::SnapshotDiff,
+        cmd: Cmd::PrevPage,
+        help: None,
+    },
     // -- New-comparison prompt (its own input layer; the focused `Input`
     //    owns the editing keys, so only the prompt-level keys are listed). --
     KeyBinding {
@@ -903,6 +1044,122 @@ const KEYMAP: &[KeyBinding] = &[
         modifiers: NONE,
         scope: KeyScope::NewSession,
         cmd: Cmd::PanelApply,
+        help: None,
+    },
+    // -- Connection profile manager (issue #178; its own input layer).
+    //    The list and the editor share the table: `dispatch_profiles_key`
+    //    interprets each command per page, and text editing belongs to the
+    //    focused field, so plain characters are deliberately not listed. --
+    KeyBinding {
+        key: KeyCode::Esc,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PanelClose,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Tab,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PanelFocusNext,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Enter,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PanelApply,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('s'),
+        modifiers: CTRL,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::SaveProfile,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('j'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Down,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::NextRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('k'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Up,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::PrevRow,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('h'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderPrev,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Left,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderPrev,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('l'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderNext,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Right,
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::ProviderNext,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('n'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::NewProfile,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('x'),
+        modifiers: NONE,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::DeleteProfile,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('a'),
+        modifiers: CTRL,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::AddSecret,
+        help: None,
+    },
+    KeyBinding {
+        key: KeyCode::Char('x'),
+        modifiers: CTRL,
+        scope: KeyScope::Profiles,
+        cmd: Cmd::RemoveSecret,
         help: None,
     },
     // -- Settings modal. --
@@ -1494,16 +1751,28 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             if let Some(dir) = session.dir() {
                 draft.statuses = dir.display.show_statuses;
                 draft.show_hidden = dir.display.show_hidden;
-                if let Some(filter) = &session.ui.name_filter {
-                    draft.pattern = filter.pattern.clone();
-                    draft.cursor = filter.pattern.chars().count();
+                match &session.ui.name_filter {
+                    Some(filter) => {
+                        let def = &filter.def;
+                        draft.pattern = def.tokens();
+                        draft.cursor = draft.pattern.chars().count();
+                        draft.file_type = def.file_type;
+                        draft.size = def.size_text();
+                        draft.size_cursor = draft.size.chars().count();
+                        draft.date = def.date_text();
+                        draft.date_cursor = draft.date.chars().count();
+                        draft.content = def.content_text();
+                        draft.content_cursor = draft.content.chars().count();
+                        draft.show_system = !def.ignore_system;
+                    }
+                    None => draft.show_system = true,
                 }
             } else if let Some(text) = session.text() {
                 // The text variant has no name pattern — a pattern over
                 // diff rows has no meaning — so the checkbox list owns the
                 // keys from the start.
                 draft.chunks = text.show_chunks;
-                draft.focus = FilterFocus::Statuses;
+                draft.focus = FilterFocus::Checks;
             }
             session.ui.mode = SessionMode::FilterPanel {
                 draft: Box::new(draft),
@@ -1602,6 +1871,11 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             // saved sessions.
             SessionAction::OpenSessionBrowser
         }
+        Cmd::OpenSnapshotBrowser => {
+            // The snapshot browser lives at app level too; the controller
+            // opens it and lists the snapshot files.
+            SessionAction::OpenSnapshotBrowser
+        }
         Cmd::OpenSettings => {
             session.ui.mode = SessionMode::Settings;
             SessionAction::None
@@ -1629,6 +1903,7 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
             SessionAction::None
         }
         Cmd::Reload => SessionAction::Reload,
+        Cmd::CaptureSnapshot => SessionAction::CaptureSnapshot,
         Cmd::SwapSides => {
             swap_sides(session);
             SessionAction::None
@@ -1783,6 +2058,14 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         Cmd::CloseTab
         | Cmd::CloseAllSessions
         | Cmd::StartNewSession
+        | Cmd::OpenProfiles
+        | Cmd::NewProfile
+        | Cmd::SaveProfile
+        | Cmd::DeleteProfile
+        | Cmd::ProviderPrev
+        | Cmd::ProviderNext
+        | Cmd::AddSecret
+        | Cmd::RemoveSecret
         | Cmd::SaveWorkspace
         | Cmd::RestoreWorkspace
         | Cmd::SessionNew
@@ -1800,7 +2083,9 @@ fn execute(cmd: Cmd, session: &mut SessionView) -> SessionAction {
         | Cmd::ToggleFollowLinks
         | Cmd::ToggleCopyPreserveLinks
         | Cmd::ToggleCopyPreserveMode
-        | Cmd::ToggleCopyPreserveTimestamps => SessionAction::None,
+        | Cmd::ToggleCopyPreserveTimestamps
+        | Cmd::NextPage
+        | Cmd::PrevPage => SessionAction::None,
     }
 }
 
@@ -1997,10 +2282,11 @@ pub fn dialog_choice(
 ///
 /// The panel owns `Esc` (close), `Tab` (focus) and `Enter` (apply) through
 /// the [`KeyScope::FilterPanel`] bindings; everything else reaches the
-/// focused section: printable keys edit the pattern buffer while it has
-/// focus, and while the checkbox list has focus the panel itself owns
-/// `Space` (toggle the selected row) and `Up`/`Down`/`j`/`k` (move the row
-/// cursor).
+/// focused section: printable keys edit the buffer of the focused text
+/// field (pattern, size, date, content), while the file-type row cycles
+/// the value on `Space` and the arrow keys, and while the checkbox list
+/// has focus the panel itself owns `Space` (toggle the selected row) and
+/// `Up`/`Down`/`j`/`k` (move the row cursor).
 ///
 /// On a text session the panel is the text variant: the checkbox list is
 /// the only section, so `Tab` keeps it focused and the row cursor walks the
@@ -2029,14 +2315,24 @@ fn handle_filter_panel_key(
                 SessionAction::None
             }
             Cmd::PanelToggle => {
-                // `Space` toggles the highlighted checkbox; it only has a
-                // meaning while the checkbox section has focus.
-                if focus == FilterFocus::Statuses
-                    && let SessionMode::FilterPanel { draft } =
-                        &mut session.ui.mode
+                // `Space` toggles the highlighted checkbox or cycles the
+                // file type; in a text field it belongs to the editor.
+                if let SessionMode::FilterPanel { draft } =
+                    &mut session.ui.mode
                 {
-                    draft.toggle_row(FilterRow::rows(text)[draft.selected]);
-                    draft.error = None;
+                    match focus {
+                        FilterFocus::Checks => {
+                            draft.toggle_row(
+                                FilterRow::rows(text)[draft.selected],
+                            );
+                            draft.error = None;
+                        }
+                        FilterFocus::FileType => {
+                            draft.cycle_file_type(1);
+                            draft.error = None;
+                        }
+                        _ => {}
+                    }
                 }
                 SessionAction::None
             }
@@ -2044,28 +2340,68 @@ fn handle_filter_panel_key(
             _ => SessionAction::None,
         });
     }
-    // While the pattern field has focus, editing keys mutate the buffer.
-    if focus == FilterFocus::Pattern
-        && let SessionMode::FilterPanel { draft } = &mut session.ui.mode
-        && edit_text(&mut draft.pattern, &mut draft.cursor, key)
-    {
-        draft.error = None;
-        return Some(SessionAction::None);
+    // The file-type row and the checkbox list own their navigation keys.
+    if matches!(focus, FilterFocus::FileType | FilterFocus::Checks) {
+        return filter_list_key(session, focus, key, text);
     }
-    // While the checkbox list has focus, the list keys move the row
-    // cursor.
-    let delta = match key.code {
-        KeyCode::Down | KeyCode::Char('j') => 1,
-        KeyCode::Up | KeyCode::Char('k') => -1,
-        _ => return None,
-    };
-    if focus == FilterFocus::Statuses
-        && let SessionMode::FilterPanel { draft } = &mut session.ui.mode
-    {
-        draft.move_cursor(delta, FilterRow::rows(text).len());
-        return Some(SessionAction::None);
+    // While a text field has focus, editing keys mutate its buffer.
+    if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
+        let (value, cursor) = match focus {
+            FilterFocus::Pattern => (&mut draft.pattern, &mut draft.cursor),
+            FilterFocus::Size => (&mut draft.size, &mut draft.size_cursor),
+            FilterFocus::Date => (&mut draft.date, &mut draft.date_cursor),
+            FilterFocus::Content => {
+                (&mut draft.content, &mut draft.content_cursor)
+            }
+            FilterFocus::FileType | FilterFocus::Checks => {
+                return None;
+            }
+        };
+        if edit_text(value, cursor, key) {
+            draft.error = None;
+            return Some(SessionAction::None);
+        }
     }
     None
+}
+
+/// Handle the navigation keys of the checkbox list and file-type row.
+///
+/// The checkbox list moves the row cursor with `Up`/`Down`/`j`/`k`; the
+/// file-type row cycles the value with the arrow keys (`Left`/`Up` step
+/// back, `Right`/`Down` step forward, mirroring the horizontal reading of
+/// the value row).
+fn filter_list_key(
+    session: &mut SessionView,
+    focus: FilterFocus,
+    key: KeyEvent,
+    text: bool,
+) -> Option<SessionAction> {
+    let SessionMode::FilterPanel { draft } = &mut session.ui.mode else {
+        return None;
+    };
+    match focus {
+        FilterFocus::Checks => {
+            let delta = match key.code {
+                KeyCode::Down | KeyCode::Char('j') => 1,
+                KeyCode::Up | KeyCode::Char('k') => -1,
+                _ => return None,
+            };
+            draft.move_cursor(delta, FilterRow::rows(text).len());
+            Some(SessionAction::None)
+        }
+        FilterFocus::FileType => {
+            let delta = match key.code {
+                KeyCode::Right | KeyCode::Down => 1,
+                KeyCode::Left | KeyCode::Up => -1,
+                _ => return None,
+            };
+            draft.cycle_file_type(delta);
+            draft.error = None;
+            Some(SessionAction::None)
+        }
+        _ => None,
+    }
 }
 
 /// Handle a key for the open settings modal.
@@ -2241,43 +2577,92 @@ fn handle_report_key(
 
 /// Apply the filter panel draft to the session and close the panel.
 ///
-/// An invalid regex keeps the panel open and surfaces the compiler
-/// message in the draft instead of silently dropping the filter. On a text
-/// session the draft carries only the chunk mask: the pattern section is
-/// absent there, so nothing is compiled and the mask lands on the text
-/// view instead of the folder display filters.
+/// An invalid criterion keeps the panel open and surfaces the message in
+/// [`FilterDraft::error`](crate::state::FilterDraft::error) instead of
+/// silently dropping the filter: unparsable size or date texts are
+/// reported by the draft's parse helpers, and broken tokens or content
+/// regexes through
+/// [`compilation_errors`](cocomo_lib::filter::FilterSet::compilation_errors)
+/// of the compiled set. The draft owns the complete criteria set — the
+/// seed folded any persisted tokens and typed fields into it — so the
+/// compiled [`FilterDef`] is built fresh from the draft, and a draft
+/// without any criterion clears the filter entirely. On a text session
+/// the draft carries only the chunk mask: the field sections are absent
+/// there, so nothing is compiled and the mask lands on the text view
+/// instead of the folder display filters.
 fn apply_filter_draft(session: &mut SessionView) -> SessionAction {
     let text = session.content.is_text();
-    let (compiled, statuses, show_hidden, chunks) = match &session.ui.mode {
-        SessionMode::FilterPanel { draft } => {
-            let compiled = (!text && !draft.pattern.is_empty())
-                .then(|| NamePattern::new(&draft.pattern));
-            (compiled, draft.statuses, draft.show_hidden, draft.chunks)
-        }
+    let draft = match &session.ui.mode {
+        SessionMode::FilterPanel { draft } => (**draft).clone(),
         _ => return SessionAction::None,
     };
-    let name_filter = match compiled {
-        Some(Ok(pattern)) => Some(pattern),
-        Some(Err(e)) => {
-            if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
-                draft.error = Some(format!("Invalid pattern: {e}"));
-            }
-            return SessionAction::None;
-        }
-        None => None,
-    };
-    session.ui.mode = SessionMode::Normal;
     if text {
+        session.ui.mode = SessionMode::Normal;
         // Snaps the text cursor back onto the new display list.
-        session.set_chunk_filters(chunks);
+        session.set_chunk_filters(draft.chunks);
         return SessionAction::None;
     }
+    let (size_min, size_max) = match FilterDef::parse_sizes(&draft.size) {
+        Ok(bounds) => bounds,
+        Err(message) => return keep_filter_panel_open(session, message),
+    };
+    let (date_after, date_before) = match FilterDef::parse_dates(&draft.date) {
+        Ok(bounds) => bounds,
+        Err(message) => return keep_filter_panel_open(session, message),
+    };
+    let def = FilterDef {
+        // The draft owns the complete token list — the seed folded any
+        // persisted `filter_rules` entries into it — so the separate
+        // rule entries are replaced, not appended to.
+        pattern: draft.pattern.clone(),
+        rules: Vec::new(),
+        file_type: draft.file_type,
+        ignore_system: !draft.show_system,
+        size_min,
+        size_max,
+        date_after,
+        date_before,
+        content: (!draft.content.trim().is_empty())
+            .then(|| draft.content.trim().to_owned()),
+    };
+    let name_filter = def.compile();
+    if let Some(filter) = &name_filter {
+        let errors = filter.set.compilation_errors();
+        if !errors.is_empty() {
+            return keep_filter_panel_open(session, errors.join("; "));
+        }
+    }
+    session.ui.mode = SessionMode::Normal;
     session.ui.name_filter = name_filter;
+    let scan_content = session
+        .ui
+        .name_filter
+        .as_ref()
+        .is_some_and(|f| f.set.has_content_filter());
     if let Some(dir) = session.dir_mut() {
-        dir.display.show_statuses = statuses;
-        dir.display.show_hidden = show_hidden;
+        dir.display.show_statuses = draft.statuses;
+        dir.display.show_hidden = draft.show_hidden;
+        // A new or cleared content criterion invalidates the previous
+        // scan results; without a criterion the set stays cleared and
+        // the rule simply does not apply (issue #97, phase 4).
+        dir.set_content_matches(None);
     }
     session.set_cursor(Some(0));
+    if scan_content {
+        SessionAction::ScanContent
+    } else {
+        SessionAction::None
+    }
+}
+
+/// Keep the filter panel open and surface `message` as its error line.
+fn keep_filter_panel_open(
+    session: &mut SessionView,
+    message: String,
+) -> SessionAction {
+    if let SessionMode::FilterPanel { draft } = &mut session.ui.mode {
+        draft.error = Some(message);
+    }
     SessionAction::None
 }
 
@@ -2307,6 +2692,10 @@ fn swap_sides(session: &mut SessionView) {
             dir.display.show_statuses = dir.display.show_statuses.swapped();
             // The staged sync plan refers to the old orientation.
             dir.pending_sync = None;
+            // So does a content scan against the old comparison: the
+            // controller re-derives the matches with the next scan
+            // (issue #97, phase 4).
+            dir.set_content_matches(None);
         }
         SessionContent::Text(text) => {
             std::mem::swap(&mut text.source.left, &mut text.source.right);
@@ -2490,15 +2879,20 @@ fn apply_patch_action(session: &mut SessionView) -> SessionAction {
 
 /// Move the filter panel focus to the next section.
 ///
-/// The text variant has no pattern section, so its checkbox list is the
-/// only section and keeps the focus.
+/// The folder panel cycles through the five field sections in panel order
+/// and ends on the checkbox list; the text variant has no field sections,
+/// so its checkbox list is the only section and keeps the focus.
 fn next_filter_focus(focus: FilterFocus, text: bool) -> FilterFocus {
     if text {
-        return FilterFocus::Statuses;
+        return FilterFocus::Checks;
     }
     match focus {
-        FilterFocus::Pattern => FilterFocus::Statuses,
-        FilterFocus::Statuses => FilterFocus::Pattern,
+        FilterFocus::Pattern => FilterFocus::FileType,
+        FilterFocus::FileType => FilterFocus::Size,
+        FilterFocus::Size => FilterFocus::Date,
+        FilterFocus::Date => FilterFocus::Content,
+        FilterFocus::Content => FilterFocus::Checks,
+        FilterFocus::Checks => FilterFocus::Pattern,
     }
 }
 
@@ -2516,7 +2910,11 @@ fn next_report_focus(focus: ReportFocus) -> ReportFocus {
 /// Returns `true` when the key is an editing key (so the caller reports it
 /// as consumed); anything else leaves the buffer untouched and reports
 /// `false` so the key can reach a child component in the same layer.
-fn edit_text(value: &mut String, cursor: &mut usize, key: KeyEvent) -> bool {
+pub(crate) fn edit_text(
+    value: &mut String,
+    cursor: &mut usize,
+    key: KeyEvent,
+) -> bool {
     let mut input = Input::new(std::mem::take(value)).with_cursor(*cursor);
     let request = match key.code {
         KeyCode::Char(c)
@@ -2562,7 +2960,8 @@ pub(crate) fn edit_save_name(
 ///
 /// The prompt's exclusive input layer dispatches every non-command key
 /// here, mirroring [`edit_save_name`]. Returns `true` when the key edited
-/// the focused buffer.
+/// the focused buffer; the profile picker rows take no editing keys (the
+/// dispatcher cycles them with the arrow keys instead).
 pub(crate) fn edit_new_session(
     draft: &mut NewSessionDraft,
     key: KeyEvent,
@@ -2570,6 +2969,9 @@ pub(crate) fn edit_new_session(
     let (value, cursor) = match draft.focus {
         NewSessionFocus::Left => (&mut draft.left, &mut draft.left_cursor),
         NewSessionFocus::Right => (&mut draft.right, &mut draft.right_cursor),
+        NewSessionFocus::LeftProfile | NewSessionFocus::RightProfile => {
+            return false;
+        }
     };
     edit_text(value, cursor, key)
 }
@@ -2584,11 +2986,12 @@ mod tests {
     use cocomo_lib::{
         DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo, Grammar,
         SyncResult, TextCompareSettings, TransferAction, compare_texts,
+        filter::FileTypeFilter,
     };
     use ratatui_kit::crossterm::event::KeyEvent;
 
     use super::*;
-    use crate::state::{ChunkStatus, TextRules, TextSource};
+    use crate::state::{ChunkStatus, FilterDef, TextRules, TextSource};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, NONE)
@@ -3232,6 +3635,24 @@ mod tests {
     }
 
     #[test]
+    fn edit_new_session_ignores_the_profile_picker_rows() {
+        // The pickers are cycled by the dispatcher, never edited, so no
+        // key may touch the endpoint buffers while one is focused.
+        let mut draft = NewSessionDraft {
+            focus: NewSessionFocus::LeftProfile,
+            ..Default::default()
+        };
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Char('a'))));
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Backspace)));
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Left)));
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Right)));
+        assert!(draft.left.is_empty());
+        draft.focus = NewSessionFocus::RightProfile;
+        assert!(!edit_new_session(&mut draft, key(KeyCode::Char('b'))));
+        assert!(draft.right.is_empty());
+    }
+
+    #[test]
     fn menu_scope_owns_only_navigation_keys() {
         assert_eq!(
             lookup(KeyScope::Menu, key(KeyCode::Char('j'))),
@@ -3365,7 +3786,14 @@ mod tests {
     #[test]
     fn save_mode_carries_its_own_state() {
         let mut session = dir_session();
-        session.ui.name_filter = Some(NamePattern::new("keep me").unwrap());
+        session.ui.name_filter = Some(
+            FilterDef {
+                pattern: "keep*.txt".into(),
+                ..Default::default()
+            }
+            .compile()
+            .expect("token compiles"),
+        );
 
         // Save mode owns its name buffer, preset with the tab title; the
         // name filter is untouched.
@@ -3379,8 +3807,8 @@ mod tests {
                     && *cursor == "left vs right".chars().count()
         ));
         assert_eq!(
-            session.ui.name_filter.as_ref().unwrap().pattern,
-            "keep me"
+            session.ui.name_filter.as_ref().unwrap().def.pattern,
+            "keep*.txt"
         );
 
         // Cancelling drops the mode with it.
@@ -4067,6 +4495,13 @@ mod tests {
         }
     }
 
+    /// Press `Tab` until the checkbox list owns the keys (folder panel).
+    fn focus_checkbox_list(session: &mut SessionView) {
+        for _ in 0..5 {
+            press(session, KeyCode::Tab);
+        }
+    }
+
     #[test]
     fn filter_panel_opens_seeded_and_applies_its_draft() {
         let mut session = dir_session();
@@ -4080,17 +4515,19 @@ mod tests {
         // The draft mirrors the session's current display filters.
         assert_eq!(draft.statuses, DirEntryStatus::all());
         assert!(draft.show_hidden);
+        assert_eq!(draft.file_type, FileTypeFilter::All);
+        assert!(draft.size.is_empty());
+        assert!(draft.date.is_empty());
+        assert!(draft.content.is_empty());
+        assert!(draft.show_system);
 
         // Typing edits the pattern buffer while it has focus.
-        for c in "\\.txt".chars() {
+        for c in "*.txt".chars() {
             press(&mut session, KeyCode::Char(c));
         }
-        // `Tab` moves the focus to the checkbox list, where typing no
-        // longer edits the buffer.
-        assert_eq!(
-            press(&mut session, KeyCode::Tab),
-            Some(SessionAction::None)
-        );
+        // `Tab` cycles through the field sections into the checkbox list,
+        // where typing no longer edits any buffer.
+        focus_checkbox_list(&mut session);
         press(&mut session, KeyCode::Char('z'));
         // `Space` toggles the selected (hidden) checkbox.
         assert_eq!(
@@ -4103,33 +4540,44 @@ mod tests {
             Some(SessionAction::None)
         );
         assert_eq!(session.ui.mode, SessionMode::Normal);
-        // The pattern is compiled without an enable toggle.
-        assert_eq!(session.ui.name_filter.as_ref().unwrap().pattern, "\\.txt");
-        assert!(
-            session
-                .ui
-                .name_filter
-                .as_ref()
-                .unwrap()
-                .is_match("file.txt")
-        );
-        assert!(!session.ui.name_filter.as_ref().unwrap().is_match("sub"));
+        // The tokens are compiled without an enable toggle.
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.pattern, "*.txt");
+        let file = DirEntry {
+            name: "file.txt".to_string(),
+            status: DirEntryStatus::LeftNewer,
+            left: None,
+            right: None,
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        };
+        let other = DirEntry {
+            name: "sub".to_string(),
+            ..file.clone()
+        };
+        assert!(filter.set.passes_entry(&file));
+        assert!(!filter.set.passes_entry(&other));
         // The checkbox change lands in the session's display filters.
         assert!(!session.dir().unwrap().shows_hidden());
     }
 
     #[test]
-    fn filter_panel_invalid_regex_stays_open_with_error() {
+    fn filter_panel_invalid_token_stays_open_with_error() {
         let mut session = dir_session();
         press(&mut session, KeyCode::Char('f'));
-        press(&mut session, KeyCode::Char('('));
-        // Any non-empty pattern is compiled on apply.
+        // A bare `(` is a valid glob now; the regex grammar is opted into
+        // with the `re:` prefix, where `(` fails to compile.
+        for c in "re:(".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // Any non-empty token list is compiled on apply.
         assert_eq!(
             press(&mut session, KeyCode::Enter),
             Some(SessionAction::None)
         );
         let SessionMode::FilterPanel { draft } = &session.ui.mode else {
-            panic!("panel must stay open on an invalid pattern");
+            panic!("panel must stay open on an invalid token");
         };
         assert!(draft.error.is_some());
         assert!(session.ui.name_filter.is_none());
@@ -4139,8 +4587,8 @@ mod tests {
     fn filter_panel_owns_the_checkbox_list_keys() {
         let mut session = dir_session();
         press(&mut session, KeyCode::Char('f'));
-        // Focus: Pattern -> Statuses.
-        press(&mut session, KeyCode::Tab);
+        // Focus: Pattern -> … -> Checks.
+        focus_checkbox_list(&mut session);
         // `j`/`k` and the arrows move the row cursor.
         press(&mut session, KeyCode::Char('j'));
         assert_eq!(selected_row(&session), 1);
@@ -4158,7 +4606,9 @@ mod tests {
             };
             assert!(!draft.show_hidden);
         }
-        // Down to the "same / equal" row; `Space` clears both equal bits.
+        // Down past the system row to the "same / equal" row; `Space`
+        // clears both equal bits.
+        press(&mut session, KeyCode::Char('j'));
         press(&mut session, KeyCode::Char('j'));
         press(&mut session, KeyCode::Char(' '));
         {
@@ -4178,6 +4628,154 @@ mod tests {
             DirEntryStatus::all() - DirEntryStatus::EQUAL
         );
         assert!(!session.dir().unwrap().shows_hidden());
+    }
+
+    #[test]
+    fn filter_panel_cycles_the_file_type_row() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        // A first `Tab` focuses the file-type row, where `Space` and the
+        // arrows cycle the value and typed characters change nothing.
+        press(&mut session, KeyCode::Tab);
+        press(&mut session, KeyCode::Char(' '));
+        press(&mut session, KeyCode::Char('x'));
+        // A second `Tab` on the text fields would edit them; here the
+        // value must sit on `dirs` after stepping forward twice more and
+        // back once.
+        press(&mut session, KeyCode::Right);
+        press(&mut session, KeyCode::Down);
+        press(&mut session, KeyCode::Left);
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            panic!("panel must stay open");
+        };
+        assert_eq!(draft.file_type, FileTypeFilter::Dirs);
+        // The cycle wraps backwards from `all` to `symlinks`.
+        for _ in 0..3 {
+            press(&mut session, KeyCode::Left);
+        }
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert_eq!(draft.file_type, FileTypeFilter::Symlinks);
+        // `Enter` applies the cycle even without any token: the typed
+        // criterion alone compiles a filter.
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        assert_eq!(session.ui.mode, SessionMode::Normal);
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.file_type, FileTypeFilter::Symlinks);
+    }
+
+    #[test]
+    fn filter_panel_edits_the_size_date_and_content_fields() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        // `Tab` three times reaches the size field (pattern → file type →
+        // size).
+        press(&mut session, KeyCode::Tab);
+        press(&mut session, KeyCode::Tab);
+        for c in "10..5k".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // The next section holds the dates.
+        press(&mut session, KeyCode::Tab);
+        for c in "2026-01-02..".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // The last text field holds the content regex.
+        press(&mut session, KeyCode::Tab);
+        for c in "TODO".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        // Applying a content criterion dispatches the async scan
+        // (issue #97, phase 4).
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::ScanContent)
+        );
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert_eq!(filter.def.size_min, Some(10));
+        assert_eq!(filter.def.size_max, Some(5 * 1024));
+        let date = |text: &str| {
+            Some(
+                chrono::DateTime::parse_from_rfc3339(text)
+                    .unwrap()
+                    .with_timezone(&chrono::Utc),
+            )
+        };
+        assert_eq!(filter.def.date_after, date("2026-01-02T00:00:00Z"));
+        assert_eq!(filter.def.date_before, None);
+        assert_eq!(filter.def.content.as_deref(), Some("TODO"));
+    }
+
+    #[test]
+    fn filter_panel_invalid_range_stays_open_with_error() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        press(&mut session, KeyCode::Tab);
+        press(&mut session, KeyCode::Tab);
+        // A minimum above the maximum is rejected on apply.
+        for c in "5k..10".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            panic!("panel must stay open on an invalid size range");
+        };
+        assert!(draft.error.is_some());
+        assert!(session.ui.name_filter.is_none());
+        // Editing the text clears the message again.
+        press(&mut session, KeyCode::Backspace);
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            unreachable!()
+        };
+        assert!(draft.error.is_none());
+    }
+
+    #[test]
+    fn filter_panel_invalid_content_regex_stays_open_with_error() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        // Four `Tab`s reach the content field.
+        for _ in 0..4 {
+            press(&mut session, KeyCode::Tab);
+        }
+        for c in "TODO(".chars() {
+            press(&mut session, KeyCode::Char(c));
+        }
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let SessionMode::FilterPanel { draft } = &session.ui.mode else {
+            panic!("panel must stay open on an invalid regex");
+        };
+        assert!(draft.error.is_some());
+        assert!(session.ui.name_filter.is_none());
+    }
+
+    #[test]
+    fn filter_panel_system_checkbox_drives_ignore_system() {
+        let mut session = dir_session();
+        press(&mut session, KeyCode::Char('f'));
+        focus_checkbox_list(&mut session);
+        // The system row is the second checkbox row; it starts ticked
+        // (system entries shown), so `Space` un-ticks it and applying
+        // turns on `ignore_system`.
+        press(&mut session, KeyCode::Char('j'));
+        assert_eq!(selected_row(&session), 1);
+        press(&mut session, KeyCode::Char(' '));
+        assert_eq!(
+            press(&mut session, KeyCode::Enter),
+            Some(SessionAction::None)
+        );
+        let filter = session.ui.name_filter.as_ref().unwrap();
+        assert!(filter.def.ignore_system);
     }
 
     #[test]
@@ -4201,7 +4799,7 @@ mod tests {
         // The draft mirrors the session's chunk mask and starts out on the
         // checkbox list: the text variant has no pattern section.
         assert_eq!(draft.chunks, ChunkStatus::ALL - ChunkStatus::EQUAL);
-        assert_eq!(draft.focus, FilterFocus::Statuses);
+        assert_eq!(draft.focus, FilterFocus::Checks);
         assert!(draft.pattern.is_empty());
 
         // `Tab` keeps the only section focused, `j` wraps over the four
@@ -4530,6 +5128,15 @@ mod tests {
         let mut session = dir_session_with_sides();
         // Stage a sync plan; it refers to the old orientation and must go.
         session.dir_mut().unwrap().pending_sync = Some(SyncResult::default());
+        // So must a finished content scan: its matched paths refer to
+        // the old orientation (issue #97, phase 4). The set covers all
+        // three rows so the swap's row bookkeeping is untouched.
+        session.dir_mut().unwrap().set_content_matches(Some(
+            ["left-only.txt", "right-only.txt", "both.txt"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        ));
         session.ui.table_state.select(Some(1));
         assert_eq!(
             press(&mut session, KeyCode::Char('X')),
@@ -4540,6 +5147,7 @@ mod tests {
         assert_eq!(session.core.name, "right vs left");
         let dir = session.dir().unwrap();
         assert!(dir.pending_sync.is_none());
+        assert!(dir.content_matches.is_none());
         // Every entry's status and side metadata are mirrored; the row
         // order is untouched.
         let rows = session.visible_rows();

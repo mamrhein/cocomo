@@ -15,6 +15,8 @@
 
 use std::{borrow::Cow, fmt::Write};
 
+use thiserror::Error;
+
 /// Format a byte count as a human-readable size string using binary units.
 ///
 /// Values below 1 KiB are shown verbatim with a `B` suffix; larger values are
@@ -29,6 +31,62 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{:.1}G", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+/// Error returned by [`parse_size`] for malformed size strings.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum ParseSizeError {
+    /// The string is empty or carries only whitespace.
+    #[error("empty size")]
+    Empty,
+    /// The string starts with something that is not a number.
+    #[error("invalid number {0:?}")]
+    InvalidNumber(String),
+    /// The unit suffix is not one of B, K/KB, M/MB, G/GB, or T/TB.
+    #[error("unknown size unit {0:?}")]
+    UnknownUnit(String),
+    /// The resulting byte count does not fit into a `u64`.
+    #[error("size out of range: {0:?}")]
+    OutOfRange(String),
+}
+
+/// Parse a human-readable size string into a byte count.
+///
+/// Accepts a decimal number with an optional unit suffix, matched case
+/// insensitively: a bare number (or a `B` suffix) denotes bytes, and the
+/// `K`, `M`, `G`, and `T` units — with an optional trailing `B` —
+/// multiply by powers of 1024, mirroring the binary units
+/// [`format_size`] renders. Whitespace between number and unit and
+/// around the whole string is ignored, and a fractional number is
+/// truncated to whole bytes (`1.5MB` yields 1572864).
+pub fn parse_size(s: &str) -> Result<u64, ParseSizeError> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(ParseSizeError::Empty);
+    }
+    let cut = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (number, unit) = s.split_at(cut);
+    let value: f64 = number
+        .parse()
+        .map_err(|_| ParseSizeError::InvalidNumber(s.to_string()))?;
+    let unit = unit.trim();
+    let factor: u64 = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "K" | "KB" => 1024,
+        "M" | "MB" => 1024 * 1024,
+        "G" | "GB" => 1024 * 1024 * 1024,
+        "T" | "TB" => 1024u64.pow(4),
+        _ => return Err(ParseSizeError::UnknownUnit(unit.to_string())),
+    };
+    // f64 arithmetic keeps fractions lossless well past realistic file
+    // sizes; only the extremes need an explicit range guard.
+    let bytes = value * factor as f64;
+    if !bytes.is_finite() || bytes >= 18446744073709551616.0 {
+        return Err(ParseSizeError::OutOfRange(s.to_string()));
+    }
+    Ok(bytes as u64)
 }
 
 /// Truncate an ISO-8601 date string to `"YYYY-MM-DD HH:MM"`.
@@ -123,6 +181,72 @@ mod tests {
         assert_eq!(format_size(1536), "1.5K");
         assert_eq!(format_size(3 * 1024 * 1024), "3.0M");
         assert_eq!(format_size(2 * 1024 * 1024 * 1024), "2.0G");
+    }
+
+    #[test]
+    fn parse_size_accepts_bare_bytes() {
+        assert_eq!(parse_size("0"), Ok(0));
+        assert_eq!(parse_size("1024"), Ok(1024));
+        assert_eq!(parse_size("42B"), Ok(42));
+        assert_eq!(parse_size("  7 b  "), Ok(7));
+    }
+
+    #[test]
+    fn parse_size_units_are_binary_and_case_insensitive() {
+        assert_eq!(parse_size("10k"), Ok(10 * 1024));
+        assert_eq!(parse_size("10K"), Ok(10 * 1024));
+        assert_eq!(parse_size("10kb"), Ok(10 * 1024));
+        assert_eq!(parse_size("10KB"), Ok(10 * 1024));
+        assert_eq!(parse_size("1.5MB"), Ok(1572864));
+        assert_eq!(parse_size("1.5 mb"), Ok(1572864));
+        assert_eq!(parse_size("2G"), Ok(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size("1t"), Ok(1024u64.pow(4)));
+        // Fractions are truncated to whole bytes.
+        assert_eq!(parse_size("1.9"), Ok(1));
+    }
+
+    #[test]
+    fn parse_size_round_trips_with_format_size() {
+        assert_eq!(parse_size(&format_size(1024)), Ok(1024));
+        // Only the truncated rendering round-trips exactly; the parsed
+        // value lands within one displayed digit for the rest.
+        let parsed = parse_size(&format_size(1536)).unwrap();
+        assert!((1500..1600).contains(&parsed));
+    }
+
+    #[test]
+    fn parse_size_rejects_malformed_input() {
+        assert_eq!(parse_size(""), Err(ParseSizeError::Empty));
+        assert_eq!(parse_size("   "), Err(ParseSizeError::Empty));
+        assert_eq!(
+            parse_size("abc"),
+            Err(ParseSizeError::InvalidNumber("abc".to_string()))
+        );
+        assert_eq!(
+            parse_size("-5"),
+            Err(ParseSizeError::InvalidNumber("-5".to_string()))
+        );
+        assert_eq!(
+            parse_size("1.2.3"),
+            Err(ParseSizeError::InvalidNumber("1.2.3".to_string()))
+        );
+        assert_eq!(
+            parse_size("10x"),
+            Err(ParseSizeError::UnknownUnit("x".to_string()))
+        );
+        // Scientific notation is not a unit suffix.
+        assert_eq!(
+            parse_size("1e3"),
+            Err(ParseSizeError::UnknownUnit("e3".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_size_rejects_out_of_range() {
+        assert!(matches!(
+            parse_size("999999999999T"),
+            Err(ParseSizeError::OutOfRange(_))
+        ));
     }
 
     #[test]
