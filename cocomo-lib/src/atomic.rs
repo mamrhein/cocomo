@@ -358,7 +358,14 @@ fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
 /// whole call with `EINVAL`, so a mistyped constant turns every atomic write
 /// into an error.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NOFOLLOW: i32 = 0o400000;
+pub(crate) const O_NOFOLLOW: i32 = 0o400000;
+/// Whether the platform offers a usable `O_NOFOLLOW` open flag.
+///
+/// Where it is absent the kernel cannot refuse a symlink at open time, so
+/// callers protecting a destination path must pre-check it with
+/// `symlink_metadata` and accept the remaining check-to-open race window.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const HAS_O_NOFOLLOW: bool = true;
 
 #[cfg(any(
     target_os = "macos",
@@ -370,7 +377,18 @@ const O_NOFOLLOW: i32 = 0o400000;
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-const O_NOFOLLOW: i32 = 0o100;
+pub(crate) const O_NOFOLLOW: i32 = 0o100;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+pub(crate) const HAS_O_NOFOLLOW: bool = true;
 
 #[cfg(all(
     unix,
@@ -387,7 +405,26 @@ const O_NOFOLLOW: i32 = 0o100;
         target_os = "dragonfly"
     ))
 ))]
-const O_NOFOLLOW: i32 = 0;
+pub(crate) const O_NOFOLLOW: i32 = 0;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+pub(crate) const HAS_O_NOFOLLOW: bool = false;
+
+#[cfg(windows)]
+pub(crate) const HAS_O_NOFOLLOW: bool = false;
 
 /// Verify that a private file ended up owner-read/write only.
 #[cfg(unix)]

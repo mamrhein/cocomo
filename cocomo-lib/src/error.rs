@@ -129,6 +129,15 @@ pub enum FsError {
     /// The operation was aborted because its cancellation token was
     /// triggered by the caller.
     Cancelled,
+
+    /// A write to a destination path was refused because the path already
+    /// exists as a symlink. Following the link could write through it to a
+    /// target outside the destination tree, so the operation is rejected
+    /// instead; the symlink and its target are left untouched.
+    SymlinkNotAllowed {
+        operation: FsOperation,
+        path: PathBuf,
+    },
 }
 
 impl FsError {
@@ -255,6 +264,13 @@ impl fmt::Display for FsError {
                 Ok(())
             }
             Self::Cancelled => write!(f, "operation cancelled"),
+            Self::SymlinkNotAllowed { operation, path } => {
+                write!(
+                    f,
+                    "symlink not allowed: {operation} on {}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -431,5 +447,33 @@ mod tests {
         assert_eq!(err.to_string(), "permission denied: read on /secret");
         let err = FsError::not_found("/gone");
         assert_eq!(err.to_string(), "not found: /gone");
+    }
+
+    #[test]
+    fn symlink_not_allowed_error() {
+        let err = FsError::SymlinkNotAllowed {
+            operation: FsOperation::CreateFile,
+            path: PathBuf::from("/dst/planted.txt"),
+        };
+        assert!(matches!(
+            err,
+            FsError::SymlinkNotAllowed {
+                operation: FsOperation::CreateFile,
+                ..
+            }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "symlink not allowed: create_file on /dst/planted.txt"
+        );
+    }
+
+    #[test]
+    fn symlink_not_allowed_display_open() {
+        let err = FsError::SymlinkNotAllowed {
+            operation: FsOperation::Open,
+            path: PathBuf::from("/dst/link"),
+        };
+        assert_eq!(err.to_string(), "symlink not allowed: open on /dst/link");
     }
 }

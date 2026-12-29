@@ -587,6 +587,39 @@ where
         .await
 }
 
+/// Create the destination file for a copied entry, replacing any entry
+/// that already sits at the destination name.
+///
+/// `create_file` creates exclusively: it never truncates or follows what
+/// is already there. Copy semantics are replace, so an existing
+/// non-directory destination entry (regular file or symlink) is removed
+/// first. Removal addresses the resolved node id, so a planted symlink
+/// is unlinked rather than followed, and the exclusive create that
+/// follows cannot be redirected by an entry swapped in during the gap.
+async fn create_replaced_file<N>(
+    dst_fs: &N,
+    dst_root: &Path,
+    rel: &str,
+    dst_dir_id: crate::DirId<u64>,
+    name: &std::ffi::OsStr,
+) -> Result<crate::FileId<u64>, FsError>
+where
+    N: crate::fs::WritableFileSystem<Nid = u64>,
+{
+    let dst_path = dst_root.join(rel);
+    if let Ok(dst_node_id) = dst_fs.resolve_path(&dst_path).await {
+        let is_dir = dst_fs.get_node(dst_node_id)?.kind().is_directory();
+        if is_dir {
+            return Err(FsError::WrongKind {
+                expected: "file",
+                actual: "directory",
+            });
+        }
+        dst_fs.remove_node(dst_node_id).await?;
+    }
+    dst_fs.create_file(dst_dir_id, name).await
+}
+
 /// Copy a file or directory from source to destination.
 ///
 /// `rel` is the entry path relative to both side roots; the destination
@@ -634,9 +667,11 @@ where
             .create_symlink(dst_dir_id, src_node.name(), target.path())
             .await?;
     } else {
-        // Copy file: create destination file, then stream content.
+        // Copy file: (re)create destination file, then stream content.
         let dst_name = src_node.name();
-        let new_file_id = dst_fs.create_file(dst_dir_id, dst_name).await?;
+        let new_file_id =
+            create_replaced_file(dst_fs, dst_root, rel, dst_dir_id, dst_name)
+                .await?;
 
         // Stream content from source to destination. On a source read
         // failure, remove the freshly created (still empty) destination
@@ -758,8 +793,14 @@ where
             .create_symlink(dst_dir_id, src_node.name(), target.path())
             .await?;
     } else {
-        let new_file_id =
-            dst_fs.create_file(dst_dir_id, src_node.name()).await?;
+        let new_file_id = create_replaced_file(
+            dst_fs,
+            dst_root,
+            rel,
+            dst_dir_id,
+            src_node.name(),
+        )
+        .await?;
         if let Err(e) = stream_file_content(
             src_fs,
             crate::FileId::new(*src_node_id.get()),
@@ -1702,6 +1743,86 @@ mod tests {
 
         // Verify: right_only.txt now exists on left.
         assert!(left.join("right_only.txt").exists());
+
+        fs_err::remove_dir_all(left.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn copy_replaces_existing_destination_file() {
+        let (left, right) = make_test_dirs();
+        fs_err::write(left.join("differs.txt"), "left version").unwrap();
+        fs_err::write(right.join("differs.txt"), "stale").unwrap();
+
+        let fs = LocalFs::new("test");
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "differs.txt".to_string(),
+            false,
+            String::new(),
+        )];
+        let result = execute_transfers(
+            &items,
+            &left,
+            &right,
+            FsPair::shared(&fs),
+            &CopyOptions::default(),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "copy onto an existing destination must replace it: {:?}",
+            result.errors
+        );
+        assert_eq!(
+            fs_err::read_to_string(right.join("differs.txt")).unwrap(),
+            "left version"
+        );
+
+        fs_err::remove_dir_all(left.parent().unwrap()).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_does_not_write_through_symlink_at_destination() {
+        let (left, right) = make_test_dirs();
+        fs_err::write(left.join("data.txt"), "new content").unwrap();
+        // A symlink planted at the destination name pointing outside the
+        // destination tree (the issue's attack scenario).
+        let victim = left.parent().unwrap().join("victim.txt");
+        fs_err::write(&victim, "do not touch").unwrap();
+        std::os::unix::fs::symlink(&victim, right.join("data.txt")).unwrap();
+
+        let fs = LocalFs::new("test");
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "data.txt".to_string(),
+            false,
+            String::new(),
+        )];
+        let result = execute_transfers(
+            &items,
+            &left,
+            &right,
+            FsPair::shared(&fs),
+            &CopyOptions::default(),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "copy must not fail by following the link: {:?}",
+            result.errors
+        );
+        // The link was unlinked and replaced by the copied file; the
+        // target outside the destination tree is untouched.
+        let dst = right.join("data.txt");
+        assert!(
+            !fs_err::symlink_metadata(&dst)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs_err::read_to_string(&dst).unwrap(), "new content");
+        assert_eq!(fs_err::read_to_string(&victim).unwrap(), "do not touch");
 
         fs_err::remove_dir_all(left.parent().unwrap()).ok();
     }

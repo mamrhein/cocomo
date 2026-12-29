@@ -328,6 +328,99 @@ impl LocalFs {
         Ok((temp, tokio::fs::File::from_std(file.into_file())))
     }
 
+    /// Refuse `path` when its final component is a symlink.
+    ///
+    /// Only a pre-check: without `O_NOFOLLOW` the open itself cannot
+    /// reject the link, so this narrows but cannot close the race window.
+    async fn reject_symlink(path: &Path, op: FsOperation) -> Result<()> {
+        let is_symlink = tokio::fs::symlink_metadata(path)
+            .await
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            return Err(FsError::SymlinkNotAllowed {
+                operation: op,
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Map a failed destination `open` to a structured error, reporting a
+    /// symlink at the destination name as [`FsError::SymlinkNotAllowed`]
+    /// instead of a generic I/O error.
+    ///
+    /// `create_new` (`O_EXCL`) fails with `AlreadyExists` and an
+    /// `O_NOFOLLOW` open with `ELOOP` when the final component is a
+    /// symlink; the collision kind has to be re-statted to tell a planted
+    /// link from an ordinary existing entry.
+    async fn destination_open_error(
+        e: io::Error,
+        path: &Path,
+        op: FsOperation,
+    ) -> FsError {
+        let is_symlink = match e.kind() {
+            io::ErrorKind::AlreadyExists => tokio::fs::symlink_metadata(path)
+                .await
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            _ => is_eloop(&e),
+        };
+        if is_symlink {
+            FsError::SymlinkNotAllowed {
+                operation: op,
+                path: path.to_path_buf(),
+            }
+        } else {
+            wrap(e, op, path.to_path_buf())
+        }
+    }
+
+    /// Create an empty destination file, failing when anything already
+    /// sits at the name.
+    ///
+    /// `create_new` (`O_EXCL`) never truncates or follows an existing
+    /// entry, symlink included, so a planted link cannot redirect the
+    /// creation to its target.
+    async fn create_new_dest(path: &Path, op: FsOperation) -> Result<()> {
+        if !atomic::HAS_O_NOFOLLOW {
+            Self::reject_symlink(path, op).await?;
+        }
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(atomic::O_NOFOLLOW);
+        }
+        match opts.open(path).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(Self::destination_open_error(e, path, op).await),
+        }
+    }
+
+    /// Open `path` for appending without following a symlink that may sit
+    /// at that name.
+    ///
+    /// `O_NOFOLLOW` makes the kernel refuse the open when the final
+    /// component is a link; on platforms without the flag a
+    /// `symlink_metadata` pre-check rejects the planted-link case.
+    async fn open_append_dest(path: &Path) -> Result<tokio::fs::File> {
+        const OP: FsOperation = FsOperation::Write;
+        if !atomic::HAS_O_NOFOLLOW {
+            Self::reject_symlink(path, OP).await?;
+        }
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.append(true).create(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(atomic::O_NOFOLLOW);
+        }
+        match opts.open(path).await {
+            Ok(file) => Ok(file),
+            Err(e) => Err(Self::destination_open_error(e, path, OP).await),
+        }
+    }
+
     /// Build metadata from a `fs_err::DirEntry`.
     // Only used by `read_dir`, which the node API does not delegate to.
     #[allow(dead_code)]
@@ -526,18 +619,7 @@ impl LocalFs {
                 (file, Some(temp))
             }
             OpenMode::Append => {
-                let file = tokio::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(path)
-                    .await
-                    .map_err(|e| {
-                        wrap(
-                            e,
-                            crate::error::FsOperation::Write,
-                            path.to_path_buf(),
-                        )
-                    })?;
+                let file = Self::open_append_dest(path).await?;
                 (file, None)
             }
         };
@@ -917,14 +999,7 @@ impl NodeFileSystem for LocalFs {
                 (file, Some(temp))
             }
             OpenMode::Append => {
-                let file = tokio::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(path)
-                    .await
-                    .map_err(|e| {
-                        wrap(e, FsOperation::Write, path.to_path_buf())
-                    })?;
+                let file = Self::open_append_dest(path).await?;
                 (file, None)
             }
         };
@@ -971,10 +1046,10 @@ impl WritableFileSystem for LocalFs {
         let parent_node = self.get_node(parent.as_node_id())?;
         let file_path = parent_node.path().join(name);
 
-        // Create the file on disk.
-        fs_err::tokio::File::create(&file_path).await.map_err(|e| {
-            wrap(e, FsOperation::CreateFile, file_path.clone())
-        })?;
+        // Create the file on disk. `create_new` never follows a symlink
+        // planted at the destination name, and an existing entry fails
+        // with a distinct error instead of being truncated.
+        Self::create_new_dest(&file_path, FsOperation::CreateFile).await?;
 
         // Stat the new file and cache it.
         let meta = fs_err::symlink_metadata(&file_path)
@@ -1546,6 +1621,29 @@ fn preserve_timestamps(dst: &Path, meta: &fs::Metadata) {
     let _ = set;
 }
 
+/// Whether an `open` failed with `ELOOP`, which `O_NOFOLLOW` reports in
+/// place of following a symlink at the final path component.
+///
+/// `io::ErrorKind::FilesystemLoop` is not stable, so the raw code is
+/// matched: 40 on Linux and Android (`asm-generic/errno.h`), 62 on the
+/// BSDs and Apple platforms (`errno.h`).
+fn is_eloop(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        let eloop = if cfg!(any(target_os = "linux", target_os = "android")) {
+            40
+        } else {
+            62
+        };
+        e.raw_os_error() == Some(eloop)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// Create a symlink at `link` pointing at `target`, verbatim.
 ///
 /// On Windows the link flavor is picked from what the target currently is;
@@ -1808,6 +1906,153 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(&*fs.read(&link, None).await.unwrap(), b"new content");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_file_refuses_symlink_at_destination() {
+        let base = temp_dir().join("create_file_symlink");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let dir = base.join("tree");
+        fs_err::create_dir_all(&dir).unwrap();
+        let victim = base.join("victim.txt");
+        fs_err::write(&victim, "do not touch").unwrap();
+        let link = dir.join("planted.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let dir_id = fs.resolve_path(&dir).await.unwrap();
+        let result = fs
+            .create_file(DirId::new(*dir_id.get()), OsStr::new("planted.txt"))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(FsError::SymlinkNotAllowed {
+                    operation: FsOperation::CreateFile,
+                    ..
+                })
+            ),
+            "expected SymlinkNotAllowed, got {result:?}"
+        );
+        // The planted link still is a link and its target is intact.
+        assert!(
+            fs_err::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs_err::read_to_string(&victim).unwrap(), "do not touch");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_append_refuses_symlink_at_destination() {
+        let base = temp_dir().join("open_append_symlink");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let victim = base.join("victim.txt");
+        fs_err::write(&victim, "do not touch").unwrap();
+        let link = base.join("link.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let result = fs.open(&link, OpenMode::Append).await.map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(FsError::SymlinkNotAllowed {
+                    operation: FsOperation::Write,
+                    ..
+                })
+            ),
+            "expected SymlinkNotAllowed, got {result:?}"
+        );
+        assert!(
+            fs_err::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs_err::read_to_string(&victim).unwrap(), "do not touch");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_node_append_refuses_symlink_at_destination() {
+        let base = temp_dir().join("open_node_append_symlink");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let victim = base.join("victim.txt");
+        fs_err::write(&victim, "do not touch").unwrap();
+        let link = base.join("link.txt");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let node_id = fs.resolve_path(&link).await.unwrap();
+        let result = fs
+            .open_node(FileId::new(*node_id.get()), OpenMode::Append)
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(
+                result,
+                Err(FsError::SymlinkNotAllowed {
+                    operation: FsOperation::Write,
+                    ..
+                })
+            ),
+            "expected SymlinkNotAllowed, got {result:?}"
+        );
+        assert!(
+            fs_err::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs_err::read_to_string(&victim).unwrap(), "do not touch");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn open_append_still_appends_to_regular_files() {
+        let base = temp_dir().join("open_append_regular");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let path = base.join("log.txt");
+        fs_err::write(&path, "first\n").unwrap();
+
+        let mut handle = fs.open(&path, OpenMode::Append).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut handle, b"second\n")
+            .await
+            .unwrap();
+        handle.flush().await.unwrap();
+        drop(handle);
+
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "first\nsecond\n");
+
+        // Appending to a name that does not exist yet creates the file.
+        let fresh = base.join("fresh.txt");
+        let mut handle = fs.open(&fresh, OpenMode::Append).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut handle, b"created\n")
+            .await
+            .unwrap();
+        handle.flush().await.unwrap();
+        drop(handle);
+        assert_eq!(fs_err::read_to_string(&fresh).unwrap(), "created\n");
 
         fs_err::remove_dir_all(&base).ok();
     }

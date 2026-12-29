@@ -60,6 +60,8 @@ pub enum OpenMode {
     /// Open for writing. Creates the file or truncates if it exists.
     Write,
     /// Open for appending. Creates the file if it does not exist.
+    /// Implementations must not write through a symlink sitting at the
+    /// path; the local implementation refuses such a path.
     Append,
 }
 
@@ -267,6 +269,12 @@ pub trait WritableFileSystem: NodeFileSystem {
     // ── Node creation ──
 
     /// Create a new empty file in the given parent directory.
+    ///
+    /// Local implementations create the entry exclusively: an existing
+    /// entry at `name` is refused instead of truncated, and a symlink at
+    /// that name is refused with [`FsError::SymlinkNotAllowed`] instead
+    /// of followed. Callers that want replace semantics remove an
+    /// existing entry first.
     async fn create_file(
         &self,
         parent: DirId<Self::Nid>,
