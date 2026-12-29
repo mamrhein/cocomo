@@ -54,6 +54,8 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 temp-env = "0.3"
 tempfile.workspace = true
+# `net` and `time` are needed by the in-process FTP test server.
+tokio = { version = "1", features = ["net", "time"] }
 
 [target."cfg(unix)".dependencies]
 xattr = "1.7.0"
