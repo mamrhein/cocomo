@@ -1393,11 +1393,6 @@ impl TextDiffSession {
         }
     }
 
-    /// Plain-text report of the comparison for the Report dialog and file.
-    pub fn report_text(&self) -> String {
-        report_file_text(&self.report_snapshot())
-    }
-
     /// (Re)read both files and recompute the diff.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         if self.loading {
@@ -5679,7 +5674,7 @@ pub(crate) fn open_report_dialog(
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
-    let text = crate::text_report::report_file_text(&report);
+    let text = report_file_text(&report);
     // The table state lives outside the dialog closure: the builder
     // re-runs on every layer rebuild, and the delegate owns the rows.
     let rem = window.rem_size();
@@ -6417,7 +6412,7 @@ mod tests {
             assert_eq!(s.section_count(), 1);
             assert_eq!(s.alignment_label(), "—:—");
             assert_eq!(s.load_label().as_deref(), Some("Loaded in 1 ms"));
-            let report = s.report_text();
+            let report = report_file_text(&s.report_snapshot());
             assert!(report.contains("Changed lines: 2"));
             assert!(report.contains("#1 Change"));
         });
@@ -6502,7 +6497,7 @@ mod tests {
             assert_eq!(snapshot.stats.right_lines, 0);
             assert_eq!(snapshot.stats.sections, 0);
             assert!(snapshot.sections.is_empty());
-            let text = session.read(cx).report_text();
+            let text = report_file_text(&session.read(cx).report_snapshot());
             assert!(text.contains("No difference sections."));
             assert!(
                 text.contains("Sections: 0 · Changes: 0 · Loaded in 1 ms")
@@ -6523,7 +6518,7 @@ mod tests {
             assert_eq!(section.kind, SectionKind::Delete);
             assert_eq!(section.left, LineRange::new(Some(2), Some(2)));
             assert_eq!(section.right, LineRange::new(None, None));
-            let text = session.read(cx).report_text();
+            let text = report_file_text(&session.read(cx).report_snapshot());
             assert!(text.contains("  #1 Delete left 2-2 right —-—"));
         });
     }
@@ -6543,7 +6538,7 @@ mod tests {
             assert_eq!(snapshot.sections.len(), 1);
             assert!(snapshot.sections[0].minor);
             assert_eq!(snapshot.sections[0].kind_label(), "Change");
-            let text = session.read(cx).report_text();
+            let text = report_file_text(&snapshot);
             assert!(text.contains("#1 Change (minor)"));
         });
     }
@@ -7613,7 +7608,9 @@ mod tests {
         }
         let written = std::fs::read_to_string(&target)
             .expect("Save must write the report file");
-        let expected = cx.update(|cx| session.read(cx).report_text());
+        let expected = cx.update(|cx| {
+            report_file_text(&session.read(cx).report_snapshot())
+        });
         assert_eq!(written, expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
