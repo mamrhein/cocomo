@@ -57,8 +57,11 @@ use ::zip::{DateTime as ZipDateTime, ZipArchive, result::ZipError};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, Utc};
-use futures::{Stream, stream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use futures::{Stream, executor::block_on, stream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::mpsc,
+};
 
 use crate::{
     error::{FsError, FsOperation, Result, wrap},
@@ -233,6 +236,49 @@ fn zip_error(err: ZipError, operation: FsOperation, path: &Path) -> FsError {
             path: path.to_path_buf(),
             message: other.to_string(),
         },
+    }
+}
+
+/// Chunk size used when streaming entry content: large enough to keep
+/// per-chunk overhead low, small enough that nothing is ever allocated from
+/// an untrusted, declared decompressed size.
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Number of chunks a streaming producer may buffer ahead of the consumer.
+/// Bounds memory use during decompression and applies backpressure through
+/// the channel once the consumer lags behind.
+const STREAM_CHANNEL_CAPACITY: usize = 8;
+
+/// Read from `reader` until `buf` is full or EOF is reached.
+///
+/// Returns the number of bytes filled; a count smaller than `buf.len()`
+/// signals EOF. Retries on [`io::ErrorKind::Interrupted`].
+fn read_fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// A [`Stream`] over a bounded [`mpsc::Receiver`].
+struct ReceiverStream {
+    rx: mpsc::Receiver<Result<Bytes>>,
+}
+
+impl Stream for ReceiverStream {
+    type Item = Result<Bytes>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        self.get_mut().rx.poll_recv(cx)
     }
 }
 
@@ -443,8 +489,10 @@ pub struct ZipFs {
     /// Canonical absolute path of the backing archive.
     archive_path: PathBuf,
     /// The opened archive. `ZipArchive::by_index` needs `&mut self`, so
-    /// content reads go through a mutex.
-    archive: parking_lot::Mutex<ZipArchive<fs_err::File>>,
+    /// content reads go through a mutex. The `Arc` lets a streaming read
+    /// hand the same handle to a blocking producer task (see
+    /// [`NodeFileSystem::read_stream_node`]).
+    archive: Arc<parking_lot::Mutex<ZipArchive<fs_err::File>>>,
     /// In-memory tree of all archive entries, keyed by normalized
     /// in-archive path (the archive root is the empty key).
     tree: HashMap<String, ZipEntryInfo>,
@@ -534,7 +582,7 @@ impl ZipFs {
             key,
             fs_id: FileSystemId::new(hasher.finish()),
             archive_path: canonical,
-            archive: parking_lot::Mutex::new(zip),
+            archive: Arc::new(parking_lot::Mutex::new(zip)),
             tree,
             rejected_entries,
             nodes: parking_lot::RwLock::new(HashMap::new()),
@@ -640,6 +688,23 @@ impl ZipFs {
             .read_to_end(&mut buf)
             .map_err(|e| wrap(e, FsOperation::Read, path.to_path_buf()))?;
         Ok(Bytes::from(buf))
+    }
+
+    /// Resolve the file node `id` to its archive entry index, node path,
+    /// and the declared decompressed size from the central directory.
+    fn file_entry(&self, id: NodeId<u64>) -> Result<(usize, PathBuf, u64)> {
+        let node = self.get_node(id)?;
+        let path = node.path().to_path_buf();
+        let key = normalize_key(&path.to_string_lossy());
+        let info = self.tree.get(&key).ok_or(FsError::StaleNode)?;
+        if info.is_dir {
+            return Err(FsError::WrongKind {
+                expected: "file",
+                actual: "directory",
+            });
+        }
+        let index = info.entry_index.ok_or(FsError::StaleNode)?;
+        Ok((index, path, node.metadata().size))
     }
 
     /// Return the node path for a node ID, for error context.
@@ -831,17 +896,7 @@ impl NodeFileSystem for ZipFs {
         id: FileId<Self::Nid>,
         range: Option<Range<u64>>,
     ) -> Result<Bytes> {
-        let node = self.get_node(id.as_node_id())?;
-        let path = node.path().to_path_buf();
-        let key = normalize_key(&path.to_string_lossy());
-        let info = self.tree.get(&key).ok_or(FsError::StaleNode)?;
-        if info.is_dir {
-            return Err(FsError::WrongKind {
-                expected: "file",
-                actual: "directory",
-            });
-        }
-        let index = info.entry_index.ok_or(FsError::StaleNode)?;
+        let (index, path, _) = self.file_entry(id.as_node_id())?;
         let data = self.read_entry_bytes(index, &path)?;
         let Some(r) = range else {
             return Ok(data);
@@ -870,10 +925,88 @@ impl NodeFileSystem for ZipFs {
         id: FileId<Self::Nid>,
         range: Option<Range<u64>>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
-        // The whole entry is decompressed in one go, so the stream is a
-        // single chunk.
-        let data = self.read_node(id, range).await?;
-        Ok(Box::pin(stream::once(async move { Ok(data) })))
+        let (index, path, declared) = self.file_entry(id.as_node_id())?;
+        // Validate the range before touching the archive.
+        if let Some(r) = &range
+            && r.start >= r.end
+        {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Read,
+                path,
+                message: format!(
+                    "invalid range: start ({}) must be less than end ({})",
+                    r.start, r.end
+                ),
+            });
+        }
+        // The declared decompressed size only clamps the range end so the
+        // stream is finite; chunks are always allocated at a fixed size and
+        // reading stops at the entry's real EOF, so an entry lying about its
+        // size can never inflate the read.
+        let cap = if declared == 0 { u64::MAX } else { declared };
+        let (start, end) = match range {
+            Some(r) => (r.start, r.end.min(cap)),
+            None => (0, cap),
+        };
+        if start >= end {
+            return Ok(Box::pin(stream::empty::<Result<Bytes>>()));
+        }
+        let total = end - start;
+        let archive = Arc::clone(&self.archive);
+        let (tx, rx) = mpsc::channel::<Result<Bytes>>(STREAM_CHANNEL_CAPACITY);
+        // A blocking producer decompresses the entry through the shared
+        // archive handle and pushes fixed-size chunks over a bounded
+        // channel: the consumer's pull rate back-pressures decompression,
+        // and a dropped receiver stops the read early. The mutex is held
+        // while the producer waits on a full channel, so concurrent archive
+        // operations on the same handle wait too — the archive is never
+        // read faster than the transfer drains it.
+        tokio::task::spawn_blocking(move || {
+            let mut guard = archive.lock();
+            // `Err(None)` signals the consumer vanished; `Err(Some(_))` is
+            // a read failure to report through the stream.
+            let mut produce =
+                || -> std::result::Result<(), Option<FsError>> {
+                    let mut entry = guard.by_index(index).map_err(|e| {
+                        Some(zip_error(e, FsOperation::Read, &path))
+                    })?;
+                    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+                    let mut to_skip = start;
+                    let mut remaining = total;
+                    while remaining > 0 {
+                        let len = if to_skip > 0 {
+                            std::cmp::min(to_skip, STREAM_CHUNK_SIZE as u64)
+                                as usize
+                        } else {
+                            std::cmp::min(remaining, STREAM_CHUNK_SIZE as u64)
+                                as usize
+                        };
+                        let n = read_fill(&mut entry, &mut buf[..len])
+                            .map_err(|e| {
+                                Some(wrap(e, FsOperation::Read, path.clone()))
+                            })?;
+                        if n == 0 {
+                            // Real EOF before the requested region ends.
+                            return Ok(());
+                        }
+                        if to_skip > 0 {
+                            to_skip -= n as u64;
+                        } else {
+                            remaining -= n as u64;
+                            let chunk = Bytes::copy_from_slice(&buf[..n]);
+                            // Fails once the receiver is dropped: stop.
+                            block_on(tx.send(Ok(chunk))).map_err(|_| None)?;
+                        }
+                    }
+                    Ok(())
+                };
+            if let Err(Some(err)) = produce() {
+                // Ignore a send error: the receiver is already gone.
+                let _ = block_on(tx.send(Err(err)));
+            }
+            // Dropping `tx` here ends the receiver's stream.
+        });
+        Ok(Box::pin(ReceiverStream { rx }))
     }
 }
 
@@ -989,6 +1122,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    /// Item type of the content streams produced by `read_stream_node`.
+    type Chunk = crate::error::Result<Bytes>;
 
     /// The timestamp every sample entry carries.
     fn sample_time() -> DateTime<Utc> {
@@ -1182,6 +1318,105 @@ mod tests {
             out.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(out, b"hello zip");
+    }
+
+    /// Deterministic, short-period content so a large entry deflates to a
+    /// tiny archive while still being verifiable byte by byte.
+    fn pattern_bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Build an archive with a single deflated `big.bin` entry of
+    /// `entry_len` decompressed bytes.
+    fn big_zip(dir: &Path, entry_len: usize) -> PathBuf {
+        let path = dir.join("big.zip");
+        let file = fs_err::File::create(&path).unwrap();
+        let mut zw = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated);
+        zw.start_file("big.bin", opts).unwrap();
+        zw.write_all(&pattern_bytes(entry_len)).unwrap();
+        zw.finish().unwrap();
+        path
+    }
+
+    /// Streaming a 10 MiB deflated entry must deliver bounded chunks with
+    /// the correct content, never a single 10 MiB `Bytes`.
+    #[tokio::test]
+    async fn read_stream_yields_bounded_chunks() {
+        use futures::StreamExt;
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        const MAX_CHUNK: usize = 64 * 1024;
+        let dir = tempdir().unwrap();
+        let fs = ZipFs::open(big_zip(dir.path(), TEN_MIB)).unwrap();
+        let id = file_id(&fs, "/big.bin").await;
+        let mut s = fs.read_stream_node(id, None).await.unwrap();
+        let mut total = 0usize;
+        let mut chunks = 0usize;
+        while let Some(chunk) = s.next().await {
+            let chunk = chunk.unwrap();
+            assert!(
+                chunk.len() <= MAX_CHUNK,
+                "chunk of {} bytes exceeds the streaming bound",
+                chunk.len()
+            );
+            // The pattern is period-length independent, so each byte must
+            // match its absolute offset into the entry.
+            for (off, byte) in chunk.iter().enumerate() {
+                assert_eq!(*byte, ((total + off) % 251) as u8);
+            }
+            total += chunk.len();
+            chunks += 1;
+        }
+        assert_eq!(total, TEN_MIB);
+        assert!(
+            chunks > 1,
+            "a 10 MiB entry must not arrive as a single chunk"
+        );
+    }
+
+    /// `read_stream_node` honors its range argument with the same clamping
+    /// and validation rules as `read_node`.
+    #[tokio::test]
+    async fn read_stream_honors_range() {
+        use futures::StreamExt;
+
+        async fn collect(
+            mut s: impl futures::Stream<Item = Chunk> + Unpin,
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            while let Some(chunk) = s.next().await {
+                out.extend_from_slice(&chunk.unwrap());
+            }
+            out
+        }
+
+        const ENTRY: usize = 1024 * 1024;
+        let dir = tempdir().unwrap();
+        let fs = ZipFs::open(big_zip(dir.path(), ENTRY)).unwrap();
+        let id = file_id(&fs, "/big.bin").await;
+
+        let s = fs.read_stream_node(id, Some(1_000..2_048)).await.unwrap();
+        assert_eq!(collect(s).await, pattern_bytes(2_048)[1_000..]);
+
+        // An end past the entry size is clamped to the entry size.
+        let s = fs
+            .read_stream_node(id, Some((ENTRY - 8) as u64..4 * ENTRY as u64))
+            .await
+            .unwrap();
+        let full = pattern_bytes(ENTRY);
+        assert_eq!(collect(s).await, full[ENTRY - 8..]);
+
+        // A start at or past the entry size yields an empty stream.
+        let s = fs
+            .read_stream_node(id, Some(ENTRY as u64..ENTRY as u64 + 10))
+            .await
+            .unwrap();
+        assert!(collect(s).await.is_empty());
+
+        // Inverted ranges are rejected.
+        let result = fs.read_stream_node(id, Some(5..5)).await;
+        assert!(matches!(result, Err(FsError::InvalidArgument { .. })));
     }
 
     #[tokio::test]

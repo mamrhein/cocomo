@@ -32,7 +32,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use futures::{StreamExt, future::BoxFuture};
+use bytes::Bytes;
+use futures::{Stream, StreamExt, future::BoxFuture, stream};
 
 use crate::{
     CopyOptions, DirComparison, DirEntryStatus, FsError, FsOperation,
@@ -605,6 +606,43 @@ where
     }
 }
 
+/// Wrap a content stream so that it fails as soon as more than `max_size`
+/// bytes would pass through.
+///
+/// `path` names the source of the content: stream failures are re-wrapped
+/// with it (the chunk never reached the destination, so the error must name
+/// the source), and the size-limit error is reported against it too. This
+/// is the shared backstop for size-capped transfers; providers additionally
+/// enforce their own limits at the source where possible.
+pub(crate) fn size_limited_stream<S>(
+    stream: S,
+    max_size: u64,
+    path: PathBuf,
+) -> stream::Map<S, impl FnMut(S::Item) -> Result<Bytes, FsError> + Send>
+where
+    S: Stream<Item = Result<Bytes, FsError>> + Send,
+{
+    let mut transferred: u64 = 0;
+    stream.map(move |item| {
+        let chunk = item.map_err(|e| FsError::Io {
+            operation: FsOperation::Read,
+            path: path.clone(),
+            message: format!("stream error: {e}"),
+        })?;
+        transferred += chunk.len() as u64;
+        if transferred > max_size {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Copy,
+                path: path.clone(),
+                message: format!(
+                    "transfer exceeds the maximum size of {max_size} bytes"
+                ),
+            });
+        }
+        Ok(chunk)
+    })
+}
+
 /// Stream a source file's content into an already created destination
 /// file, across (or within) provider instances.
 ///
@@ -627,34 +665,14 @@ where
     S: crate::fs::WritableFileSystem<Nid = u64>,
     D: crate::fs::WritableFileSystem<Nid = u64>,
 {
-    let stream = src_fs.read_stream_node(src_file_id, None).await?;
-
-    // Count the bytes as they pass through and cut the transfer off once
-    // it grows past the maximum: the limit error is emitted as a stream
-    // item, so the destination's write loop stops before completing an
-    // over-limit file.
-    let mut transferred: u64 = 0;
-    let src_path = src_path.to_path_buf();
-    let bounded = stream.map(move |item| {
-        // Keep the source context on stream failures: the chunk never
-        // reached the destination, so the error names the source path.
-        let chunk = item.map_err(|e| FsError::Io {
-            operation: FsOperation::Read,
-            path: src_path.clone(),
-            message: format!("stream error: {e}"),
-        })?;
-        transferred += chunk.len() as u64;
-        if transferred > max_size {
-            return Err(FsError::InvalidArgument {
-                operation: FsOperation::Copy,
-                path: src_path.clone(),
-                message: format!(
-                    "transfer exceeds the maximum size of {max_size} bytes"
-                ),
-            });
-        }
-        Ok(chunk)
-    });
+    // Ask the provider for one byte past the limit: a source that honors
+    // ranges then stops on its own instead of streaming an unbounded file,
+    // and the wrapper still reports the exact "exceeds maximum size" error
+    // for the byte that crosses the boundary. `u64::MAX` means unbounded.
+    let range = (max_size != u64::MAX).then(|| 0..max_size + 1);
+    let stream = src_fs.read_stream_node(src_file_id, range).await?;
+    let bounded =
+        size_limited_stream(stream, max_size, src_path.to_path_buf());
 
     dst_fs
         .write_stream_node(dst_file_id, Box::pin(bounded))
@@ -3252,6 +3270,54 @@ mod tests {
                 .errors
                 .iter()
                 .any(|e| e.to_string().contains("maximum size")),
+            "expected a size-limit error: {:?}",
+            result.errors
+        );
+        assert!(
+            dst.read_path(Path::new("/dst/big.bin"), None)
+                .await
+                .is_err(),
+            "a failed transfer must not leave the oversized file behind"
+        );
+    }
+
+    /// A 10 MiB source with a 1 KiB limit is cut off with a size-limit
+    /// error: the guard fires early (via the bounded source read and the
+    /// counting wrapper) instead of streaming the whole entry.
+    #[tokio::test]
+    async fn execute_separate_pair_copy_large_source_cut_at_max_size() {
+        let content = vec![0x5au8; 10 * 1024 * 1024];
+        let src = MockFs::new("src")
+            .with_dir("/src")
+            .with_file("/src/big.bin", &content);
+        let dst = MockFs::new("dst").with_dir("/dst");
+
+        let options = CopyOptions {
+            max_transfer_size: 1024,
+            ..CopyOptions::default()
+        };
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "big.bin".to_string(),
+            false,
+            "big.bin".to_string(),
+        )];
+
+        let result = execute_transfers(
+            &items,
+            Path::new("/src"),
+            Path::new("/dst"),
+            FsPair::Separate(&src, &dst),
+            &options,
+        )
+        .await;
+
+        assert_eq!(result.failed, 1);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.to_string().contains("maximum size of 1024 bytes")),
             "expected a size-limit error: {:?}",
             result.errors
         );

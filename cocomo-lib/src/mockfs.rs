@@ -745,7 +745,7 @@ impl MockFs {
     pub(crate) async fn read_stream(
         &self,
         path: &Path,
-        _range: Option<Range<u64>>,
+        range: Option<Range<u64>>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
         if let Some(err) = self.error_at(path) {
             return Err(err);
@@ -758,7 +758,30 @@ impl MockFs {
         let Some(buf) = self.content(path) else {
             return Err(FsError::not_found(path.to_path_buf()));
         };
-        let mut data = buf;
+        let mut data = if let Some(r) = range {
+            // Slice exactly as `read` does: reject inverted ranges, clamp the
+            // end to the content length, yield nothing past EOF.
+            if r.start >= r.end {
+                return Err(FsError::InvalidArgument {
+                    operation: FsOperation::Read,
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "invalid range: start ({}) must be less than end ({})",
+                        r.start, r.end
+                    ),
+                });
+            }
+            let start = usize::try_from(r.start).unwrap_or(usize::MAX);
+            let end =
+                usize::try_from(r.end).unwrap_or(usize::MAX).min(buf.len());
+            if start >= end {
+                Bytes::new()
+            } else {
+                buf.slice(start..end)
+            }
+        } else {
+            buf
+        };
         // Chunk the content like a real provider so that streaming consumers
         // observe more than one item for larger files.
         let mut chunks = Vec::new();
@@ -1704,6 +1727,57 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(stream.next().await, Some(Err(FsError::Io { .. }))));
+    }
+
+    /// `read_stream` honors its range argument with the same clamping and
+    /// validation rules as `read`.
+    #[tokio::test]
+    async fn read_stream_honors_range() {
+        let content: Vec<u8> = (0..(CHUNK_SIZE * 2 + 500))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let fs = MockFs::new("mock").with_file("/data.bin", content.clone());
+
+        // A range spanning several chunks yields exactly those bytes.
+        let mut stream = fs
+            .read_stream(Path::new("/data.bin"), Some(10..10_000))
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, content[10..10_000]);
+
+        // An end past the content length is clamped to the content length.
+        let mut stream = fs
+            .read_stream(
+                Path::new("/data.bin"),
+                Some((content.len() - 3) as u64..100_000),
+            )
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, content[content.len() - 3..]);
+
+        // A start at or past the content length yields an empty stream.
+        let mut stream = fs
+            .read_stream(
+                Path::new("/data.bin"),
+                Some(content.len() as u64..content.len() as u64 + 10),
+            )
+            .await
+            .unwrap();
+        assert!(stream.next().await.is_none());
+
+        // An inverted range is rejected like `read` rejects it.
+        assert!(matches!(
+            fs.read_stream(Path::new("/data.bin"), Some(5..5)).await,
+            Err(FsError::InvalidArgument { .. })
+        ));
     }
 
     #[tokio::test]

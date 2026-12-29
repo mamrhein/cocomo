@@ -29,9 +29,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio_util::codec::Decoder;
 
 use crate::{
     atomic::{self, FilePermissions, TempTarget},
@@ -47,6 +46,11 @@ use crate::{
     profile::ProviderType,
     provider::ProviderKey,
 };
+
+/// Chunk size used when streaming file content to consumers: large enough to
+/// keep per-chunk overhead low, small enough that no single chunk may be
+/// allocated from untrusted, attacker-controlled size declarations.
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
 /// A file handle backed by a local `tokio::fs::File`.
 pub struct LocalFile {
@@ -714,27 +718,110 @@ impl LocalFs {
     pub(crate) async fn read_stream(
         &self,
         path: &Path,
-        _range: Option<Range<u64>>,
+        range: Option<Range<u64>>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
-        let file = fs_err::tokio::File::open(path).await.map_err(|e| {
+        // Mirror `read`: validate the range before touching the file, clamp
+        // the end to the actual file size, and yield nothing for starts
+        // past EOF.
+        if let Some(r) = &range
+            && r.start >= r.end
+        {
+            return Err(crate::error::FsError::InvalidArgument {
+                operation: crate::error::FsOperation::Read,
+                path: path.to_path_buf(),
+                message: format!(
+                    "invalid range: start ({}) must be less than end ({})",
+                    r.start, r.end
+                ),
+            });
+        }
+        let mut file = fs_err::tokio::File::open(path).await.map_err(|e| {
             wrap(e, crate::error::FsOperation::Read, path.to_path_buf())
         })?;
-        let stream = tokio_util::codec::BytesCodec::new()
-            .framed(file)
-            .into_stream();
+        let (start, len) = match range {
+            Some(r) => {
+                let meta = file.metadata().await.map_err(|e| {
+                    wrap(
+                        e,
+                        crate::error::FsOperation::Read,
+                        path.to_path_buf(),
+                    )
+                })?;
+                let file_size = meta.len();
+                if r.start >= file_size {
+                    return Ok(Box::pin(futures::stream::empty()));
+                }
+                let end = std::cmp::min(r.end, file_size);
+                (r.start, end - r.start)
+            }
+            None => (0, u64::MAX),
+        };
+        if start > 0 {
+            tokio::io::AsyncSeekExt::seek(
+                &mut file,
+                io::SeekFrom::Start(start),
+            )
+            .await
+            .map_err(|e| {
+                wrap(e, crate::error::FsOperation::Read, path.to_path_buf())
+            })?;
+        }
         // Owned path for the closure (avoids lifetime issues).
         let path_owned = path.to_path_buf();
-        // Convert codec errors to our FsError and BytesMut -> Bytes.
-        let adapted = stream.map(move |item| {
-            item.map(|bm| bm.freeze()).map_err(|e| {
-                wrap(
-                    io::Error::other(format!("stream read error: {e}")),
-                    crate::error::FsOperation::Read,
-                    path_owned.clone(),
-                )
-            })
-        });
-        Ok(Box::pin(adapted))
+        // Read the (possibly bounded) region in fixed-size chunks: the
+        // remaining length caps the stream even if the file grows while
+        // streaming, and nothing beyond it is ever read.
+        let stream = futures::stream::unfold(
+            (file, len),
+            move |(mut file, mut remaining)| {
+                let path = path_owned.clone();
+                async move {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    let want =
+                        std::cmp::min(remaining as usize, STREAM_CHUNK_SIZE);
+                    let mut buf = vec![0u8; want];
+                    let mut filled = 0usize;
+                    loop {
+                        match tokio::io::AsyncReadExt::read(
+                            &mut file,
+                            &mut buf[filled..],
+                        )
+                        .await
+                        {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                filled += n;
+                                if filled == want {
+                                    break;
+                                }
+                            }
+                            Err(e)
+                                if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e) => {
+                                return Some((
+                                    Err(wrap(
+                                        e,
+                                        crate::error::FsOperation::Read,
+                                        path,
+                                    )),
+                                    (file, 0),
+                                ));
+                            }
+                        }
+                    }
+                    if filled == 0 {
+                        // Premature EOF: end the stream.
+                        return None;
+                    }
+                    buf.truncate(filled);
+                    remaining -= filled as u64;
+                    Some((Ok(Bytes::from(buf)), (file, remaining)))
+                }
+            },
+        );
+        Ok(Box::pin(stream))
     }
 
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
@@ -2270,6 +2357,62 @@ mod tests {
         // Start is beyond file size.
         let content = fs.read(&path, Some(100..200)).await.unwrap();
         assert!(content.is_empty());
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    /// `read_stream` honors its range argument with the same clamping and
+    /// validation rules as `read`.
+    #[tokio::test]
+    async fn read_stream_honors_range() {
+        let base = temp_dir().join("read_stream_range");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+
+        let fs = LocalFs::new("test");
+        let path = base.join("data.bin");
+        let content: Vec<u8> =
+            (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        fs.write(&path, Bytes::from(content.clone())).await.unwrap();
+
+        // A middle range yields exactly the addressed bytes.
+        let mut stream =
+            fs.read_stream(&path, Some(500..1_500)).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, content[500..1_500]);
+
+        // An end past the file size is clamped to the file size.
+        let mut stream =
+            fs.read_stream(&path, Some(19_000..60_000)).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, content[19_000..]);
+
+        // A start at or past the file size yields an empty stream.
+        let mut stream =
+            fs.read_stream(&path, Some(20_000..30_000)).await.unwrap();
+        assert!(stream.next().await.is_none());
+
+        // An inverted range is rejected like `read` rejects it.
+        #[expect(clippy::reversed_empty_ranges, reason = "testing rejection")]
+        let result = fs.read_stream(&path, Some(10..5)).await;
+        assert!(matches!(
+            result,
+            Err(crate::error::FsError::InvalidArgument { .. })
+        ));
+
+        // No range streams the whole file.
+        let mut stream = fs.read_stream(&path, None).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(got, content);
 
         fs_err::remove_dir_all(&base).ok();
     }
