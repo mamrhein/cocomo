@@ -24,7 +24,7 @@ use std::{
 };
 
 use cocomo_lib::{
-    CopyOptions, FilePermissions, WritableFileSystem,
+    CopyOptions, FilePermissions, ScanWarning, WritableFileSystem,
     compare::{
         CompareConfig, compare_directories_node, compare_directories_pair_node,
     },
@@ -54,6 +54,23 @@ use crate::{
 // ---------------------------------------------------------------------------
 // Command dispatch
 // ---------------------------------------------------------------------------
+
+/// Print one non-fatal scan warning to stderr, sanitizing untrusted names so
+/// a crafted archive entry cannot drive the terminal.
+fn print_scan_warning(warning: &ScanWarning) {
+    eprintln!(
+        "warning: provider `{}` skipped rejected entry `{}`",
+        sanitize_name(&warning.provider),
+        sanitize_name(&warning.entry)
+    );
+}
+
+/// Print non-fatal scan warnings to stderr.
+fn print_scan_warnings(warnings: &[ScanWarning]) {
+    for warning in warnings {
+        print_scan_warning(warning);
+    }
+}
 
 pub(crate) async fn run_dir<R: EndpointResolver>(
     cmd: &DirCommand,
@@ -96,6 +113,8 @@ pub(crate) async fn dir_compare<R: EndpointResolver>(
             .await?
         }
     };
+
+    print_scan_warnings(&comparison.warnings);
 
     // Flatten, filter, and count visible entries in one pass so that both
     // the output and the summary reflect the same set of entries. Text
@@ -309,6 +328,10 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
 
     let mut result = run_sync(&pair, &left, &right, &rules).await?;
 
+    // Warnings are printed once from the initial plan; the post-confirmation
+    // rescan below reuses the same providers and prints only new warnings.
+    print_scan_warnings(&result.warnings);
+
     // Surface non-fatal scan errors before reporting the plan, which may
     // be incomplete.
     if !result.errors.is_empty() {
@@ -368,8 +391,14 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
         }
         // The plan above was only computed; execute it now that the user
         // agreed. Re-scan so the transfer reflects the current trees.
+        let planned_warnings = result.warnings.clone();
         rules.dry_run = false;
         result = run_sync(&pair, &left, &right, &rules).await?;
+        for warning in &result.warnings {
+            if !planned_warnings.contains(warning) {
+                print_scan_warning(warning);
+            }
+        }
         if !result.errors.is_empty() {
             for err in &result.errors {
                 eprintln!("error: {err}");

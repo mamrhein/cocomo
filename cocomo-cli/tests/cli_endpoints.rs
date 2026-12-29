@@ -446,6 +446,120 @@ mod zip_endpoints {
     }
 
     #[test]
+    fn dir_compare_surfaces_rejected_zip_entries_as_sanitized_warnings() {
+        let dir = TempDir::with_prefix("cocomo_ep_zip_warn").unwrap();
+        let archive = write_zip(
+            dir.path(),
+            "evil.zip",
+            &[
+                ("../evil.txt", b"escape".as_slice()),
+                ("../bad\n\u{1b}[31m.txt", b"escape2".as_slice()),
+                ("good.txt", b"ok".as_slice()),
+            ],
+        );
+        let url = format!("zip://{}", archive.display());
+        let output = cmd()
+            .args(["dir", "compare", &url, &url])
+            .assert()
+            .code(0)
+            .get_output()
+            .stderr
+            .clone();
+        let stderr = String::from_utf8(output).unwrap();
+
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.starts_with("warning:"))
+                .count(),
+            2,
+            "unexpected stderr: {stderr}"
+        );
+        assert!(stderr.contains("`../evil.txt`"));
+        assert!(stderr.contains("`../bad\\n\\e[31m.txt`"));
+        assert!(!stderr.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn dir_sync_dry_run_surfaces_zip_warnings_without_changing_exit_code() {
+        let dir = TempDir::with_prefix("cocomo_ep_zip_sync_warn").unwrap();
+        let archive = write_zip(
+            dir.path(),
+            "evil.zip",
+            &[
+                ("../evil.txt", b"escape".as_slice()),
+                ("good.txt", b"ok".as_slice()),
+            ],
+        );
+        let url = format!("zip://{}", archive.display());
+        cmd()
+            .args([
+                "dir",
+                "sync",
+                "--mirror-left",
+                "--dry-run",
+                &url,
+                &url,
+            ])
+            .assert()
+            .code(0)
+            .stdout(predicate::str::contains("already in sync"))
+            .stderr(
+                predicate::str::contains("warning:")
+                    .and(predicate::str::contains("`../evil.txt`")),
+            );
+    }
+
+    #[test]
+    fn dir_compare_reports_include_zip_warnings() {
+        let dir = TempDir::with_prefix("cocomo_ep_zip_report_warn").unwrap();
+        let archive = write_zip(
+            dir.path(),
+            "evil.zip",
+            &[
+                ("../evil.txt", b"escape".as_slice()),
+                ("good.txt", b"ok".as_slice()),
+            ],
+        );
+        let url = format!("zip://{}", archive.display());
+
+        let text_path = dir.path().join("report.txt");
+        cmd()
+            .args(["dir", "compare", "--report"])
+            .arg(&text_path)
+            .args([&url, &url])
+            .assert()
+            .code(0);
+        let text = fs::read_to_string(&text_path).unwrap();
+        assert!(text.contains("Warnings: 1"));
+        assert!(text.contains("`../evil.txt`"));
+
+        let json_path = dir.path().join("report.json");
+        cmd()
+            .args([
+                "dir",
+                "compare",
+                "--report-format",
+                "json",
+                "--report",
+            ])
+            .arg(&json_path)
+            .args([&url, &url])
+            .assert()
+            .code(0);
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap())
+                .unwrap();
+        assert_eq!(
+            json["warnings"],
+            serde_json::json!([{
+                "provider": format!("zip:{}", fs::canonicalize(&archive).unwrap().display()),
+                "entry": "../evil.txt",
+            }])
+        );
+    }
+
+    #[test]
     fn dir_compare_of_a_zip_archive_root_reads_the_archive_contents() {
         // Without an `!/` suffix the argument addresses the archive root,
         // which compares against the directory's contents rather than

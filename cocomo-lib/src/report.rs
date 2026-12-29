@@ -308,6 +308,19 @@ fn write_summary(buf: &mut String, comparison: &DirComparison) {
     if !comparison.errors.is_empty() {
         writeln!(buf, "Errors: {}", comparison.errors.len()).ok();
     }
+
+    if !comparison.warnings.is_empty() {
+        writeln!(buf, "Warnings: {}", comparison.warnings.len()).ok();
+        for warning in &comparison.warnings {
+            writeln!(
+                buf,
+                "  provider `{}` skipped rejected entry `{}`",
+                sanitize_name(&warning.provider),
+                sanitize_name(&warning.entry)
+            )
+            .ok();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +429,17 @@ fn generate_json_report(
         .map(|entry| entry_to_json(entry, config))
         .collect();
 
+    let json_warnings: Vec<serde_json::Value> = comparison
+        .warnings
+        .iter()
+        .map(|warning| {
+            serde_json::json!({
+                "provider": warning.provider,
+                "entry": warning.entry,
+            })
+        })
+        .collect();
+
     let output = serde_json::json!({
         "summary": {
             "total": comparison.total(),
@@ -424,6 +448,7 @@ fn generate_json_report(
             "orphans": comparison.orphan_count(),
         },
         "entries": json_entries,
+        "warnings": json_warnings,
     });
 
     serde_json::to_string_pretty(&output).unwrap_or_default()
@@ -617,10 +642,64 @@ mod tests {
         let report = generate_report(&comparison, ReportFormat::Json, &config);
         assert!(report.contains("\"total\": 2"));
         assert!(report.contains("\"same\": 0"));
+        assert!(report.contains("\"warnings\": []"));
         // Note: DirComparison.counts is empty by default in this test,
         // so same_count/different_count use .counts which is empty.
         // The summary values come from DirComparison methods that read
         // .counts.
+    }
+
+    #[test]
+    fn text_report_renders_a_sanitized_warnings_section() {
+        let mut comparison = make_comparison(vec![]);
+        comparison.warnings = vec![crate::ScanWarning {
+            provider: "zip:/tmp/archive.zip".to_string(),
+            entry: "../evil\n\u{1b}[31m.txt".to_string(),
+        }];
+
+        let report = generate_report(
+            &comparison,
+            ReportFormat::Text,
+            &ReportConfig::all(),
+        );
+        assert!(report.contains("Warnings: 1"));
+        assert!(report.contains(
+            "provider `zip:/tmp/archive.zip` skipped rejected entry \
+             `../evil\\n\\e[31m.txt`"
+        ));
+        assert!(!report.contains('\u{1b}'));
+
+        let csv = generate_report(
+            &comparison,
+            ReportFormat::Csv,
+            &ReportConfig::all(),
+        );
+        assert!(!csv.contains("Warnings"));
+        assert!(!csv.contains("evil"));
+    }
+
+    #[test]
+    fn json_report_contains_top_level_warnings_array() {
+        let mut comparison = make_comparison(vec![]);
+        comparison.warnings = vec![crate::ScanWarning {
+            provider: "zip:/tmp/archive.zip".to_string(),
+            entry: "../evil.txt".to_string(),
+        }];
+
+        let report = generate_report(
+            &comparison,
+            ReportFormat::Json,
+            &ReportConfig::all(),
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&report).unwrap();
+        assert_eq!(
+            parsed["warnings"],
+            serde_json::json!([{
+                "provider": "zip:/tmp/archive.zip",
+                "entry": "../evil.txt",
+            }])
+        );
     }
 
     #[test]
