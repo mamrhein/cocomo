@@ -24,11 +24,13 @@ use std::{
 use cocomo_lib::{
     CancellationToken, CompareConfig, ContentCache, CopyOptions,
     DirComparison, DirEntry, DirEntryStatus, Endpoint, FsPair, NodeFileSystem,
-    SessionConfig, SessionSettings, SessionType, TransferAction, TransferItem,
-    compare_content_pair_node, compare_defaults, compare_directories_node,
+    ScanWarning, SessionConfig, SessionSettings, SessionType,
+    TransferAction, TransferItem, compare_content_pair_node,
+    compare_defaults, compare_directories_node,
     compare_directories_pair_node, copy_defaults, execute_transfers,
     filter::{FilterSet, compile_name_filters},
     resolve_copy_options, resolve_final_target, resolve_follow_links,
+    sanitize_name,
 };
 use gpui::{App, Context, FocusHandle, SharedString};
 use serde::{Deserialize, Serialize};
@@ -1239,6 +1241,16 @@ pub struct AppState {
     history_pos: usize,
 }
 
+/// Format one scan warning for logs and status notices, escaping control
+/// characters in the provider label and rejected entry name.
+fn format_scan_warning(warning: &ScanWarning) -> String {
+    format!(
+        "provider `{}` skipped rejected entry `{}`",
+        sanitize_name(&warning.provider),
+        sanitize_name(&warning.entry),
+    )
+}
+
 /// The history entry recorded for a freshly opened session root pair.
 fn initial_history(left: &Endpoint, right: &Endpoint) -> Vec<HistoryEntry> {
     vec![HistoryEntry {
@@ -1717,10 +1729,14 @@ impl AppState {
                         match result {
                             Ok(comparison) => {
                                 let count = comparison.entries.len();
+                                let warnings = comparison.warnings.clone();
                                 state.comparison = Some(comparison);
                                 state.recompute_display_order();
                                 state.selected_index = 0;
                                 state.start_merge_scan(cx);
+                                state.surface_comparison_warnings(
+                                    &warnings, cx,
+                                );
                                 log::push(
                                     LogLevel::Info,
                                     format!(
@@ -1890,6 +1906,35 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Surface non-fatal provider warnings from a comparison.
+    ///
+    /// Each warning is logged at [`LogLevel::Warning`] and the status bar
+    /// shows a summary notice; the error field stays untouched so warnings
+    /// never read as a failed comparison.
+    fn surface_comparison_warnings(
+        &mut self,
+        warnings: &[ScanWarning],
+        cx: &mut Context<Self>,
+    ) {
+        if warnings.is_empty() {
+            return;
+        }
+        for warning in warnings {
+            log::push(
+                LogLevel::Warning,
+                format!("Comparison warning: {}", format_scan_warning(warning)),
+                cx,
+            );
+        }
+        let first = format_scan_warning(&warnings[0]);
+        let notice = if warnings.len() == 1 {
+            format!("Warning: {first}")
+        } else {
+            format!("{} comparison warnings: {first}", warnings.len())
+        };
+        self.notice = Some(notice.into());
     }
 
     /// Refine the displayed comparison with content hashes in the background.
@@ -4913,6 +4958,61 @@ mod tests {
             assert!(!state.is_row_selected(0));
             assert!(!state.is_row_selected(2));
         });
+    }
+
+    #[gpui::test]
+    fn comparison_warnings_log_and_notice_without_error(
+        cx: &mut TestAppContext,
+    ) {
+        init_log_globals(cx);
+        let state = cx.new(|cx| {
+            AppState::new(
+                Endpoint::local("/left"),
+                Endpoint::local("/right"),
+                "test".into(),
+                cx,
+            )
+        });
+        let warnings = vec![
+            ScanWarning {
+                provider: "zip `a.zip`".to_string(),
+                entry: "../evil\u{1b}[31m.txt".to_string(),
+            },
+            ScanWarning {
+                provider: "zip `a.zip`".to_string(),
+                entry: "C:\\evil.txt".to_string(),
+            },
+        ];
+        state.update(cx, |state, cx| {
+            state.surface_comparison_warnings(&warnings, cx);
+            assert!(state.error().is_none());
+            let notice = state.notice().expect("warning notice");
+            assert!(notice.starts_with("2 comparison warnings: "));
+            assert!(notice.contains("zip `a.zip`"));
+            assert!(notice.contains("../evil\\e[31m.txt"));
+            assert!(!notice.contains('\u{1b}'));
+        });
+        let logged: Vec<(LogLevel, String)> = cx
+            .update(|cx| {
+                cx.global::<crate::log::LogBuffer>()
+                    .entries()
+                    .map(|entry| (entry.level, entry.message.to_string()))
+                    .collect()
+            });
+        assert_eq!(
+            logged
+                .iter()
+                .filter(|(level, _)| *level == LogLevel::Warning)
+                .count(),
+            2
+        );
+        assert!(
+            logged.iter().any(|(level, message)| {
+                *level == LogLevel::Warning
+                    && message.contains("../evil\\e[31m.txt")
+            }),
+            "warning not logged safely: {logged:?}"
+        );
     }
 
     #[gpui::test]

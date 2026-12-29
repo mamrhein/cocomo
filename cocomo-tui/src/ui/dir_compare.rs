@@ -166,6 +166,7 @@ pub(super) fn DirCompareView(
     });
     let comparison_is_none = dir.comparison.is_none();
     let operation_notice = dir.operation_notice.clone();
+    let warning_notice = dir.warning_notice();
     let busy_label = app.busy_label();
 
     drop(app);
@@ -183,9 +184,22 @@ pub(super) fn DirCompareView(
     // a fresh comparison drops it; a sync's skipped entries are absent
     // from the table, so the bar is the only place explaining why they
     // were not synced.
+    let mut leading_notices: Vec<String> = Vec::new();
     if let Some(notice) = operation_notice {
-        let mut spans =
-            vec![Span::styled(notice, theme.sync_status), Span::raw("  |  ")];
+        leading_notices.push(notice);
+    }
+    if let Some(notice) = warning_notice {
+        leading_notices.push(notice);
+    }
+    if !leading_notices.is_empty() {
+        let mut spans = Vec::new();
+        for (index, notice) in leading_notices.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw("  |  "));
+            }
+            spans.push(Span::styled(notice, theme.sync_status));
+        }
+        spans.push(Span::raw("  |  "));
         spans.append(&mut status_bar_line.spans);
         status_bar_line = Line::from(spans);
     }
