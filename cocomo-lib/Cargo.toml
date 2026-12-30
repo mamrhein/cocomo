@@ -52,10 +52,12 @@ webpki-roots = "0.22"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-temp-env = "0.3"
+# `Ed25519` host keys for the in-process SFTP test server.
+rand = "0.10"
+temp-env = { version = "0.3", features = ["async_closure"] }
 tempfile.workspace = true
-# `net` and `time` are needed by the in-process FTP test server.
-tokio = { version = "1", features = ["net", "time"] }
+# `net`, `io-util` and `time` are needed by the in-process test servers.
+tokio = { version = "1", features = ["io-util", "net", "time"] }
 
 [target."cfg(unix)".dependencies]
 xattr = "1.7.0"

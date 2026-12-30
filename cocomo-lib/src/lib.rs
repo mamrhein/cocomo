@@ -85,6 +85,8 @@ pub mod node;
 pub mod patch;
 pub mod profile;
 pub mod provider;
+#[cfg(test)]
+mod read_contract;
 mod remote_path;
 pub mod report;
 pub mod resolver;
@@ -95,6 +97,8 @@ pub mod sftp;
 pub mod snapshot;
 mod stream;
 pub mod sync;
+#[cfg(test)]
+mod test_support;
 pub mod text;
 pub mod transfer;
 pub mod url;

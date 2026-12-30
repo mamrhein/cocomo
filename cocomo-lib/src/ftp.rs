@@ -915,38 +915,83 @@ impl FtpFs {
                     ),
                 });
             }
-            // For ranged reads, use restart_from + get.
             let ftp_path = self.to_ftp_path(path)?;
             let mut conn = self.connect().await?;
             let stream = Self::stream(&mut conn)?;
             let _ = stream.transfer_type(FileType::Binary).await;
+
+            // Clamp the range to the actual file size before allocating, so
+            // a huge or half-open end (e.g. `0..u64::MAX`) cannot force an
+            // out-of-bounds allocation and a start past EOF transfers no
+            // data at all (mirrors `LocalFs::read`). Servers without `SIZE`
+            // support yield `None`, which keeps the end unclamped.
+            let size = stream
+                .size(&ftp_path)
+                .await
+                .map_err(|e| {
+                    ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+                })?
+                .map_or(u64::MAX, |n| n as u64);
+            let len = if r.start >= size {
+                0
+            } else {
+                std::cmp::min(r.end, size) - r.start
+            };
+            if len == 0 {
+                return Ok(Bytes::new());
+            }
+
+            // For ranged reads, use restart_from + get.
             stream.restart_from(r.start).await.map_err(|e| {
                 ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
             })?;
-            let mut data_stream =
-                stream.get(&ftp_path).await.map_err(|e| {
-                    ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
-                })?;
+            let data_stream = stream.get(&ftp_path).await.map_err(|e| {
+                ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+            })?;
 
-            let len = (r.end - r.start) as usize;
-            let mut buf = vec![0u8; len];
+            // `take` stops at the clamped length or EOF, so a file that
+            // shrank since the size probe yields the available bytes
+            // instead of failing, and nothing is allocated for bytes past
+            // the end of file.
             use tokio::io::AsyncReadExt;
-            match data_stream.read_exact(&mut buf).await {
-                Ok(_) => Bytes::from(buf),
-                Err(e) => {
-                    // If we read fewer bytes than expected (EOF), return what
-                    // we got.
-                    if e.kind() == io::ErrorKind::UnexpectedEof {
-                        Bytes::from(buf)
-                    } else {
-                        return Err(io_error_to_fs(
+            let mut buf = Vec::new();
+            let got = data_stream
+                .take(len)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| {
+                    io_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+                })?;
+            // The transfer length is bounded by the file size on
+            // 64-bit targets; only a server without `SIZE` support
+            // combined with a huge end can exceed `usize`.
+            let wanted = usize::try_from(len).unwrap_or(usize::MAX);
+            if got < wanted {
+                // The data ended at EOF before the range was exhausted:
+                // consume the transfer-complete reply so the pooled
+                // connection stays in sync for the next command.
+                stream
+                    .read_response_in(&[
+                        CLOSING_DATA_CONNECTION,
+                        REQUESTED_FILE_ACTION_OK,
+                    ])
+                    .await
+                    .map_err(|e| {
+                        ftp_error_to_fs(
                             e,
                             FsOperation::Read,
                             path.to_path_buf(),
-                        ));
-                    }
-                }
+                        )
+                    })?;
+            } else {
+                // The transfer stopped at the range bound while the
+                // server may still be sending the rest of the file:
+                // in-flight data and its late reply would desync the
+                // pooled connection, so discard it and let the next
+                // operation reconnect.
+                *conn = None;
             }
+            Bytes::from(buf)
         } else {
             // Full read: load entire file.
             let data = self.load_file_data(path).await?;
@@ -1949,21 +1994,11 @@ mod tests {
 
     // -- Streaming against a scripted in-process FTP server -----------------
 
-    use std::{sync::atomic::AtomicBool, time::Duration};
+    use std::sync::atomic::AtomicBool;
 
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-        net::{TcpListener, TcpStream, tcp::OwnedWriteHalf},
-        sync::Notify,
-    };
+    use tokio::{io::AsyncWriteExt, net::tcp::OwnedWriteHalf, sync::Notify};
 
-    /// Generous timeout for every await that must complete during a test.
-    const FTP_TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-    /// Deterministic file content: byte `i` is `(i % 251) as u8`.
-    fn data_file(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i % 251) as u8).collect()
-    }
+    use crate::test_support::{FTP_TEST_TIMEOUT, TestFtpServer, data_file};
 
     async fn wait_for(flag: &AtomicBool) {
         tokio::time::timeout(FTP_TEST_TIMEOUT, async {
@@ -1973,189 +2008,6 @@ mod tests {
         })
         .await
         .expect("timed out waiting for test FTP server flag");
-    }
-
-    /// The data connection of a `RETR`. The write half produces the
-    /// transfer payload; the read half stays unused on the side.
-    type DataConn = tokio::net::tcp::OwnedWriteHalf;
-
-    type TransferBody = Arc<
-        dyn Fn(u64, DataConn) -> Pin<Box<dyn Future<Output = ()> + Send>>
-            + Send
-            + Sync,
-    >;
-
-    /// A minimal scripted FTP server for streaming tests.
-    ///
-    /// Handles the command subset [`FtpFs`] sends before and during a
-    /// download (`USER`/`PASS`, `SYST`, `TYPE`, `PWD`/`CWD`, `PASV`, `REST`,
-    /// `RETR`) in passive mode. The `RETR` payload is produced by a
-    /// caller-supplied closure so a test can stall mid-transfer or observe
-    /// the client hanging up early. Records the offset of the last `REST`
-    /// seen, so tests can assert the range start reaches the server.
-    struct TestFtpServer {
-        port: u16,
-    }
-
-    impl TestFtpServer {
-        async fn start<F, Fut>(body: F) -> Self
-        where
-            F: Fn(u64, OwnedWriteHalf) -> Fut + Send + Sync + 'static,
-            Fut: Future<Output = ()> + Send + 'static,
-        {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("failed to bind test FTP server");
-            let port = listener.local_addr().expect("local addr").port();
-            let body: TransferBody =
-                Arc::new(move |offset, stream| Box::pin(body(offset, stream)));
-            tokio::spawn(Self::serve(listener, body));
-            Self { port }
-        }
-
-        fn config(&self) -> FtpConfig {
-            FtpConfig {
-                host: "127.0.0.1".into(),
-                port: self.port,
-                username: "user".into(),
-                password: "pass".into(),
-                tls: false,
-                root_path: None,
-            }
-        }
-
-        async fn serve(listener: TcpListener, body: TransferBody) {
-            loop {
-                let (control, _) = listener
-                    .accept()
-                    .await
-                    .expect("failed to accept control connection");
-                let body = Arc::clone(&body);
-                tokio::spawn(Self::serve_connection(control, body));
-            }
-        }
-
-        async fn serve_connection(control: TcpStream, body: TransferBody) {
-            let (reader, mut writer) = control.into_split();
-            let _ = writer.write_all(b"220 test server\r\n").await;
-            let mut reader = BufReader::new(reader);
-            let mut rest_offset: u64 = 0;
-            let mut pending_data: Option<OwnedWriteHalf> = None;
-            // One data listener per control connection, reported by every
-            // PASV and accepted once per transfer.
-            let data_listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("failed to bind test data port");
-            let addr =
-                data_listener.local_addr().expect("test data port addr");
-            let std::net::IpAddr::V4(data_ip) = addr.ip() else {
-                panic!("test data port must be IPv4");
-            };
-            let data_port = addr.port();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    return; // client hung up
-                }
-                let cmd = line.trim_end_matches("\r\n").to_string();
-                let (name, arg) = match cmd.split_once(' ') {
-                    Some((name, arg)) => (name, arg),
-                    None => (cmd.as_str(), ""),
-                };
-                let reply = match name.to_ascii_uppercase().as_str() {
-                    "USER" | "PASS" => Some("230 logged in\r\n"),
-                    "SYST" => Some("215 UNIX Type: L8\r\n"),
-                    "TYPE" => Some("200 Type set\r\n"),
-                    "PWD" => Some("257 \"/\"\r\n"),
-                    "CWD" => Some("250 Directory changed\r\n"),
-                    "NOOP" => Some("200 NOOP ok\r\n"),
-                    "QUIT" => Some("221 Bye\r\n"),
-                    "REST" => {
-                        rest_offset = arg.trim().parse::<u64>().unwrap_or(0);
-                        Some("350 Restarting position ok\r\n")
-                    }
-                    // Data-connection commands are handled below.
-                    _ => None,
-                };
-                if let Some(reply) = reply {
-                    if writer.write_all(reply.as_bytes()).await.is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                let stop = match name.to_ascii_uppercase().as_str() {
-                    "PASV" => {
-                        // RFC 959 h11: host and port in ASCII, port as
-                        // high byte, low byte.
-                        let reply = format!(
-                            "227 Entering Passive Mode \
-                             ({},{},{},{},{},{})\r\n",
-                            data_ip.octets()[0],
-                            data_ip.octets()[1],
-                            data_ip.octets()[2],
-                            data_ip.octets()[3],
-                            u8::try_from(data_port >> 8)
-                                .expect("high data port byte"),
-                            u8::try_from(data_port & 0xff)
-                                .expect("low data port byte"),
-                        );
-                        if writer.write_all(reply.as_bytes()).await.is_err() {
-                            return;
-                        }
-                        let accepted = tokio::time::timeout(
-                            FTP_TEST_TIMEOUT,
-                            data_listener.accept(),
-                        )
-                        .await
-                        .expect("timed out waiting for data connection");
-                        match accepted {
-                            Ok((data, _)) => {
-                                // Keep only the write half: dropping
-                                // the read half closes the whole data
-                                // socket, which is how the server
-                                // notices a client hangup.
-                                pending_data = Some(data.into_split().1);
-                                Ok(())
-                            }
-                            Err(e) => {
-                                writer
-                                    .write_all(
-                                        format!("425 {e}\r\n").as_bytes(),
-                                    )
-                                    .await
-                            }
-                        }
-                    }
-                    "RETR" => {
-                        let Some(stream) = pending_data.take() else {
-                            let _ = writer.write_all(b"425 no data\r\n").await;
-                            return;
-                        };
-                        if writer
-                            .write_all(b"125 Data connection opened\r\n")
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        let offset = rest_offset;
-                        rest_offset = 0;
-                        body(offset, stream).await;
-                        // Best-effort transfer-complete reply: a client
-                        // that hung up early cannot receive it.
-                        writer.write_all(b"226 Transfer complete\r\n").await
-                    }
-                    _ => {
-                        writer
-                            .write_all(b"502 Command not implemented\r\n")
-                            .await
-                    }
-                };
-                if stop.is_err() {
-                    return;
-                }
-            }
-        }
     }
 
     #[tokio::test]
@@ -2306,5 +2158,69 @@ mod tests {
         }
         assert_eq!(rest_offset.load(Ordering::Relaxed), 4096);
         assert_eq!(got, data[4096..8192]);
+    }
+
+    #[tokio::test]
+    async fn ftpfs_read_clamps_end_to_file_size() {
+        // Regression test for issue #189: `read` must clamp the range end
+        // to the file size (from `SIZE`) instead of allocating `end -
+        // start` bytes up front, which aborted the process for a huge
+        // range such as `0..u64::MAX`.
+        let data = data_file(1024);
+        let size = data.len();
+        let body = {
+            let full = data.clone();
+            move |offset: u64, mut stream: OwnedWriteHalf| {
+                let full = full.clone();
+                async move {
+                    // Send the whole file regardless of the requested
+                    // range: the client must clamp on its own.
+                    let _ = stream.write_all(&full[offset as usize..]).await;
+                }
+            }
+        };
+        let server = TestFtpServer::start_with_size(body, size).await;
+        let fs = FtpFs::new("test", server.config());
+        let path = Path::new("/blob.bin");
+
+        let got = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.read(path, Some(100..u64::MAX)),
+        )
+        .await
+        .expect("read blocked")
+        .expect("read ok");
+        assert_eq!(got.as_ref(), &data[100..]);
+    }
+
+    #[tokio::test]
+    async fn ftpfs_read_start_past_file_size_transfers_nothing() {
+        // A range that starts at or past EOF must return empty bytes
+        // without issuing a `RETR` at all (mirrors `LocalFs::read`).
+        let data = data_file(16);
+        let size = data.len();
+        let body = {
+            let full = data.clone();
+            move |offset: u64, mut stream: OwnedWriteHalf| {
+                let full = full.clone();
+                async move {
+                    let _ = stream.write_all(&full[offset as usize..]).await;
+                }
+            }
+        };
+        let server = TestFtpServer::start_with_size(body, size).await;
+        let fs = FtpFs::new("test", server.config());
+        let path = Path::new("/blob.bin");
+        assert_eq!(server.retr_count.load(Ordering::Relaxed), 0);
+
+        let got = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.read(path, Some(16..32)),
+        )
+        .await
+        .expect("read blocked")
+        .expect("read ok");
+        assert!(got.is_empty());
+        assert_eq!(server.retr_count.load(Ordering::Relaxed), 0);
     }
 }
