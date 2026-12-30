@@ -28,16 +28,17 @@ use chrono::{DateTime, Utc};
 pub use cocomo_lib::TextSide;
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, Grammar,
-    MergedDiffRow, MergedRowStatus, SessionSettings, SummaryBucket,
-    SyncOperation, SyncResult, TextCompareSettings, TextContentEdit, TextDiff,
-    TransferAction, TransferItem, WhitespaceMode, compare_texts,
+    MergedDiffRow, MergedRowStatus, ScanWarning, SessionSettings,
+    SummaryBucket, SyncOperation, SyncResult, TextCompareSettings,
+    TextContentEdit, TextDiff, TransferAction, TransferItem, WhitespaceMode,
+    compare_texts,
     filter::{
         DisplayFilters, FileTypeFilter, FilterSet, OtherFilters,
         compile_filters,
     },
     format_size, parse_size,
     report::{ReportConfig, ReportFormat},
-    resolve_copy_options, resolve_follow_links,
+    resolve_copy_options, resolve_follow_links, sanitize_name,
 };
 use ratatui_kit::{Atom, components::table::TableState};
 
@@ -1418,6 +1419,13 @@ pub struct DirView {
     /// target side alone was newer; a run that skipped nothing and any
     /// fresh comparison reset it to `None`.
     pub operation_notice: Option<String>,
+    /// Non-fatal scan warnings of the current comparison and the last sync
+    /// run, highlighted in the status bar.
+    ///
+    /// Replaced by every fresh comparison (so a reload drops stale
+    /// warnings) and extended without duplicates by sync planning and
+    /// execution.
+    pub warnings: Vec<ScanWarning>,
     /// Per-session override of the global "Follow links" comparison
     /// default. `None` inherits the global default.
     pub follow_links: Option<bool>,
@@ -1475,6 +1483,43 @@ impl DirView {
             },
             global,
         )
+    }
+
+    /// Add non-fatal scan warnings to the view, dropping duplicates a
+    /// sync run reports on top of the comparison's own scan.
+    pub fn add_warnings(
+        &mut self,
+        warnings: impl IntoIterator<Item = ScanWarning>,
+    ) {
+        for warning in warnings {
+            let duplicate = self.warnings.iter().any(|existing| {
+                existing.provider == warning.provider
+                    && existing.entry == warning.entry
+            });
+            if !duplicate {
+                self.warnings.push(warning);
+            }
+        }
+    }
+
+    /// The status-bar notice summarizing the current warnings, if any.
+    ///
+    /// Provider labels and entry names are untrusted archive content, so
+    /// they are sanitized before reaching the terminal. Multiple warnings
+    /// are summarized by count plus the first warning to keep the bar
+    /// readable.
+    pub fn warning_notice(&self) -> Option<String> {
+        let first = self.warnings.first()?;
+        let text = format!(
+            "provider `{}` skipped rejected entry `{}`",
+            sanitize_name(&first.provider),
+            sanitize_name(&first.entry),
+        );
+        Some(if self.warnings.len() == 1 {
+            format!("warning: {text}")
+        } else {
+            format!("warnings ({}): {text}", self.warnings.len())
+        })
     }
 
     /// Replace the content-scan results and bump the memoization
@@ -1920,6 +1965,7 @@ impl SessionView {
                 pending_sync: None,
                 sync_operation: SyncOperation::default(),
                 operation_notice: None,
+                warnings: Vec::new(),
                 follow_links: None,
                 copy_preserve_links: None,
                 copy_preserve_mode: None,
@@ -2009,6 +2055,12 @@ impl SessionView {
     /// session, which has no directory comparison.
     pub fn set_comparison(&mut self, comparison: Option<DirComparison>) {
         if let Some(dir) = self.dir_mut() {
+            // The warnings belong to the result being replaced; a reload
+            // clears them together with the loading state.
+            dir.warnings = comparison
+                .as_ref()
+                .map(|result| result.warnings.clone())
+                .unwrap_or_default();
             dir.comparison = comparison;
             dir.comparison_revision += 1;
             // A fresh comparison invalidates a plan derived from the old
@@ -3475,7 +3527,7 @@ mod tests {
     use std::sync::Arc;
 
     use cocomo_lib::{
-        DirComparison, DirEntry, DirEntryStatus, EntryInfo,
+        DirComparison, DirEntry, DirEntryStatus, EntryInfo, ScanWarning,
         TextCompareSettings, compare_texts,
     };
 
@@ -3669,6 +3721,54 @@ mod tests {
             Some("sync skipped: 2 newer on target".to_string());
         session.set_comparison_keeping_selection(comparison(&[]));
         assert_eq!(session.dir().unwrap().operation_notice, None);
+    }
+
+    #[test]
+    fn set_comparison_surfaces_warnings_and_sync_dedups_them() {
+        let warning = ScanWarning {
+            provider: "zip `a.zip`".to_string(),
+            entry: "../evil\u{1b}[31m.txt".to_string(),
+        };
+        let mut with_warning = comparison(&[]);
+        with_warning.warnings.push(warning.clone());
+
+        let mut session = dir_session();
+        session.set_comparison(Some(with_warning));
+        let dir = session.dir().unwrap();
+        assert_eq!(dir.warnings, vec![warning.clone()]);
+        // Control characters in rejected entry names are escaped.
+        let notice = dir.warning_notice().unwrap();
+        assert!(
+            notice.starts_with("warning: ")
+                && notice.contains("zip `a.zip`")
+                && notice.contains("../evil\\e[31m.txt")
+                && !notice.contains('\u{1b}')
+        );
+
+        // A sync run reporting the same warning adds no duplicate.
+        session
+            .dir_mut()
+            .unwrap()
+            .add_warnings(vec![warning.clone()]);
+        assert_eq!(session.dir().unwrap().warnings.len(), 1);
+        session.dir_mut().unwrap().add_warnings(vec![ScanWarning {
+            provider: "zip `a.zip`".to_string(),
+            entry: "b/../../evil2.txt".to_string(),
+        }]);
+        assert_eq!(session.dir().unwrap().warnings.len(), 2);
+        assert!(
+            session
+                .dir()
+                .unwrap()
+                .warning_notice()
+                .unwrap()
+                .starts_with("warnings (2): ")
+        );
+
+        // Reloading clears the warnings with the old result.
+        session.set_comparison(None);
+        assert!(session.dir().unwrap().warnings.is_empty());
+        assert_eq!(session.dir().unwrap().warning_notice(), None);
     }
 
     #[test]

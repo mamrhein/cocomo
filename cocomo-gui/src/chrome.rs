@@ -1441,6 +1441,7 @@ mod tests {
                 )],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });

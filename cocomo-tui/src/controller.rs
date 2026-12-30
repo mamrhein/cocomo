@@ -1205,6 +1205,10 @@ pub(crate) fn process_session_action(action: SessionAction) {
                         // running.
                         let confirm = result.planned_count() > 0;
                         if let Some(dir) = s.dir_mut() {
+                            // Scan warnings from planning are non-fatal and
+                            // surface on the status bar; duplicates of the
+                            // displayed comparison's warnings are dropped.
+                            dir.add_warnings(result.warnings.clone());
                             dir.pending_sync = confirm.then_some(result);
                         }
                         if confirm && matches!(s.ui.mode, SessionMode::Normal)
@@ -1287,18 +1291,21 @@ pub(crate) fn process_session_action(action: SessionAction) {
                     )
                     .await
                     .map_err(|e| e.with_context(endpoints))?;
-                    Ok((comparison, notice))
+                    Ok((comparison, notice, result.warnings))
                 },
-                move |app, (comparison, notice)| {
+                move |app, (comparison, notice, warnings)| {
                     if let Some(s) = app.session_mut(id) {
                         // Keep the cursor on the synced entry instead of
                         // jumping to the first row (like a transfer).
                         // Replacing the comparison also drops the executed
                         // plan.
                         s.set_comparison_keeping_selection(comparison);
-                        // Store the notice after the table swap: replacing
-                        // the comparison clears the previous run's notice.
+                        // Store the notices after the table swap: replacing
+                        // the comparison clears the previous run's notice and
+                        // replaces its warnings, so the sync run's warnings
+                        // are merged back without duplicates.
                         if let Some(dir) = s.dir_mut() {
+                            dir.add_warnings(warnings);
                             dir.operation_notice = notice;
                         }
                     }

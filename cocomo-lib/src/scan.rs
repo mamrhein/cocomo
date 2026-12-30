@@ -16,7 +16,7 @@
 
 use std::{
     collections::HashMap,
-    mem,
+    fmt, mem,
     path::{Path, PathBuf},
 };
 
@@ -105,6 +105,25 @@ pub struct ScanConfig {
 /// Max number of symlink hops followed when resolving a link chain.
 pub const MAX_SYMLINK_HOPS: u32 = 8;
 
+/// A non-fatal warning raised by a provider while scanning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScanWarning {
+    /// Label of the provider that reported the warning.
+    pub provider: String,
+    /// Name of the entry the provider skipped.
+    pub entry: String,
+}
+
+impl fmt::Display for ScanWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "provider `{}` skipped rejected entry `{}`",
+            self.provider, self.entry
+        )
+    }
+}
+
 /// Result of a directory scan.
 #[derive(Clone, Debug, Default)]
 pub struct ScanResult {
@@ -113,6 +132,9 @@ pub struct ScanResult {
     /// Errors encountered during the scan (e.g., permission denied on
     /// subdirectories). These are non-fatal and reported individually.
     pub errors: Vec<crate::error::FsError>,
+    /// Non-fatal warnings reported by the provider, such as archive entries
+    /// rejected because they escaped the provider root.
+    pub warnings: Vec<ScanWarning>,
 }
 
 // ---------------------------------------------------------------------------
@@ -142,7 +164,10 @@ pub async fn scan_directory_node<N>(
 where
     N: NodeFileSystem<Nid = u64>,
 {
-    let mut result = ScanResult::default();
+    let mut result = ScanResult {
+        warnings: fs.scan_warnings(),
+        ..Default::default()
+    };
 
     // Resolve the root path to a node.
     let root_id = fs.resolve_path(path).await?;
@@ -463,7 +488,7 @@ mod tests {
     use super::*;
     use crate::{
         DirId, FileId, FileSystemId, FsError, FsFile, FsOperation, Metadata,
-        MockFs, OpenMode, local::LocalFs,
+        MockFs, OpenMode, Provider, ZipFs, local::LocalFs,
     };
 
     async fn setup_test_dir() -> PathBuf {
@@ -1016,5 +1041,77 @@ mod tests {
             find_entry(&result.entries, "dangling").expect("link entry");
         assert!(dangling.meta.is_symlink);
         assert!(!dangling.link_unresolved);
+    }
+
+    fn traversal_zip(dir: &Path) -> PathBuf {
+        use std::io::Write as _;
+
+        let path = dir.join("evil.zip");
+        let mut writer =
+            ::zip::ZipWriter::new(fs_err::File::create(&path).unwrap());
+        let opts = ::zip::write::SimpleFileOptions::default();
+        for name in [
+            "../evil.txt",
+            "a/../../evil2.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(b"escape").unwrap();
+        }
+        writer.start_file("good.txt", opts).unwrap();
+        writer.write_all(b"ok").unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn scan_surfaces_rejected_zip_entries_as_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider =
+            Provider::Zip(ZipFs::open(traversal_zip(dir.path())).unwrap());
+
+        let result = scan_directory_node(
+            &provider,
+            Path::new("/"),
+            &ScanConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let entries: Vec<&str> = result
+            .warnings
+            .iter()
+            .map(|warning| warning.entry.as_str())
+            .collect();
+        assert_eq!(entries.len(), 4);
+        for name in [
+            "../evil.txt",
+            "a/../../evil2.txt",
+            "/etc/passwd",
+            "C:\\evil.txt",
+        ] {
+            assert!(entries.contains(&name), "missing warning for {name:?}");
+        }
+        for warning in &result.warnings {
+            assert_eq!(warning.provider, provider.label());
+            let text = warning.to_string();
+            assert!(text.contains(&warning.provider));
+            assert!(text.contains(&warning.entry));
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_non_zip_provider_returns_no_warnings() {
+        let base = setup_test_dir().await;
+        let fs = LocalFs::new("test");
+        let result =
+            scan_directory_node(&fs, &base, &ScanConfig::default(), None)
+                .await
+                .unwrap();
+
+        assert!(result.warnings.is_empty());
+        fs_err::remove_dir_all(&base).ok();
     }
 }

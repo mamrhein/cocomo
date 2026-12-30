@@ -22,7 +22,9 @@
 
 use std::fmt::Write as _;
 
-use cocomo_lib::{ColorOverrides, DirComparison, DirEntry, DirEntryStatus};
+use cocomo_lib::{
+    ColorOverrides, DirComparison, DirEntry, DirEntryStatus, sanitize_name,
+};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, FontWeight, IntoElement, Pixels,
     SharedString, Stateful, StatefulInteractiveElement as _,
@@ -91,6 +93,9 @@ pub(crate) struct ReportCounts {
     pub orphans: usize,
     /// Filesystem errors encountered during the comparison.
     pub errors: usize,
+    /// Non-fatal provider warnings, already formatted and sanitized for
+    /// display.
+    pub warnings: Vec<String>,
 }
 
 impl ReportCounts {
@@ -102,6 +107,17 @@ impl ReportCounts {
             different: comparison.different_count(),
             orphans: comparison.orphan_count(),
             errors: comparison.errors.len(),
+            warnings: comparison
+                .warnings
+                .iter()
+                .map(|warning| {
+                    format!(
+                        "provider `{}` skipped rejected entry `{}`",
+                        sanitize_name(&warning.provider),
+                        sanitize_name(&warning.entry),
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -747,12 +763,25 @@ pub(crate) fn render_summary_strip(
             .child(status_count("Diff", counts.different, theme))
             .child(status_count("Orphans", counts.orphans, theme)),
     );
+    let mut status = Vec::new();
     if counts.errors > 0 {
-        bar = bar.right(
+        status.push(
             div()
                 .text_color(theme.danger)
-                .child(format!("Errors: {}", counts.errors)),
+                .child(format!("Errors: {}", counts.errors))
+                .into_any_element(),
         );
+    }
+    if !counts.warnings.is_empty() {
+        status.push(
+            div()
+                .text_color(theme.warning)
+                .child(format!("Warnings: {}", counts.warnings.len()))
+                .into_any_element(),
+        );
+    }
+    if !status.is_empty() {
+        bar = bar.right(h_flex().items_center().gap_3().children(status));
     }
     bar.into_any_element()
 }
@@ -882,6 +911,12 @@ pub(crate) fn report_file_text(
     if counts.errors > 0 {
         writeln!(buf, "Errors: {}", counts.errors).ok();
     }
+    if !counts.warnings.is_empty() {
+        writeln!(buf, "Warnings: {}", counts.warnings.len()).ok();
+        for warning in &counts.warnings {
+            writeln!(buf, "  {warning}").ok();
+        }
+    }
     buf
 }
 
@@ -889,7 +924,7 @@ pub(crate) fn report_file_text(
 mod tests {
     use std::sync::Arc;
 
-    use cocomo_lib::{DirEntryStatus, EntryInfo};
+    use cocomo_lib::{DirEntryStatus, EntryInfo, ScanWarning};
 
     use super::*;
 
@@ -921,6 +956,7 @@ mod tests {
             entries,
             counts: Default::default(),
             errors: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -1091,6 +1127,7 @@ mod tests {
             different: 0,
             orphans: 0,
             errors: 0,
+            warnings: Vec::new(),
         };
         let text =
             report_file_text("/left/root", "/right/root", &rows, &counts);
@@ -1133,6 +1170,7 @@ mod tests {
             different: 0,
             orphans: 0,
             errors: 2,
+            warnings: Vec::new(),
         };
         let text = report_file_text("/left", "/right", &[], &counts);
         assert_eq!(
@@ -1140,5 +1178,34 @@ mod tests {
             "/left ⇄ /right\n\nNo entries\nThe compared folders have nothing \
              to report.\n\nTotal 0  Same 0  Diff 0  Orphans 0\nErrors: 2\n"
         );
+    }
+
+    #[test]
+    fn report_counts_and_text_list_warnings_alongside_errors() {
+        let mut comparison = comparison(vec![]);
+        let warning = ScanWarning {
+            provider: "zip `a.zip`".to_string(),
+            entry: "../evil\u{1b}[31m.txt".to_string(),
+        };
+        comparison.warnings.push(warning);
+        let counts = ReportCounts::from_comparison(&comparison);
+        assert_eq!(counts.errors, 0);
+        assert_eq!(
+            counts.warnings,
+            vec![
+                "provider `zip `a.zip`` skipped rejected entry \
+                 `../evil\\e[31m.txt`"
+                    .to_string()
+            ]
+        );
+        let text = report_file_text("/left", "/right", &[], &counts);
+        assert!(
+            text.contains(
+                "Warnings: 1\n  provider `zip `a.zip`` skipped rejected \
+                 entry `../evil\\e[31m.txt`\n"
+            ),
+            "warnings missing from the report text:\n{text}"
+        );
+        assert!(!text.contains('\u{1b}'));
     }
 }

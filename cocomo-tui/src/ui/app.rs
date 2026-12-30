@@ -862,8 +862,8 @@ mod error_dialog_size_tests {
 mod render_tests {
     use cocomo_lib::{
         CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint,
-        EntryInfo, Grammar, SyncResult, TransferAction, TransferItem,
-        compare_texts, filter::FileTypeFilter,
+        EntryInfo, Grammar, ScanWarning, SyncResult, TransferAction,
+        TransferItem, compare_texts, filter::FileTypeFilter,
     };
     use ratatui_kit::{ratatui::buffer::Buffer, test_util::render_frames};
 
@@ -1015,6 +1015,52 @@ mod render_tests {
         assert!(
             !calm.contains("sync skipped:"),
             "stale sync notice rendered:\n{calm}"
+        );
+    }
+
+    #[test]
+    fn scan_warnings_lead_the_status_bar_without_a_modal() {
+        let mut app = dir_session_state();
+        app.active_mut().unwrap().dir_mut().unwrap().add_warnings(vec![
+            ScanWarning {
+                provider: "zip `a.zip`".to_string(),
+                entry: "../evil.txt".to_string(),
+            },
+            ScanWarning {
+                provider: "zip `a.zip`".to_string(),
+                entry: "/etc/passwd".to_string(),
+            },
+        ]);
+        let text = render(app);
+        assert!(
+            text.contains(
+                "warnings (2): provider `zip `a.zip`` skipped rejected entry \
+                 `../evil.txt`  |  "
+            ),
+            "status bar missing the scan warning notice:\n{text}"
+        );
+        // The warning stays a status-bar notice, not a blocking error
+        // dialog.
+        assert!(
+            !text.contains("Error"),
+            "scan warning must not open a modal:\n{text}"
+        );
+        // A fresh comparison clears the stale warning notice.
+        let mut reloaded = dir_session_state();
+        reloaded
+            .active_mut()
+            .unwrap()
+            .dir_mut()
+            .unwrap()
+            .add_warnings(vec![ScanWarning {
+                provider: "zip `a.zip`".to_string(),
+                entry: "../evil.txt".to_string(),
+            }]);
+        reloaded.active_mut().unwrap().set_comparison(None);
+        let calm = render(reloaded);
+        assert!(
+            !calm.contains("rejected entry") && !calm.contains("warnings"),
+            "stale warning notice rendered:\n{calm}"
         );
     }
 

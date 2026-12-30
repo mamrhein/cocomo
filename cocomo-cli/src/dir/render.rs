@@ -557,6 +557,7 @@ mod tests {
                 entries: children,
                 counts: HashMap::new(),
                 errors: vec![],
+                warnings: Vec::new(),
             })),
             name_conflict: false,
         };
@@ -574,6 +575,7 @@ mod tests {
             ],
             counts: HashMap::new(),
             errors: vec![],
+            warnings: Vec::new(),
         };
         let mut args = test_args();
         // Render the full tree, ignoring the default output depth limit.
@@ -701,6 +703,7 @@ mod tests {
             ],
             counts: HashMap::new(),
             errors: vec![],
+            warnings: Vec::new(),
         };
         let mut buf = Vec::new();
         render_tree_entries_to_vec(

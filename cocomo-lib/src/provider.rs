@@ -60,6 +60,7 @@ use crate::{
         PlainProfile, Profile, ProfileError, ProfileStore, ProviderType,
         SecretState,
     },
+    scan::ScanWarning,
     secrets::{Prompter, Secrets},
     sftp::{SftpConfig, SftpFs, key_auth_fallback_available},
     snapshot::ProviderId,
@@ -295,6 +296,17 @@ impl Provider {
             Self::Ftp(_) => ProviderType::Ftp,
             Self::Sftp(_) => ProviderType::Sftp,
             Self::Zip(_) => ProviderType::Zip,
+        }
+    }
+
+    /// Return the raw names of entries this provider rejected while opening.
+    ///
+    /// Only ZIP archives can reject entries; every other provider returns an
+    /// empty slice.
+    pub fn rejected_entries(&self) -> &[String] {
+        match self {
+            Self::Zip(p) => p.rejected_entries(),
+            Self::Local(_) | Self::Ftp(_) | Self::Sftp(_) => &[],
         }
     }
 
@@ -1051,6 +1063,16 @@ impl NodeFileSystem for Provider {
             Self::Sftp(p) => p.is_local(),
             Self::Zip(p) => p.is_local(),
         }
+    }
+
+    fn scan_warnings(&self) -> Vec<ScanWarning> {
+        self.rejected_entries()
+            .iter()
+            .map(|entry| ScanWarning {
+                provider: self.label().to_owned(),
+                entry: entry.clone(),
+            })
+            .collect()
     }
 
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
@@ -2775,5 +2797,44 @@ mod tests {
         let text = format!("{creds:?}");
         assert!(!text.contains("alice"));
         assert!(!text.contains("s3cret"));
+    }
+
+    fn write_traversal_zip(dir: &std::path::Path) -> PathBuf {
+        use std::io::Write as _;
+
+        let path = dir.join("evil.zip");
+        let mut writer =
+            ::zip::ZipWriter::new(fs_err::File::create(&path).unwrap());
+        let opts = ::zip::write::SimpleFileOptions::default();
+        for name in ["../evil.txt", "/etc/passwd"] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(b"escape").unwrap();
+        }
+        writer.start_file("good.txt", opts).unwrap();
+        writer.write_all(b"ok").unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn provider_exposes_rejected_zip_entries_as_warnings() {
+        let dir = tempdir().unwrap();
+        let provider = Provider::Zip(
+            ZipFs::open(write_traversal_zip(dir.path())).unwrap(),
+        );
+
+        assert_eq!(
+            provider.rejected_entries(),
+            ["../evil.txt", "/etc/passwd"]
+        );
+        let warnings = provider.scan_warnings();
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(warnings[0].provider, provider.label());
+        assert_eq!(warnings[0].entry, "../evil.txt");
+        assert_eq!(warnings[1].entry, "/etc/passwd");
+
+        let local = Provider::Local(LocalFs::new("test-local"));
+        assert!(local.rejected_entries().is_empty());
+        assert!(local.scan_warnings().is_empty());
     }
 }

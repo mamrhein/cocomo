@@ -3125,6 +3125,7 @@ mod tests {
                 ],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
@@ -3225,6 +3226,7 @@ mod tests {
                 )],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
@@ -3362,6 +3364,7 @@ mod tests {
                 ],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
@@ -3489,6 +3492,7 @@ mod tests {
                 ],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
@@ -3851,6 +3855,7 @@ mod tests {
                 ],
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
@@ -3979,6 +3984,7 @@ mod tests {
                 entries: Vec::new(),
                 counts: Default::default(),
                 errors: Vec::new(),
+                warnings: Vec::new(),
             });
             state
         });
