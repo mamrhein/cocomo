@@ -65,6 +65,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, SymlinkTarget},
+    node_cache::NodeCache,
 };
 
 /// Number of bytes `MockFs::read_stream` emits per chunk.
@@ -159,12 +160,8 @@ pub struct MockFs {
     /// The authoritative tree, behind a lock so that mutating operations can
     /// take `&self`.
     tree: RwLock<MockTree>,
-    /// Node cache: node ID → node.
-    nodes: RwLock<HashMap<u64, Arc<Node>>>,
-    /// Reverse lookup: absolute path → node ID.
-    path_to_id: RwLock<HashMap<PathBuf, u64>>,
-    /// Monotonically increasing counter for node ID generation.
-    next_id: AtomicU64,
+    /// Node ID cache keyed by path and ID.
+    cache: NodeCache,
 }
 
 impl MockFs {
@@ -176,9 +173,7 @@ impl MockFs {
                 NEXT_FS_ID.fetch_add(1, Ordering::Relaxed),
             ),
             tree: RwLock::new(MockTree::new()),
-            nodes: RwLock::new(HashMap::new()),
-            path_to_id: RwLock::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
+            cache: NodeCache::new(),
         }
     }
 
@@ -317,143 +312,22 @@ impl MockFs {
             .collect()
     }
 
-    /// Allocate a new unique node ID.
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Cache `node` under its path and return its ID. Replaces a cached node
-    /// for the same path, so rebuilt nodes (fresh metadata, re-keyed paths)
-    /// keep their identity.
-    fn upsert_node(&self, node: Node) -> u64 {
-        let path = node.path().to_path_buf();
-        // `parking_lot` locks are not reentrant: acquiring the write lock
-        // while the same thread still holds a read guard on the same lock
-        // parks forever in `wait_for_readers`. The lookup therefore releases
-        // its read guard before the write lock is taken.
-        let known = {
-            let ids = self.path_to_id.read();
-            ids.get(&path).copied()
-        };
-        let id = match known {
-            Some(id) => id,
-            None => {
-                let id = self.alloc_id();
-                self.path_to_id.write().insert(path, id);
-                id
-            }
-        };
-        self.nodes.write().insert(id, Arc::new(node));
-        id
-    }
-
-    /// Cache `node` under its path and return its ID, keeping the cached
-    /// node for an already-known path (used by `resolve_path` and
-    /// `read_dir_node`, which must not discard a node that is already
-    /// addressable).
-    fn cache_node(&self, node: Node) -> u64 {
-        let path = node.path().to_path_buf();
-        if let Some(id) = self.lookup_path(&path) {
-            return id;
-        }
-        self.upsert_node(node)
-    }
-
-    /// Lookup a node ID from a path in the cache. Returns `None` if the path
-    /// is not cached.
-    fn lookup_path(&self, path: &Path) -> Option<u64> {
-        self.path_to_id.read().get(path).copied()
-    }
-
-    /// Resolve the parent directory ID for `path`, if the parent is cached.
-    fn resolve_parent_id(&self, path: &Path) -> Option<u64> {
-        path.parent().and_then(|p| self.lookup_path(p))
-    }
-
     /// Rebuild the cached file node for `path` with the given content size,
     /// so that metadata and reads served from the cache observe a content
     /// write.
     fn replace_file_node(&self, path: &Path, size: usize) {
-        let Some(id) = self.lookup_path(path) else {
+        let Some(id) = self.cache.lookup_path(path) else {
             return;
         };
-        let Some(node) = self.nodes.read().get(&id).cloned() else {
-            return;
-        };
-        let fresh = Node::file(
-            node.name().clone(),
-            path.to_path_buf(),
-            Metadata::file(size as u64, Utc::now()),
-        )
-        .with_parent(node.parent());
-        self.nodes.write().insert(id, Arc::new(fresh));
-    }
-
-    /// Tombstone the cached node for `path`, if one exists. Tombstoned nodes
-    /// stay addressable and answer with `FsError::StaleNode`, which is how
-    /// the real providers detect stale identifiers after a removal.
-    fn tombstone_path(&self, path: &Path) {
-        if let Some(id) = self.lookup_path(path)
-            && let Some(node) = self.nodes.write().get_mut(&id)
-        {
-            Arc::make_mut(node).set_deleted();
-        }
-    }
-
-    /// Re-key cached nodes that were moved to a new prefix: update the
-    /// stored path (and name) of every cached node under `old_prefix` and
-    /// clear the resolved child lists under `new_prefix`, so that a
-    /// re-listing observes the new structure.
-    fn fixup_cache_after_move(&self, old_prefix: &Path, new_prefix: &Path) {
-        let mut nodes = self.nodes.write();
-        let mut ids = self.path_to_id.write();
-        // A directory that was moved (or that gained moved children) has a
-        // stale child list; clearing it forces `read_dir_node` to rebuild.
-        let stale_children: Vec<u64> = nodes
-            .iter()
-            .filter(|(_, node)| {
-                node.kind().is_directory()
-                    && (node.path().starts_with(old_prefix)
-                        || node.path().starts_with(new_prefix))
-                    && node
-                        .kind()
-                        .children()
-                        .is_some_and(|names| !names.is_empty())
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in stale_children {
-            if let Some(node) = nodes.get_mut(&id) {
-                Arc::make_mut(node).set_children(Vec::new());
-            }
-        }
-        let rekeyed: Vec<(PathBuf, u64)> = ids
-            .iter()
-            .filter(|(path, _)| path.starts_with(old_prefix))
-            .map(|(path, &id)| (path.clone(), id))
-            .collect();
-        for (old_path, id) in rekeyed {
-            let rel = match old_path.strip_prefix(old_prefix) {
-                Ok(rel) => rel.to_path_buf(),
-                Err(_) => continue,
-            };
-            let new_path = if rel.as_os_str().is_empty() {
-                new_prefix.to_path_buf()
-            } else {
-                new_prefix.join(rel)
-            };
-            if let Some(node) = nodes.get_mut(&id) {
-                let node = Arc::make_mut(node);
-                node.set_name(
-                    new_path
-                        .file_name()
-                        .map(OsStr::to_owned)
-                        .unwrap_or_default(),
-                );
-                node.set_path(new_path.clone());
-            }
-            ids.insert(new_path, id);
-        }
+        self.cache.modify(id, |node| {
+            let fresh = Node::file(
+                node.name().clone(),
+                path.to_path_buf(),
+                Metadata::file(size as u64, Utc::now()),
+            )
+            .with_parent(node.parent());
+            *node = fresh;
+        });
     }
 
     /// Remove the subtree rooted at `path` (the entry itself plus every
@@ -471,14 +345,13 @@ impl MockFs {
             }
         }
         for doomed_path in doomed.iter().map(|(p, _)| p) {
-            self.tombstone_path(doomed_path);
+            self.cache.tombstone_path(doomed_path);
         }
         Ok(())
     }
 
     /// Move the subtree rooted at `src` to `dst`, re-keying the tree and
-    /// keeping the node cache consistent (see
-    /// [`MockFs::fixup_cache_after_move`]).
+    /// keeping the node cache consistent via [`NodeCache::rekey_prefix`].
     fn move_subtree(&self, src: &Path, dst: &Path) -> Result<()> {
         if self.node_at(src).is_none() {
             return Err(FsError::not_found(src.to_path_buf()));
@@ -500,17 +373,17 @@ impl MockFs {
             }
             tree.nodes.remove(src);
         }
-        self.fixup_cache_after_move(src, dst);
+        self.cache.rekey_prefix(src, dst);
         // A move in or out of a directory changes its child list, so any
         // cached listing of the source or destination parent becomes stale.
-        for parent_id in
-            [self.resolve_parent_id(src), self.resolve_parent_id(dst)]
+        for id in [
+            self.cache.resolve_parent_id(src),
+            self.cache.resolve_parent_id(dst),
+        ]
+        .into_iter()
+        .flatten()
         {
-            if let Some(id) = parent_id
-                && let Some(node) = self.nodes.write().get_mut(&id)
-            {
-                Arc::make_mut(node).set_children(Vec::new());
-            }
+            self.cache.modify(id, |node| node.set_children(Vec::new()));
         }
         Ok(())
     }
@@ -547,8 +420,8 @@ impl MockFs {
                     dst.to_path_buf(),
                     Metadata::dir(Utc::now()),
                 )
-                .with_parent(self.resolve_parent_id(dst));
-                self.upsert_node(node)
+                .with_parent(self.cache.resolve_parent_id(dst));
+                self.cache.upsert_node(node)
             }
             Some(MockNode::File(buf)) => {
                 let name: OsString =
@@ -559,8 +432,8 @@ impl MockFs {
                     dst.to_path_buf(),
                     Metadata::file(size as u64, Utc::now()),
                 )
-                .with_parent(self.resolve_parent_id(dst));
-                self.upsert_node(node)
+                .with_parent(self.cache.resolve_parent_id(dst));
+                self.cache.upsert_node(node)
             }
             Some(MockNode::Symlink(target)) => {
                 let name: OsString =
@@ -571,8 +444,8 @@ impl MockFs {
                     Metadata::file(0, Utc::now()),
                     SymlinkTarget::new(target),
                 )
-                .with_parent(self.resolve_parent_id(dst));
-                self.upsert_node(node)
+                .with_parent(self.cache.resolve_parent_id(dst));
+                self.cache.upsert_node(node)
             }
             None => {
                 return Err(FsError::not_found(dst.to_path_buf()));
@@ -620,9 +493,7 @@ impl Clone for MockFs {
             label: self.label.clone(),
             fs_id: self.fs_id,
             tree: RwLock::new(self.tree.read().clone()),
-            nodes: RwLock::new(self.nodes.read().clone()),
-            path_to_id: RwLock::new(self.path_to_id.read().clone()),
-            next_id: AtomicU64::new(self.next_id.load(Ordering::Relaxed)),
+            cache: self.cache.clone(),
         }
     }
 }
@@ -817,7 +688,7 @@ impl MockFs {
             });
         }
         self.tree.write().nodes.remove(path);
-        self.tombstone_path(path);
+        self.cache.tombstone_path(path);
         Ok(())
     }
 
@@ -877,8 +748,8 @@ impl NodeFileSystem for MockFs {
         }
         // Mock paths are registered verbatim, so there is no base directory
         // to resolve relative paths against and no canonicalization to do.
-        if let Some(id) = self.lookup_path(path) {
-            let node = self.nodes.read().get(&id).cloned();
+        if let Some(id) = self.cache.lookup_path(path) {
+            let node = self.cache.get(id);
             return match node {
                 Some(n) if n.is_deleted() => Err(FsError::StaleNode),
                 Some(_) => Ok(NodeId::new(id)),
@@ -886,7 +757,7 @@ impl NodeFileSystem for MockFs {
             };
         }
         let name = path.file_name().map(OsStr::to_owned).unwrap_or_default();
-        let parent_id = self.resolve_parent_id(path);
+        let parent_id = self.cache.resolve_parent_id(path);
         let node = match self.node_at(path) {
             Some(MockNode::Dir) => Node::directory(
                 name,
@@ -911,7 +782,7 @@ impl NodeFileSystem for MockFs {
                 return Err(FsError::not_found(path.to_path_buf()));
             }
         };
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
         Ok(NodeId::new(id))
     }
 
@@ -933,8 +804,7 @@ impl NodeFileSystem for MockFs {
     }
 
     fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
-        let nodes = self.nodes.read();
-        match nodes.get(id.get()).cloned() {
+        match self.cache.get(*id.get()) {
             Some(node) if node.is_deleted() => Err(FsError::StaleNode),
             Some(node) => Ok(node),
             None => Err(FsError::not_found_with_message(
@@ -954,17 +824,16 @@ impl NodeFileSystem for MockFs {
         id: NodeId<Self::Nid>,
         hash: String,
     ) -> Result<()> {
-        let mut nodes = self.nodes.write();
-        let Some(arc) = nodes.get_mut(id.get()) else {
-            return Err(FsError::not_found_with_message(
-                PathBuf::from("(unknown node)"),
-                "node is not in the cache",
-            ));
-        };
         // Like the real providers, the mock caches hashes in memory only;
         // the cached hash dies with the node.
-        Arc::make_mut(arc).set_cached_hash(hash);
-        Ok(())
+        if self.cache.modify(*id.get(), |node| node.set_cached_hash(hash)) {
+            Ok(())
+        } else {
+            Err(FsError::not_found_with_message(
+                PathBuf::from("(unknown node)"),
+                "node is not in the cache",
+            ))
+        }
     }
 
     async fn read_dir_node(&self, id: DirId<Self::Nid>) -> Result<()> {
@@ -1013,14 +882,12 @@ impl NodeFileSystem for MockFs {
                     SymlinkTarget::new(target),
                 ),
             };
-            self.cache_node(child.with_parent(Some(*id.get())));
+            self.cache.cache_node(child.with_parent(Some(*id.get())));
         }
 
         // Mark the directory node as resolved.
-        let mut nodes = self.nodes.write();
-        if let Some(arc) = nodes.get_mut(id.get()) {
-            Arc::make_mut(arc).set_children(child_names);
-        }
+        self.cache
+            .modify(*id.get(), |node| node.set_children(child_names));
         Ok(())
     }
 
@@ -1087,7 +954,7 @@ impl MockFs {
             Metadata::file(0, Utc::now()),
         )
         .with_parent(Some(parent_id));
-        Ok(self.upsert_node(node))
+        Ok(self.cache.upsert_node(node))
     }
 
     /// Register a directory entry at `path` and cache a node for it.
@@ -1114,7 +981,7 @@ impl MockFs {
             Metadata::dir(Utc::now()),
         )
         .with_parent(Some(parent_id));
-        Ok(self.upsert_node(node))
+        Ok(self.cache.upsert_node(node))
     }
 }
 
@@ -1180,7 +1047,7 @@ impl WritableFileSystem for MockFs {
             SymlinkTarget::new(target.to_path_buf()),
         )
         .with_parent(Some(*parent.get()));
-        let id = self.upsert_node(node);
+        let id = self.cache.upsert_node(node);
         Ok(NodeId::new(id))
     }
 

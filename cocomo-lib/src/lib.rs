@@ -28,6 +28,7 @@
 //! - [`fs`] — Core node-based filesystem traits and related types.
 //! - [`identity`] — Opaque identifiers for filesystems and nodes.
 //! - [`node`] — Filesystem node model, classification, and symlink targets.
+//! - `node_cache` — Shared atomic node ID cache used by all providers.
 //! - [`local`] — [`LocalFs`], the local filesystem provider.
 //! - [`ftp`] — [`FtpFs`], the FTP/FTPS provider.
 //! - [`sftp`] — [`SftpFs`], the SFTP (SSH file transfer) provider.

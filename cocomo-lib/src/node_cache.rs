@@ -53,7 +53,6 @@ impl CacheInner {
 
 /// Atomic node ID cache shared by all providers.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) struct NodeCache {
     inner: RwLock<CacheInner>,
 }
@@ -77,7 +76,6 @@ impl Clone for NodeCache {
     }
 }
 
-#[allow(dead_code)]
 impl NodeCache {
     /// Create an empty cache.
     pub(crate) fn new() -> Self {
@@ -132,6 +130,7 @@ impl NodeCache {
     }
 
     /// Return the number of cached nodes, including tombstoned ones.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.inner.read().nodes.len()
     }
