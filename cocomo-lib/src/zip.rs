@@ -17,9 +17,11 @@
 //!
 //! # Read-only
 //!
-//! ZIP archives have no in-place mutation API, so every mutating
-//! [`WritableFileSystem`](crate::fs::WritableFileSystem) method fails with an
-//! [`FsError::Io`] whose message states that the provider is read-only.
+//! ZIP archives have no in-place mutation API, so [`ZipFs`] implements only
+//! [`NodeFileSystem`] and deliberately not
+//! [`WritableFileSystem`](crate::fs::WritableFileSystem). Opening a file for
+//! any mode other than reading fails with the read-only error built by
+//! [`FsError::read_only`].
 //!
 //! # Paths
 //!
@@ -37,7 +39,7 @@
 
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fmt,
     hash::{Hash, Hasher},
     io::{self, Read},
@@ -66,7 +68,7 @@ use tokio::{
 use crate::{
     error::{FsError, FsOperation, Result, wrap},
     file::FsFile,
-    fs::{CopyOptions, NodeFileSystem, OpenMode, WritableFileSystem},
+    fs::{NodeFileSystem, OpenMode},
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, UserPermissions},
@@ -707,19 +709,6 @@ impl ZipFs {
         Ok((index, path, node.metadata().size))
     }
 
-    /// Return the node path for a node ID, for error context.
-    fn node_path_of(&self, id: NodeId<u64>) -> Result<PathBuf> {
-        Ok(self.get_node(id)?.path().to_path_buf())
-    }
-
-    /// Build the error every mutating operation fails with.
-    fn read_only_error(&self, operation: FsOperation, path: &Path) -> FsError {
-        FsError::Io {
-            operation,
-            path: path.to_path_buf(),
-            message: format!("{} is read-only", self.label),
-        }
-    }
 }
 
 impl fmt::Debug for ZipFs {
@@ -870,7 +859,11 @@ impl NodeFileSystem for ZipFs {
     ) -> Result<Box<dyn FsFile>> {
         let node = self.get_node(id.as_node_id())?;
         if !matches!(mode, OpenMode::Read) {
-            return Err(self.read_only_error(FsOperation::Open, node.path()));
+            return Err(FsError::read_only(
+                FsOperation::Open,
+                node.path(),
+                &self.label,
+            ));
         }
         let path = node.path().to_path_buf();
         let key = normalize_key(&path.to_string_lossy());
@@ -1010,110 +1003,12 @@ impl NodeFileSystem for ZipFs {
 }
 
 // ---------------------------------------------------------------------------
-// WritableFileSystem implementation (all operations refused)
-// ---------------------------------------------------------------------------
-
-#[async_trait]
-impl WritableFileSystem for ZipFs {
-    async fn create_file(
-        &self,
-        parent: DirId<Self::Nid>,
-        name: &OsStr,
-    ) -> Result<FileId<Self::Nid>> {
-        let path = self.node_path_of(parent.as_node_id())?.join(name);
-        Err(self.read_only_error(FsOperation::CreateFile, &path))
-    }
-
-    async fn create_dir_node(
-        &self,
-        parent: DirId<Self::Nid>,
-        name: &OsStr,
-    ) -> Result<DirId<Self::Nid>> {
-        let path = self.node_path_of(parent.as_node_id())?.join(name);
-        Err(self.read_only_error(FsOperation::CreateDir, &path))
-    }
-
-    async fn create_symlink(
-        &self,
-        parent: DirId<Self::Nid>,
-        name: &OsStr,
-        _target: &Path,
-    ) -> Result<NodeId<Self::Nid>> {
-        let path = self.node_path_of(parent.as_node_id())?.join(name);
-        Err(self.read_only_error(FsOperation::CreateSymlink, &path))
-    }
-
-    async fn write_node(
-        &self,
-        id: FileId<Self::Nid>,
-        _data: Bytes,
-    ) -> Result<()> {
-        let path = self.node_path_of(id.as_node_id())?;
-        Err(self.read_only_error(FsOperation::Write, &path))
-    }
-
-    async fn write_stream_node(
-        &self,
-        id: FileId<Self::Nid>,
-        _chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
-    ) -> Result<()> {
-        // Fail before touching the stream: a read-only archive must not
-        // buffer a payload it is going to reject anyway.
-        let path = self.node_path_of(id.as_node_id())?;
-        Err(self.read_only_error(FsOperation::Write, &path))
-    }
-
-    async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
-        let path = self.node_path_of(id.as_node_id())?;
-        Err(self.read_only_error(FsOperation::Flush, &path))
-    }
-
-    async fn remove_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
-        let path = self.node_path_of(id)?;
-        Err(self.read_only_error(FsOperation::Remove, &path))
-    }
-
-    async fn remove_all_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
-        let path = self.node_path_of(id)?;
-        Err(self.read_only_error(FsOperation::Remove, &path))
-    }
-
-    async fn rename_node(
-        &self,
-        id: NodeId<Self::Nid>,
-        _new_name: &OsStr,
-    ) -> Result<()> {
-        let path = self.node_path_of(id)?;
-        Err(self.read_only_error(FsOperation::Rename, &path))
-    }
-
-    async fn copy_node(
-        &self,
-        src: NodeId<Self::Nid>,
-        _dst: DirId<Self::Nid>,
-        _options: &CopyOptions,
-    ) -> Result<NodeId<Self::Nid>> {
-        let path = self.node_path_of(src)?;
-        Err(self.read_only_error(FsOperation::Copy, &path))
-    }
-
-    async fn move_node(
-        &self,
-        src: NodeId<Self::Nid>,
-        _dst: DirId<Self::Nid>,
-    ) -> Result<NodeId<Self::Nid>> {
-        let path = self.node_path_of(src)?;
-        Err(self.read_only_error(FsOperation::Move, &path))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::{ffi::OsStr, io::Write as _};
 
     use ::zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
     use chrono::{TimeZone, Utc};
@@ -1416,36 +1311,6 @@ mod tests {
         // Inverted ranges are rejected.
         let result = fs.read_stream_node(id, Some(5..5)).await;
         assert!(matches!(result, Err(FsError::InvalidArgument { .. })));
-    }
-
-    #[tokio::test]
-    async fn mutating_ops_are_refused() {
-        let dir = tempdir().unwrap();
-        let fs = sample_fs(dir.path());
-        let root = fs.resolve_path(Path::new("/")).await.unwrap();
-        let root_dir = DirId::new(*root.get());
-
-        let err = fs
-            .create_file(root_dir, OsStr::new("new.txt"))
-            .await
-            .unwrap_err();
-        match err {
-            FsError::Io {
-                operation, message, ..
-            } => {
-                assert_eq!(operation, FsOperation::CreateFile);
-                assert!(message.contains("read-only"));
-            }
-            other => panic!("expected an Io read-only error, got {other:?}"),
-        }
-        let err = fs.remove_node(root).await.unwrap_err();
-        assert!(matches!(err, FsError::Io { .. }));
-        let hello = fs.resolve_path(Path::new("/hello.txt")).await.unwrap();
-        let err = fs
-            .rename_node(hello, OsStr::new("x.txt"))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, FsError::Io { .. }));
     }
 
     #[tokio::test]

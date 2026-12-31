@@ -48,7 +48,7 @@ use futures::Stream;
 use thiserror::Error;
 
 use crate::{
-    error::{FsError, Result},
+    error::{FsError, FsOperation, Result},
     file::FsFile,
     fs::{CopyOptions, NodeFileSystem, OpenMode, WritableFileSystem},
     ftp::{FtpConfig, FtpFs},
@@ -289,6 +289,24 @@ pub enum ProviderError {
 }
 
 impl Provider {
+    /// Return the writable inner provider for `operation`, or the read-only
+    /// error when the active variant cannot accept writes.
+    fn writable(
+        &self,
+        operation: FsOperation,
+    ) -> Result<&dyn WritableFileSystem<FsId = u64, Nid = u64>> {
+        match self {
+            Self::Local(p) => Ok(p),
+            Self::Ftp(p) => Ok(p),
+            Self::Sftp(p) => Ok(p),
+            Self::Zip(p) => Err(FsError::read_only(
+                operation,
+                p.archive_path(),
+                p.label(),
+            )),
+        }
+    }
+
     /// Return the provider type for this instance.
     pub fn provider_type(&self) -> ProviderType {
         match self {
@@ -1032,36 +1050,41 @@ fn profile_matches_endpoint<S: SecretState>(
 // NodeFileSystem implementation
 // ---------------------------------------------------------------------------
 
+/// Dispatch a [`NodeFileSystem`] method to every [`Provider`] variant.
+macro_rules! dispatch_provider {
+    (async $self:ident, $method:ident($($arg:expr),*)) => {
+        match $self {
+            Self::Local(p) => p.$method($($arg),*).await,
+            Self::Ftp(p) => p.$method($($arg),*).await,
+            Self::Sftp(p) => p.$method($($arg),*).await,
+            Self::Zip(p) => p.$method($($arg),*).await,
+        }
+    };
+    ($self:ident, $method:ident($($arg:expr),*)) => {
+        match $self {
+            Self::Local(p) => p.$method($($arg),*),
+            Self::Ftp(p) => p.$method($($arg),*),
+            Self::Sftp(p) => p.$method($($arg),*),
+            Self::Zip(p) => p.$method($($arg),*),
+        }
+    };
+}
+
 #[async_trait]
 impl NodeFileSystem for Provider {
     type FsId = u64;
     type Nid = u64;
 
     fn id(&self) -> FileSystemId<Self::FsId> {
-        match self {
-            Self::Local(p) => p.id(),
-            Self::Ftp(p) => p.id(),
-            Self::Sftp(p) => p.id(),
-            Self::Zip(p) => p.id(),
-        }
+        dispatch_provider!(self, id())
     }
 
     fn label(&self) -> &str {
-        match self {
-            Self::Local(p) => p.label(),
-            Self::Ftp(p) => p.label(),
-            Self::Sftp(p) => p.label(),
-            Self::Zip(p) => p.label(),
-        }
+        dispatch_provider!(self, label())
     }
 
     fn is_local(&self) -> bool {
-        match self {
-            Self::Local(p) => p.is_local(),
-            Self::Ftp(p) => p.is_local(),
-            Self::Sftp(p) => p.is_local(),
-            Self::Zip(p) => p.is_local(),
-        }
+        dispatch_provider!(self, is_local())
     }
 
     fn scan_warnings(&self) -> Vec<ScanWarning> {
@@ -1075,42 +1098,22 @@ impl NodeFileSystem for Provider {
     }
 
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
-        match self {
-            Self::Local(p) => p.resolve_path(path).await,
-            Self::Ftp(p) => p.resolve_path(path).await,
-            Self::Sftp(p) => p.resolve_path(path).await,
-            Self::Zip(p) => p.resolve_path(path).await,
-        }
+        dispatch_provider!(async self, resolve_path(path))
     }
 
     async fn resolve_symlink(
         &self,
         id: NodeId<Self::Nid>,
     ) -> Result<NodeId<Self::Nid>> {
-        match self {
-            Self::Local(p) => p.resolve_symlink(id).await,
-            Self::Ftp(p) => p.resolve_symlink(id).await,
-            Self::Sftp(p) => p.resolve_symlink(id).await,
-            Self::Zip(p) => p.resolve_symlink(id).await,
-        }
+        dispatch_provider!(async self, resolve_symlink(id))
     }
 
     fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
-        match self {
-            Self::Local(p) => p.get_node(id),
-            Self::Ftp(p) => p.get_node(id),
-            Self::Sftp(p) => p.get_node(id),
-            Self::Zip(p) => p.get_node(id),
-        }
+        dispatch_provider!(self, get_node(id))
     }
 
     fn node_metadata(&self, id: NodeId<Self::Nid>) -> Result<Metadata> {
-        match self {
-            Self::Local(p) => p.node_metadata(id),
-            Self::Ftp(p) => p.node_metadata(id),
-            Self::Sftp(p) => p.node_metadata(id),
-            Self::Zip(p) => p.node_metadata(id),
-        }
+        dispatch_provider!(self, node_metadata(id))
     }
 
     fn set_node_hash(
@@ -1118,21 +1121,11 @@ impl NodeFileSystem for Provider {
         id: NodeId<Self::Nid>,
         hash: String,
     ) -> Result<()> {
-        match self {
-            Self::Local(p) => p.set_node_hash(id, hash),
-            Self::Ftp(p) => p.set_node_hash(id, hash),
-            Self::Sftp(p) => p.set_node_hash(id, hash),
-            Self::Zip(p) => p.set_node_hash(id, hash),
-        }
+        dispatch_provider!(self, set_node_hash(id, hash))
     }
 
     async fn read_dir_node(&self, id: DirId<Self::Nid>) -> Result<()> {
-        match self {
-            Self::Local(p) => p.read_dir_node(id).await,
-            Self::Ftp(p) => p.read_dir_node(id).await,
-            Self::Sftp(p) => p.read_dir_node(id).await,
-            Self::Zip(p) => p.read_dir_node(id).await,
-        }
+        dispatch_provider!(async self, read_dir_node(id))
     }
 
     async fn open_node(
@@ -1140,12 +1133,7 @@ impl NodeFileSystem for Provider {
         id: FileId<Self::Nid>,
         mode: OpenMode,
     ) -> Result<Box<dyn FsFile>> {
-        match self {
-            Self::Local(p) => p.open_node(id, mode).await,
-            Self::Ftp(p) => p.open_node(id, mode).await,
-            Self::Sftp(p) => p.open_node(id, mode).await,
-            Self::Zip(p) => p.open_node(id, mode).await,
-        }
+        dispatch_provider!(async self, open_node(id, mode))
     }
 
     async fn read_node(
@@ -1153,12 +1141,7 @@ impl NodeFileSystem for Provider {
         id: FileId<Self::Nid>,
         range: Option<Range<u64>>,
     ) -> Result<Bytes> {
-        match self {
-            Self::Local(p) => p.read_node(id, range).await,
-            Self::Ftp(p) => p.read_node(id, range).await,
-            Self::Sftp(p) => p.read_node(id, range).await,
-            Self::Zip(p) => p.read_node(id, range).await,
-        }
+        dispatch_provider!(async self, read_node(id, range))
     }
 
     async fn read_stream_node(
@@ -1166,12 +1149,7 @@ impl NodeFileSystem for Provider {
         id: FileId<Self::Nid>,
         range: Option<Range<u64>>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
-        match self {
-            Self::Local(p) => p.read_stream_node(id, range).await,
-            Self::Ftp(p) => p.read_stream_node(id, range).await,
-            Self::Sftp(p) => p.read_stream_node(id, range).await,
-            Self::Zip(p) => p.read_stream_node(id, range).await,
-        }
+        dispatch_provider!(async self, read_stream_node(id, range))
     }
 }
 
@@ -1181,17 +1159,18 @@ impl NodeFileSystem for Provider {
 
 #[async_trait]
 impl WritableFileSystem for Provider {
+    fn check_writable(&self, operation: FsOperation) -> Result<()> {
+        self.writable(operation).map(|_| ())
+    }
+
     async fn create_file(
         &self,
         parent: DirId<Self::Nid>,
         name: &OsStr,
     ) -> Result<FileId<Self::Nid>> {
-        match self {
-            Self::Local(p) => p.create_file(parent, name).await,
-            Self::Ftp(p) => p.create_file(parent, name).await,
-            Self::Sftp(p) => p.create_file(parent, name).await,
-            Self::Zip(p) => p.create_file(parent, name).await,
-        }
+        self.writable(FsOperation::CreateFile)?
+            .create_file(parent, name)
+            .await
     }
 
     async fn create_dir_node(
@@ -1199,12 +1178,9 @@ impl WritableFileSystem for Provider {
         parent: DirId<Self::Nid>,
         name: &OsStr,
     ) -> Result<DirId<Self::Nid>> {
-        match self {
-            Self::Local(p) => p.create_dir_node(parent, name).await,
-            Self::Ftp(p) => p.create_dir_node(parent, name).await,
-            Self::Sftp(p) => p.create_dir_node(parent, name).await,
-            Self::Zip(p) => p.create_dir_node(parent, name).await,
-        }
+        self.writable(FsOperation::CreateDir)?
+            .create_dir_node(parent, name)
+            .await
     }
 
     async fn create_symlink(
@@ -1213,12 +1189,9 @@ impl WritableFileSystem for Provider {
         name: &OsStr,
         target: &Path,
     ) -> Result<NodeId<Self::Nid>> {
-        match self {
-            Self::Local(p) => p.create_symlink(parent, name, target).await,
-            Self::Ftp(p) => p.create_symlink(parent, name, target).await,
-            Self::Sftp(p) => p.create_symlink(parent, name, target).await,
-            Self::Zip(p) => p.create_symlink(parent, name, target).await,
-        }
+        self.writable(FsOperation::CreateSymlink)?
+            .create_symlink(parent, name, target)
+            .await
     }
 
     async fn write_node(
@@ -1226,12 +1199,9 @@ impl WritableFileSystem for Provider {
         id: FileId<Self::Nid>,
         data: Bytes,
     ) -> Result<()> {
-        match self {
-            Self::Local(p) => p.write_node(id, data).await,
-            Self::Ftp(p) => p.write_node(id, data).await,
-            Self::Sftp(p) => p.write_node(id, data).await,
-            Self::Zip(p) => p.write_node(id, data).await,
-        }
+        self.writable(FsOperation::Write)?
+            .write_node(id, data)
+            .await
     }
 
     async fn write_stream_node(
@@ -1239,39 +1209,27 @@ impl WritableFileSystem for Provider {
         id: FileId<Self::Nid>,
         chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
     ) -> Result<()> {
-        match self {
-            Self::Local(p) => p.write_stream_node(id, chunks).await,
-            Self::Ftp(p) => p.write_stream_node(id, chunks).await,
-            Self::Sftp(p) => p.write_stream_node(id, chunks).await,
-            Self::Zip(p) => p.write_stream_node(id, chunks).await,
-        }
+        self.writable(FsOperation::Write)?
+            .write_stream_node(id, chunks)
+            .await
     }
 
     async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
-        match self {
-            Self::Local(p) => p.flush_node(id).await,
-            Self::Ftp(p) => p.flush_node(id).await,
-            Self::Sftp(p) => p.flush_node(id).await,
-            Self::Zip(p) => p.flush_node(id).await,
-        }
+        self.writable(FsOperation::Flush)?
+            .flush_node(id)
+            .await
     }
 
     async fn remove_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
-        match self {
-            Self::Local(p) => p.remove_node(id).await,
-            Self::Ftp(p) => p.remove_node(id).await,
-            Self::Sftp(p) => p.remove_node(id).await,
-            Self::Zip(p) => p.remove_node(id).await,
-        }
+        self.writable(FsOperation::Remove)?
+            .remove_node(id)
+            .await
     }
 
     async fn remove_all_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
-        match self {
-            Self::Local(p) => p.remove_all_node(id).await,
-            Self::Ftp(p) => p.remove_all_node(id).await,
-            Self::Sftp(p) => p.remove_all_node(id).await,
-            Self::Zip(p) => p.remove_all_node(id).await,
-        }
+        self.writable(FsOperation::Remove)?
+            .remove_all_node(id)
+            .await
     }
 
     async fn rename_node(
@@ -1279,12 +1237,9 @@ impl WritableFileSystem for Provider {
         id: NodeId<Self::Nid>,
         new_name: &OsStr,
     ) -> Result<()> {
-        match self {
-            Self::Local(p) => p.rename_node(id, new_name).await,
-            Self::Ftp(p) => p.rename_node(id, new_name).await,
-            Self::Sftp(p) => p.rename_node(id, new_name).await,
-            Self::Zip(p) => p.rename_node(id, new_name).await,
-        }
+        self.writable(FsOperation::Rename)?
+            .rename_node(id, new_name)
+            .await
     }
 
     async fn copy_node(
@@ -1293,12 +1248,9 @@ impl WritableFileSystem for Provider {
         dst: DirId<Self::Nid>,
         options: &CopyOptions,
     ) -> Result<NodeId<Self::Nid>> {
-        match self {
-            Self::Local(p) => p.copy_node(src, dst, options).await,
-            Self::Ftp(p) => p.copy_node(src, dst, options).await,
-            Self::Sftp(p) => p.copy_node(src, dst, options).await,
-            Self::Zip(p) => p.copy_node(src, dst, options).await,
-        }
+        self.writable(FsOperation::Copy)?
+            .copy_node(src, dst, options)
+            .await
     }
 
     async fn move_node(
@@ -1306,12 +1258,9 @@ impl WritableFileSystem for Provider {
         src: NodeId<Self::Nid>,
         dst: DirId<Self::Nid>,
     ) -> Result<NodeId<Self::Nid>> {
-        match self {
-            Self::Local(p) => p.move_node(src, dst).await,
-            Self::Ftp(p) => p.move_node(src, dst).await,
-            Self::Sftp(p) => p.move_node(src, dst).await,
-            Self::Zip(p) => p.move_node(src, dst).await,
-        }
+        self.writable(FsOperation::Move)?
+            .move_node(src, dst)
+            .await
     }
 }
 
@@ -1589,6 +1538,50 @@ mod tests {
             provider.provider_id(),
             ProviderId::new("zip", Some("books:2024.zip".to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn zip_provider_writes_are_refused() {
+        let dir = tempdir().unwrap();
+        let provider =
+            Provider::Zip(ZipFs::open(write_test_zip(dir.path())).unwrap());
+        let root = provider.resolve_path(Path::new("/")).await.unwrap();
+        let root_dir = DirId::new(*root.get());
+
+        let err = provider
+            .create_file(root_dir, OsStr::new("new.txt"))
+            .await
+            .unwrap_err();
+        match err {
+            FsError::Io {
+                operation, message, ..
+            } => {
+                assert_eq!(operation, FsOperation::CreateFile);
+                assert!(message.contains("read-only"));
+            }
+            other => panic!("expected an Io read-only error, got {other:?}"),
+        }
+        let err = provider.remove_node(root).await.unwrap_err();
+        assert!(matches!(err, FsError::Io { .. }));
+        let hello =
+            provider.resolve_path(Path::new("/hello.txt")).await.unwrap();
+        let err = provider
+            .rename_node(hello, OsStr::new("x.txt"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FsError::Io { .. }));
+
+        // The capability hook reports the same centralized read-only error.
+        let err = provider.check_writable(FsOperation::Write).unwrap_err();
+        match err {
+            FsError::Io {
+                operation, message, ..
+            } => {
+                assert_eq!(operation, FsOperation::Write);
+                assert!(message.contains("read-only"));
+            }
+            other => panic!("expected an Io read-only error, got {other:?}"),
+        }
     }
 
     #[test]

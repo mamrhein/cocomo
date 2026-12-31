@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use crate::error::FsError;
 use crate::{
-    error::Result,
+    error::{FsOperation, Result},
     file::FsFile,
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
@@ -287,6 +287,17 @@ pub trait NodeFileSystem: Send + Sync {
 /// [`NodeFileSystem`].
 #[async_trait]
 pub trait WritableFileSystem: NodeFileSystem {
+    /// Check whether this filesystem accepts the given mutating operation.
+    ///
+    /// Backends that implement this trait directly always allow writes and
+    /// keep the default `Ok(())`. Composite providers that wrap read-only
+    /// variants alongside writable backends override this hook so a batch
+    /// touching a read-only destination is rejected once, before any item
+    /// runs.
+    fn check_writable(&self, _operation: FsOperation) -> Result<()> {
+        Ok(())
+    }
+
     // ── Node creation ──
 
     /// Create a new empty file in the given parent directory.

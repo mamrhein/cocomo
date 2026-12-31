@@ -184,6 +184,20 @@ impl FsError {
             message: message.into(),
         }
     }
+
+    /// An I/O error stating that the provider identified by `label` is
+    /// read-only, so `operation` on `path` cannot be performed.
+    pub fn read_only(
+        operation: FsOperation,
+        path: impl Into<PathBuf>,
+        label: &str,
+    ) -> Self {
+        Self::Io {
+            operation,
+            path: path.into(),
+            message: format!("{label} is read-only"),
+        }
+    }
 }
 
 /// Append `": {message}"` when the message is non-empty, so classification
@@ -475,5 +489,15 @@ mod tests {
             path: PathBuf::from("/dst/link"),
         };
         assert_eq!(err.to_string(), "symlink not allowed: open on /dst/link");
+    }
+
+    #[test]
+    fn read_only_error_display() {
+        let err =
+            FsError::read_only(FsOperation::Write, "/a.zip", "zip:/a.zip");
+        assert_eq!(
+            err.to_string(),
+            "I/O error during write on /a.zip: zip:/a.zip is read-only"
+        );
     }
 }
