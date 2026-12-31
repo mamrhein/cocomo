@@ -3176,6 +3176,82 @@ mod tests {
         fs_err::remove_dir_all(&base).ok();
     }
 
+    #[test]
+    fn concurrent_cache_node_returns_single_id() {
+        use std::{
+            sync::Barrier,
+            thread,
+        };
+
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 500;
+
+        let cache = LocalFs::new("race");
+        let barrier = Barrier::new(THREADS);
+        let base = temp_dir().join("concurrent_cache_node");
+        let results: Vec<Vec<u64>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|tid| {
+                    let cache = &cache;
+                    let barrier = &barrier;
+                    let base = &base;
+                    scope.spawn(move || {
+                        let mut ids = Vec::with_capacity(ROUNDS);
+                        for round in 0..ROUNDS {
+                            // Use a fresh path each round so the check/insert
+                            // window is exercised repeatedly, not just once.
+                            let path = base.join(format!("f{round}"));
+                            barrier.wait();
+                            let node = Node::file(
+                                path.file_name().unwrap().to_os_string(),
+                                path,
+                                Metadata::file(
+                                    tid as u64,
+                                    DateTime::<Utc>::default(),
+                                ),
+                            );
+                            ids.push(cache.cache_node(node));
+                        }
+                        ids
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        // Every call for a path must return the same ID, the cache must hold
+        // exactly one node per path, and that node's metadata must come from
+        // the thread whose call won the insert.
+        for round in 0..ROUNDS {
+            let first = results[0][round];
+            assert!(
+                results.iter().all(|ids| ids[round] == first),
+                "concurrent cache_node calls minted divergent IDs"
+            );
+            let path = base.join(format!("f{round}"));
+            assert_eq!(
+                cache.lookup_path(&path),
+                Some(first),
+                "the path must map to the winning ID"
+            );
+        }
+        assert_eq!(
+            cache.nodes.read().len(),
+            ROUNDS,
+            "each path must have exactly one cached node"
+        );
+        for round in 0..ROUNDS {
+            let id = results[0][round];
+            let node = cache.get_node(NodeId::new(id)).unwrap();
+            let owner = node.metadata().size as usize;
+            assert!(owner < THREADS, "cached metadata came from no thread");
+            assert_eq!(
+                results[owner][round], id,
+                "cached node's metadata must match the ID's owning thread"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn resolve_path_refreshes_metadata_after_external_change() {
         let base = temp_dir().join("node_external_change");
