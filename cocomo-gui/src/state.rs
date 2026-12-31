@@ -15,7 +15,6 @@
 //! for updates.
 
 use std::{
-    cmp::Ordering,
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
@@ -24,13 +23,11 @@ use std::{
 use cocomo_lib::{
     CancellationToken, CompareConfig, ContentCache, CopyOptions,
     DirComparison, DirEntry, DirEntryStatus, Endpoint, FsPair, NodeFileSystem,
-    ScanWarning, SessionConfig, SessionSettings, SessionType,
-    TransferAction, TransferItem, compare_content_pair_node,
-    compare_defaults, compare_directories_node,
-    compare_directories_pair_node, copy_defaults, execute_transfers,
-    filter::{FilterSet, compile_name_filters},
-    resolve_copy_options, resolve_final_target, resolve_follow_links,
-    sanitize_name,
+    ScanWarning, SessionConfig, SessionSettings, SessionType, TransferAction,
+    TransferItem, compare_content_pair_node, compare_defaults,
+    compare_directories_node, compare_directories_pair_node, copy_defaults,
+    execute_transfers, filter::compile_name_filters, resolve_copy_options,
+    resolve_final_target, resolve_follow_links, sanitize_name,
 };
 use gpui::{App, Context, FocusHandle, SharedString};
 use serde::{Deserialize, Serialize};
@@ -40,612 +37,18 @@ use crate::{
     log::{self, LogLevel},
 };
 
-// ---------------------------------------------------------------------------
-// Sorting
-// ---------------------------------------------------------------------------
+mod load;
+mod view;
 
-/// Column a table sort is keyed on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SortKey {
-    /// Comparison status (groups identical, different, and orphan entries).
-    ///
-    /// Not offered by the pane headers (which sort by name, size, and
-    /// date), but kept for callers that order by comparison outcome.
-    #[allow(dead_code)]
-    Status,
-    /// Entry name, case-insensitive.
-    Name,
-    /// Left-side size; entries missing on the left are ordered by their
-    /// right-side size.
-    SizeLeft,
-    /// Right-side size; entries missing on the right are ordered by their
-    /// left-side size.
-    SizeRight,
-    /// Left-side modification time; entries missing on the left are
-    /// ordered by their right-side time.
-    DateLeft,
-    /// Right-side modification time; entries missing on the right are
-    /// ordered by their left-side time.
-    DateRight,
-}
-
-// ---------------------------------------------------------------------------
-// Display filters
-// ---------------------------------------------------------------------------
-
-/// Coarse category an entry belongs to for display filtering.
-///
-/// The three categories cover every [`DirEntryStatus`] bitmap; because an
-/// aggregated directory bitmap can match more than one mask, the category
-/// is resolved by precedence (see [`status_category`]) so the filter
-/// toggles and the status-bar summary counts always agree on where an
-/// entry is counted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusCategory {
-    /// Entry matches on both sides.
-    Same,
-    /// Entry exists on both sides but differs in content or state.
-    Different,
-    /// Entry exists on only one side.
-    Orphan,
-}
-
-/// Map an entry status to its display-filter category.
-///
-/// A status bitmap can intersect several masks (an aggregated directory
-/// carries, e.g., `Equal | LeftOrphan`), so the most informative category
-/// wins with precedence Different > Orphan > Same: a state the user can
-/// act on outranks one-sided content, which in turn outranks equality.
-pub fn status_category(status: &DirEntryStatus) -> StatusCategory {
-    if status
-        .intersects(DirEntryStatus::DIFFERENT | DirEntryStatus::Unresolvable)
-    {
-        StatusCategory::Different
-    } else if status.intersects(DirEntryStatus::ORPHAN) {
-        StatusCategory::Orphan
-    } else {
-        StatusCategory::Same
-    }
-}
-
-/// A status group whose visibility the View menu toggles.
-///
-/// Mirrors the TUI's filter rows: an umbrella target (identical,
-/// different, orphan) covers both of its side-specific sub-bits, a sub
-/// target covers one side. Umbrella state is derived from the show-mask
-/// (checked with `contains`, never stored), so a partial umbrella — one
-/// sub-bit shown, its sibling hidden — reads as filtered out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusFilter {
-    /// Entries that are identical or equal (umbrella over both equal
-    /// bits).
-    Equal,
-    /// Entries that differ, either side newer (umbrella over both
-    /// direction bits).
-    Different,
-    /// The left side has the newer modification date.
-    LeftNewer,
-    /// The right side has the newer modification date.
-    RightNewer,
-    /// Entries that exist on only one side (umbrella over both orphan
-    /// bits).
-    Orphans,
-    /// Entries that exist only on the left side.
-    LeftOnly,
-    /// Entries that exist only on the right side.
-    RightOnly,
-}
-
-impl StatusFilter {
-    /// The show-mask bits this toggle controls.
-    pub fn mask(self) -> DirEntryStatus {
-        match self {
-            Self::Equal => DirEntryStatus::EQUAL,
-            // An unresolvable link is a difference like any other, so
-            // the "different" umbrella covers its bit too.
-            Self::Different => {
-                DirEntryStatus::DIFFERENT | DirEntryStatus::Unresolvable
-            }
-            Self::LeftNewer => DirEntryStatus::LeftNewer,
-            Self::RightNewer => DirEntryStatus::RightNewer,
-            Self::Orphans => DirEntryStatus::ORPHAN,
-            Self::LeftOnly => DirEntryStatus::LeftOrphan,
-            Self::RightOnly => DirEntryStatus::RightOrphan,
-        }
-    }
-
-    /// Whether the given show-mask currently displays this status group.
-    pub fn is_shown(self, show_statuses: DirEntryStatus) -> bool {
-        show_statuses.contains(self.mask())
-    }
-
-    /// The show-mask after toggling this group: an umbrella sets or
-    /// clears both sub-bits together, a sub target flips its one bit.
-    pub fn toggle(self, show_statuses: DirEntryStatus) -> DirEntryStatus {
-        if self.is_shown(show_statuses) {
-            show_statuses.difference(self.mask())
-        } else {
-            show_statuses.union(self.mask())
-        }
-    }
-}
-
-/// A named display-filter combination offered by the toolbar's preset
-/// picker.
-///
-/// Each preset maps to exactly one [`DisplayFilters`] value and to a
-/// glyph in `resources/icons` that previews the combination: two columns
-/// of dots (left and right side) colored by entry state — red newer,
-/// gray older, blue orphan, hollow identical.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilterPreset {
-    /// Every category is visible.
-    All,
-    /// Same and different entries, no orphans.
-    NoOrphans,
-    /// Different and orphan entries, no identical ones.
-    NoSame,
-    /// Only entries that exist on both sides and differ.
-    DiffNoOrphans,
-    /// Only entries that match on both sides.
-    SameOnly,
-    /// Only entries that exist on one side.
-    OrphansOnly,
-    /// Only entries whose left side is the newer one.
-    LeftNewer,
-    /// Only entries whose right side is the newer one.
-    RightNewer,
-    /// Only entries that exist on the left side only.
-    LeftOrphans,
-    /// Only entries that exist on the right side only.
-    RightOrphans,
-    /// Left-newer entries plus left-only orphans.
-    LeftNewerAndOrphans,
-    /// Right-newer entries plus right-only orphans.
-    RightNewerAndOrphans,
-}
-
-impl FilterPreset {
-    /// Every preset in menu order.
-    pub const ALL: [Self; 12] = [
-        Self::All,
-        Self::NoOrphans,
-        Self::NoSame,
-        Self::DiffNoOrphans,
-        Self::SameOnly,
-        Self::OrphansOnly,
-        Self::LeftNewer,
-        Self::RightNewer,
-        Self::LeftOrphans,
-        Self::RightOrphans,
-        Self::LeftNewerAndOrphans,
-        Self::RightNewerAndOrphans,
-    ];
-
-    /// Label shown in the preset menu and on the toolbar trigger.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All entries",
-            Self::NoOrphans => "No orphans",
-            Self::NoSame => "No identical",
-            Self::DiffNoOrphans => "Differences only",
-            Self::SameOnly => "Identical only",
-            Self::OrphansOnly => "Orphans only",
-            Self::LeftNewer => "Left newer",
-            Self::RightNewer => "Right newer",
-            Self::LeftOrphans => "Left orphans",
-            Self::RightOrphans => "Right orphans",
-            Self::LeftNewerAndOrphans => "Left newer and orphans",
-            Self::RightNewerAndOrphans => "Right newer and orphans",
-        }
-    }
-
-    /// Asset paths of the preset's two-column glyph, one SVG per color
-    /// layer, in bottom-to-top stacking order (`older`, `newer`,
-    /// `orphan`, `same`).
-    ///
-    /// Multi-color glyphs are shipped as one layer file per color, all
-    /// sharing the composite's viewBox, so stacking them reproduces the
-    /// full icon (see `resources/icons/README.md`). Single-color glyphs
-    /// are a single layer. [`Self::All`] has no custom glyph and yields
-    /// an empty slice.
-    pub fn icon_layers(self) -> &'static [&'static str] {
-        match self {
-            Self::All => &[],
-            Self::NoOrphans => &[
-                "icons/no-orphans/older.svg",
-                "icons/no-orphans/newer.svg",
-                "icons/no-orphans/same.svg",
-            ],
-            Self::NoSame => &[
-                "icons/no-same/older.svg",
-                "icons/no-same/newer.svg",
-                "icons/no-same/orphan.svg",
-            ],
-            Self::DiffNoOrphans => &[
-                "icons/diff-no-orphans/older.svg",
-                "icons/diff-no-orphans/newer.svg",
-            ],
-            Self::SameOnly => &["icons/same-only.svg"],
-            Self::OrphansOnly => &["icons/orphans-only.svg"],
-            Self::LeftNewer => {
-                &["icons/left-newer/older.svg", "icons/left-newer/newer.svg"]
-            }
-            Self::RightNewer => {
-                &["icons/right-newer/older.svg", "icons/right-newer/newer.svg"]
-            }
-            Self::LeftOrphans => &["icons/left-orphans.svg"],
-            Self::RightOrphans => &["icons/right-orphans.svg"],
-            Self::LeftNewerAndOrphans => &[
-                "icons/left-newer-and-orphans/older.svg",
-                "icons/left-newer-and-orphans/newer.svg",
-                "icons/left-newer-and-orphans/orphan.svg",
-            ],
-            Self::RightNewerAndOrphans => &[
-                "icons/right-newer-and-orphans/older.svg",
-                "icons/right-newer-and-orphans/newer.svg",
-                "icons/right-newer-and-orphans/orphan.svg",
-            ],
-        }
-    }
-
-    /// The display filters this preset selects.
-    pub fn filters(self) -> DisplayFilters {
-        let show_statuses = match self {
-            Self::All => DirEntryStatus::all(),
-            Self::NoOrphans => DirEntryStatus::all() ^ DirEntryStatus::ORPHAN,
-            Self::NoSame => DirEntryStatus::all() ^ DirEntryStatus::EQUAL,
-            Self::DiffNoOrphans => {
-                DirEntryStatus::DIFFERENT | DirEntryStatus::Unresolvable
-            }
-            Self::SameOnly => DirEntryStatus::EQUAL,
-            Self::OrphansOnly => DirEntryStatus::ORPHAN,
-            Self::LeftNewer => DirEntryStatus::LeftNewer,
-            Self::RightNewer => DirEntryStatus::RightNewer,
-            Self::LeftOrphans => DirEntryStatus::LeftOrphan,
-            Self::RightOrphans => DirEntryStatus::RightOrphan,
-            Self::LeftNewerAndOrphans => {
-                DirEntryStatus::LeftNewer | DirEntryStatus::LeftOrphan
-            }
-            Self::RightNewerAndOrphans => {
-                DirEntryStatus::RightNewer | DirEntryStatus::RightOrphan
-            }
-        };
-        DisplayFilters {
-            show_statuses,
-            show_hidden: true,
-        }
-    }
-
-    /// The preset whose status mask equals `filters`, or `None` when the
-    /// current combination is one the picker cannot express. Hidden
-    /// display is not part of a preset, so it does not affect matching.
-    pub fn matching(filters: &DisplayFilters) -> Option<Self> {
-        Self::ALL.into_iter().find(|preset| {
-            preset.filters().show_statuses == filters.show_statuses
-        })
-    }
-}
-
-/// Which entry statuses the table displays.
-///
-/// The mask is the set of status bits to show; an entry is visible when
-/// its status bitmap intersects the mask. Filters are display-only: the
-/// underlying comparison and the summary counts of hidden categories stay
-/// intact, so toggling a filter is always reversible without
-/// re-comparing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DisplayFilters {
-    /// The set of status bits to show.
-    pub show_statuses: DirEntryStatus,
-    /// Whether dot-prefixed entries appear in the table.
-    pub show_hidden: bool,
-}
-
-impl Default for DisplayFilters {
-    fn default() -> Self {
-        Self {
-            show_statuses: DirEntryStatus::all(),
-            show_hidden: true,
-        }
-    }
-}
-
-impl DisplayFilters {
-    /// Whether `entry` appears in the table under these filters.
-    ///
-    /// For directory entries this reads the aggregated bitmap, so a dir
-    /// survives a "differences only" filter exactly when its subtree
-    /// carries a shown status bit. Dot-prefixed entries drop out when
-    /// hidden items are off.
-    pub fn shows_entry(&self, entry: &DirEntry) -> bool {
-        if !self.show_hidden && entry.name.starts_with('.') {
-            return false;
-        }
-        !entry.status.intersection(self.show_statuses).is_empty()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Sorting
-// ---------------------------------------------------------------------------
-
-/// Compute the display order (indices into `entries`) for one tree level.
-///
-/// Entries hidden by `filters` or rejected by `name_filter` are excluded
-/// outright. Directories always pass the name filter so the tree stays
-/// navigable; the pattern applies to files. Directories precede the files
-/// of their level in both directions: the sort key reorders within the
-/// directory and file groups but never scatters a branch through the file
-/// list, so sorting cannot destroy the tree structure. For the size and
-/// date keys an entry missing the sorted side falls back to the other
-/// side's value, so orphans are ordered by the size and date they
-/// actually have; only an entry missing on both sides sorts last. Ties
-/// break on name, which keeps the order stable and predictable across
-/// re-sorts.
-fn compute_display_order(
-    entries: &[DirEntry],
-    key: SortKey,
-    descending: bool,
-    filters: &DisplayFilters,
-    name_filter: Option<&FilterSet>,
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..entries.len())
-        .filter(|&i| entry_visible(&entries[i], filters, name_filter))
-        .collect();
-    order.sort_by(|&a, &b| {
-        let (ea, eb) = (&entries[a], &entries[b]);
-        // Dirs-first is a structural grouping, not a sort: it is not
-        // affected by `descending`, so even a descending sort cannot
-        // interleave the files into the directory run.
-        let group = entry_is_dir(eb).cmp(&entry_is_dir(ea));
-        let ord = match key {
-            SortKey::Status => {
-                apply_direction(ea.status.cmp(&eb.status), descending)
-            }
-            SortKey::Name => {
-                apply_direction(name_cmp(&ea.name, &eb.name), descending)
-            }
-            SortKey::SizeLeft => option_cmp(
-                sort_size(ea, true),
-                sort_size(eb, true),
-                descending,
-            ),
-            SortKey::SizeRight => option_cmp(
-                sort_size(ea, false),
-                sort_size(eb, false),
-                descending,
-            ),
-            SortKey::DateLeft => option_cmp(
-                sort_modified(ea, true),
-                sort_modified(eb, true),
-                descending,
-            ),
-            SortKey::DateRight => option_cmp(
-                sort_modified(ea, false),
-                sort_modified(eb, false),
-                descending,
-            ),
-        };
-        group.then(ord).then_with(|| name_cmp(&ea.name, &eb.name))
-    });
-    order
-}
-
-/// Whether `entry` appears in the table under the status and name filters.
-fn entry_visible(
-    entry: &DirEntry,
-    filters: &DisplayFilters,
-    name_filter: Option<&FilterSet>,
-) -> bool {
-    if !filters.shows_entry(entry) {
-        return false;
-    }
-    match name_filter {
-        // The wildcard pattern matches file names only; hiding a
-        // directory would cut its (possibly matching) children out of
-        // the tree.
-        Some(filter) if !entry_is_dir(entry) => {
-            filter.passes(&entry.name, &entry.status)
-        }
-        _ => true,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tree rows
-// ---------------------------------------------------------------------------
-
-/// One visible row of the mirrored tree panes.
-///
-/// The folder view renders the *current subtree*: rows of the root
-/// comparison plus, below every expanded directory, the rows of its
-/// `sub_entries` comparison. Both panes render the same row list, so
-/// mirrored rows align by construction.
-#[derive(Clone, Debug)]
-pub(crate) struct TreeRow {
-    /// Comparison owning the entry; `None` is the root comparison.
-    parent: Option<Arc<DirComparison>>,
-    /// Index of the entry within its owning comparison.
-    entry_index: usize,
-    /// Tree depth (0 for rows of the current comparison root).
-    depth: usize,
-    /// Path of the entry relative to the comparison root.
-    path: String,
-}
-
-impl TreeRow {
-    /// Tree depth of this row (0 at the comparison root).
-    pub(crate) fn depth(&self) -> usize {
-        self.depth
-    }
-
-    /// Path of the entry relative to the comparison root, used as the
-    /// expansion key.
-    pub(crate) fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// A root-level row pointing at `entry_index`, for tests.
-    #[cfg(test)]
-    pub(crate) fn new_for_test(entry_index: usize, path: &str) -> Self {
-        Self {
-            parent: None,
-            entry_index,
-            depth: 0,
-            path: path.to_string(),
-        }
-    }
-}
-
-/// Whether either side of the entry is a directory.
-fn entry_is_dir(entry: &DirEntry) -> bool {
-    entry.left.as_ref().is_some_and(|l| l.is_dir)
-        || entry.right.as_ref().is_some_and(|r| r.is_dir)
-}
-
-/// The expansion key of an entry: its side path relative to the
-/// comparison root, preferring the left side.
-fn entry_tree_path(entry: &DirEntry) -> String {
-    entry
-        .left
-        .as_ref()
-        .map(|l| l.path.clone())
-        .or_else(|| entry.right.as_ref().map(|r| r.path.clone()))
-        .unwrap_or_else(|| entry.name.clone())
-}
-
-/// Sort, filter, and expansion settings shared by every tree level.
-struct TreeWalk<'a> {
-    key: SortKey,
-    descending: bool,
-    filters: &'a DisplayFilters,
-    name_filter: Option<&'a FilterSet>,
-    expanded: &'a HashSet<String>,
-}
-
-/// Flatten the expanded subtree into display rows, depth-first.
-///
-/// Each level is filtered and sorted on its own, so a filter hides
-/// matching rows at every depth and an expanded directory's children
-/// follow the same order rules as their parent level.
-fn compute_tree_rows(
-    comparison: &DirComparison,
-    key: SortKey,
-    descending: bool,
-    filters: &DisplayFilters,
-    name_filter: Option<&FilterSet>,
-    expanded: &HashSet<String>,
-) -> Vec<TreeRow> {
-    let walk = TreeWalk {
-        key,
-        descending,
-        filters,
-        name_filter,
-        expanded,
-    };
-    let mut rows = Vec::new();
-    collect_tree_rows(None, &comparison.entries, 0, &walk, &mut rows);
-    rows
-}
-
-fn collect_tree_rows(
-    parent: Option<&Arc<DirComparison>>,
-    entries: &[DirEntry],
-    depth: usize,
-    walk: &TreeWalk<'_>,
-    rows: &mut Vec<TreeRow>,
-) {
-    for entry_index in compute_display_order(
-        entries,
-        walk.key,
-        walk.descending,
-        walk.filters,
-        walk.name_filter,
-    ) {
-        let entry = &entries[entry_index];
-        let path = entry_tree_path(entry);
-        rows.push(TreeRow {
-            parent: parent.cloned(),
-            entry_index,
-            depth,
-            path: path.clone(),
-        });
-        if entry_is_dir(entry)
-            && walk.expanded.contains(&path)
-            && let Some(sub) = &entry.sub_entries
-        {
-            collect_tree_rows(Some(sub), &sub.entries, depth + 1, walk, rows);
-        }
-    }
-}
-
-/// Insert the tree paths of every directory in `comparison`, recursing
-/// through the preloaded subtrees. `depth` bounds the recursion (`0`
-/// unlimited); directories at level `depth` are still expanded.
-fn collect_dir_paths(
-    comparison: &DirComparison,
-    depth: usize,
-    out: &mut HashSet<String>,
-) {
-    for entry in &comparison.entries {
-        if entry_is_dir(entry) {
-            out.insert(entry_tree_path(entry));
-            if depth > 1
-                && let Some(sub) = &entry.sub_entries
-            {
-                collect_dir_paths(sub, depth - 1, out);
-            }
-        }
-    }
-}
-
-/// Reverse `ord` when sorting descending.
-fn apply_direction(ord: Ordering, descending: bool) -> Ordering {
-    if descending { ord.reverse() } else { ord }
-}
-
-/// Case-insensitive name ordering.
-fn name_cmp(a: &str, b: &str) -> Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase())
-}
-
-/// Compare optional side values; a missing side always sorts last.
-fn option_cmp<T: Ord>(
-    a: Option<T>,
-    b: Option<T>,
-    descending: bool,
-) -> Ordering {
-    match (a, b) {
-        (Some(x), Some(y)) => apply_direction(x.cmp(&y), descending),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    }
-}
-
-fn side_size(entry: &DirEntry, left: bool) -> Option<u64> {
-    let side = if left { &entry.left } else { &entry.right };
-    side.as_ref().map(|s| s.size)
-}
-
-/// The size to order by: the requested side's, falling back to the other
-/// side so an orphan is ordered by the size it has instead of being
-/// pinned to the end of its level.
-fn sort_size(entry: &DirEntry, left: bool) -> Option<u64> {
-    side_size(entry, left).or_else(|| side_size(entry, !left))
-}
-
-fn side_modified(entry: &DirEntry, left: bool) -> Option<&str> {
-    let side = if left { &entry.left } else { &entry.right };
-    side.as_ref().map(|s| s.modified.as_str())
-}
-
-/// The modified time to order by; like [`sort_size`], an orphan falls
-/// back to the side that exists.
-fn sort_modified(entry: &DirEntry, left: bool) -> Option<&str> {
-    side_modified(entry, left).or_else(|| side_modified(entry, !left))
-}
+pub(crate) use self::view::TreeRow;
+pub use self::view::{
+    DisplayFilters, FilterPreset, SortKey, StatusCategory, StatusFilter,
+    status_category,
+};
+use self::{
+    load::LoadState,
+    view::{ViewState, entry_is_dir, entry_tree_path},
+};
 
 /// Absolute endpoints for an entry's two sides.
 ///
@@ -1175,35 +578,10 @@ pub struct AppState {
     right: Endpoint,
     /// Comparison result, or `None` if not yet loaded.
     comparison: Option<DirComparison>,
-    /// Active column sort key.
-    sort_key: SortKey,
-    /// Whether the active sort is descending.
-    sort_descending: bool,
-    /// Visible tree rows (root entries plus the expanded subtrees).
-    ///
-    /// All row access and selection goes through this list so sorting,
-    /// filtering, and expansion never reorder the underlying comparison
-    /// data.
-    tree_rows: Vec<TreeRow>,
-    /// Root-relative paths of the directories expanded in place.
-    expanded: HashSet<String>,
-    /// Which entry categories the table displays.
-    filters: DisplayFilters,
-    /// Selected row index in display order (the cursor).
-    selected_index: usize,
-    /// Paths of additionally selected rows (multi-select, e.g. Select
-    /// all entries). The cursor row is highlighted through
-    /// `selected_index`, not this set.
-    selected_paths: HashSet<String>,
-    /// Whether a comparison or transfer is currently in progress.
-    loading: bool,
-    /// Label for the in-flight operation, shown while `loading`.
-    busy_label: Option<SharedString>,
-    /// Outcome of the last completed transfer, shown until the next
-    /// navigation or operation.
-    notice: Option<SharedString>,
-    /// Error message, if any.
-    error: Option<String>,
+    /// View-only state: sorting, filtering, expansion, and selection.
+    view: ViewState,
+    /// Load status, notices, errors, and cancellation.
+    load: LoadState,
     /// Session root of the left side; the breadcrumb starts here.
     root_left: Endpoint,
     /// Session root of the right side.
@@ -1212,14 +590,6 @@ pub struct AppState {
     nav_steps: Vec<NavStep>,
     /// Per-session comparison settings.
     settings: SessionSettings,
-    /// Current name-filter pattern shown in the toolbar's Filters combo.
-    ///
-    /// Kept apart from the settings history so an empty (cleared) filter
-    /// does not pollute the history list.
-    filter_current: Option<String>,
-    /// Compiled form of `filter_current`, applied to file rows during
-    /// display-order computation.
-    name_filter: Option<FilterSet>,
     /// Session type.
     session_type: SessionType,
     /// Ancestor endpoint of a folder merge session (`DirMerge`).
@@ -1227,11 +597,6 @@ pub struct AppState {
     /// Per-path merge status derived from the ancestor comparisons of a
     /// folder merge; empty until both ancestor scans complete.
     merge_status: HashMap<String, MergeRowStatus>,
-    /// Monotonic counter that invalidates results of stopped or
-    /// superseded comparison loads.
-    load_revision: u64,
-    /// Cancellation token of the in-flight comparison, if any.
-    cancel_token: Option<CancellationToken>,
     /// Hash cache shared by the metadata scan, the background content
     /// pass, and later reloads of this session.
     content_cache: Arc<ContentCache>,
@@ -1271,34 +636,23 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Self {
         let history = initial_history(&left, &right);
+        let view = ViewState::new(DisplayFilters::default(), None, None);
+        let load = LoadState::new();
         Self {
             focus_handle: cx.focus_handle(),
             title,
             left: left.clone(),
             right: right.clone(),
             comparison: None,
-            sort_key: SortKey::Name,
-            sort_descending: false,
-            tree_rows: Vec::new(),
-            expanded: HashSet::new(),
-            filters: DisplayFilters::default(),
-            selected_index: 0,
-            selected_paths: HashSet::new(),
-            loading: false,
-            busy_label: None,
-            notice: None,
-            error: None,
+            view,
+            load,
             root_left: left,
             root_right: right,
             nav_steps: Vec::new(),
             settings: SessionSettings::default(),
-            filter_current: None,
-            name_filter: None,
             session_type: SessionType::DirCompare,
             center: None,
             merge_status: HashMap::new(),
-            load_revision: 0,
-            cancel_token: None,
             content_cache: Arc::new(ContentCache::default_config()),
             history,
             history_pos: 0,
@@ -1332,34 +686,23 @@ impl AppState {
         } else {
             DisplayFilters::default()
         };
+        let view = ViewState::new(filters, filter_current, name_filter);
+        let load = LoadState::new();
         Self {
             focus_handle: cx.focus_handle(),
             title,
             left: left.clone(),
             right: right.clone(),
             comparison: None,
-            sort_key: SortKey::Name,
-            sort_descending: false,
-            tree_rows: Vec::new(),
-            expanded: HashSet::new(),
-            filters,
-            selected_index: 0,
-            selected_paths: HashSet::new(),
-            loading: false,
-            busy_label: None,
-            notice: None,
-            error: None,
+            view,
+            load,
             root_left: left,
             root_right: right,
             nav_steps: Vec::new(),
             settings: config.settings.clone(),
-            filter_current,
-            name_filter,
             session_type: config.session_type,
             center,
             merge_status: HashMap::new(),
-            load_revision: 0,
-            cancel_token: None,
             content_cache: Arc::new(ContentCache::default_config()),
             history,
             history_pos: 0,
@@ -1397,27 +740,27 @@ impl AppState {
 
     /// Return the selected row index in display order.
     pub fn selected_index(&self) -> usize {
-        self.selected_index
+        self.view.selected_index()
     }
 
     /// Return the active column sort key.
     pub fn sort_key(&self) -> SortKey {
-        self.sort_key
+        self.view.sort_key()
     }
 
     /// Whether the active sort is descending.
     pub fn is_sort_descending(&self) -> bool {
-        self.sort_descending
+        self.view.is_sort_descending()
     }
 
     /// Return the active display filters.
     pub fn filters(&self) -> DisplayFilters {
-        self.filters
+        self.view.filters()
     }
 
     /// Whether dot-prefixed entries appear in the table.
     pub fn show_hidden(&self) -> bool {
-        self.filters.show_hidden
+        self.view.show_hidden()
     }
 
     /// Whether the selected entry is a directory on either side, for the
@@ -1446,47 +789,42 @@ impl AppState {
 
     /// Return the label for the in-flight operation, if any.
     pub fn busy_label(&self) -> Option<&str> {
-        self.busy_label.as_deref()
+        self.load.busy_label()
     }
 
     /// Return the outcome of the last completed transfer, if any.
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.load.notice()
     }
 
     /// Whether a comparison is currently in progress.
     pub fn is_loading(&self) -> bool {
-        self.loading
+        self.load.is_loading()
     }
 
     /// Return the error message, if any.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.load.error()
     }
 
     /// Return the entry at a display-order position, if any.
     pub fn entry_at(&self, display_index: usize) -> Option<&DirEntry> {
-        let row = self.tree_rows.get(display_index)?;
-        let entries = match &row.parent {
-            Some(sub) => &sub.entries,
-            None => &self.comparison.as_ref()?.entries,
-        };
-        entries.get(row.entry_index)
+        self.view.entry_at(self.comparison.as_ref(), display_index)
     }
 
     /// Return the tree row at a display-order position, if any.
     pub(crate) fn row_at(&self, display_index: usize) -> Option<&TreeRow> {
-        self.tree_rows.get(display_index)
+        self.view.row_at(display_index)
     }
 
     /// Whether the directory with this root-relative path is expanded.
     pub fn is_expanded(&self, path: &str) -> bool {
-        self.expanded.contains(path)
+        self.view.is_expanded(path)
     }
 
     /// Return the currently selected entry, if any.
     pub fn selected_entry(&self) -> Option<&DirEntry> {
-        self.entry_at(self.selected_index)
+        self.view.selected_entry(self.comparison.as_ref())
     }
 
     /// Whether the selected entry exists on the left, so its left path
@@ -1527,14 +865,14 @@ impl AppState {
 
     /// Return the number of visible tree rows.
     pub fn entry_count(&self) -> usize {
-        self.tree_rows.len()
+        self.view.entry_count()
     }
 
     /// Summary counts over the visible (filtered) rows, so the status
     /// bar describes what the panes actually show.
     pub fn visible_summary(&self) -> StatusSummary {
         StatusSummary::from_entries(
-            (0..self.tree_rows.len()).filter_map(|i| self.entry_at(i)),
+            (0..self.view.tree_rows.len()).filter_map(|i| self.entry_at(i)),
         )
     }
 
@@ -1632,7 +970,7 @@ impl AppState {
     /// the revision guard, so the previously displayed comparison stays
     /// visible until fresh results arrive.
     pub fn load_comparison(&mut self, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.load.loading {
             return;
         }
         // A side without a path (a session started from a single CLI
@@ -1644,14 +982,14 @@ impl AppState {
             return;
         }
 
-        self.loading = true;
-        self.busy_label = Some("scanning…".into());
-        self.error = None;
+        self.load.loading = true;
+        self.load.busy_label = Some("scanning…".into());
+        self.load.error = None;
         self.merge_status.clear();
-        self.load_revision += 1;
-        let revision = self.load_revision;
+        self.load.load_revision += 1;
+        let revision = self.load.load_revision;
         let token = CancellationToken::new();
-        self.cancel_token = Some(token.clone());
+        self.load.cancel_token = Some(token.clone());
         cx.notify();
 
         let left = self.left.clone();
@@ -1723,7 +1061,7 @@ impl AppState {
                     state.update(cx, |state, cx| {
                         // Drop results of a load that was stopped or
                         // superseded; the stop path already logged.
-                        if revision != state.load_revision {
+                        if revision != state.load.load_revision {
                             return;
                         }
                         match result {
@@ -1731,8 +1069,10 @@ impl AppState {
                                 let count = comparison.entries.len();
                                 let warnings = comparison.warnings.clone();
                                 state.comparison = Some(comparison);
-                                state.recompute_display_order();
-                                state.selected_index = 0;
+                                state.view.recompute_display_order(
+                                    state.comparison.as_ref(),
+                                );
+                                state.view.selected_index = 0;
                                 state.start_merge_scan(cx);
                                 state.surface_comparison_warnings(
                                     &warnings, cx,
@@ -1751,17 +1091,17 @@ impl AppState {
                                     // flag.
                                     state.start_content_pass(revision, cx);
                                 } else {
-                                    state.cancel_token = None;
-                                    state.loading = false;
-                                    state.busy_label = None;
+                                    state.load.cancel_token = None;
+                                    state.load.loading = false;
+                                    state.load.busy_label = None;
                                     cx.notify();
                                 }
                             }
                             Err(e) => {
-                                state.cancel_token = None;
-                                state.loading = false;
-                                state.busy_label = None;
-                                state.error =
+                                state.load.cancel_token = None;
+                                state.load.loading = false;
+                                state.load.busy_label = None;
+                                state.load.error =
                                     Some(format!("Comparison failed: {e}"));
                                 log::push(
                                     LogLevel::Error,
@@ -1798,7 +1138,7 @@ impl AppState {
         }
         let left = self.left.clone();
         let right = self.right.clone();
-        let revision = self.load_revision;
+        let revision = self.load.load_revision;
         let weak = cx.entity().downgrade();
 
         let follow_links = self.resolved_follow_links();
@@ -1856,7 +1196,7 @@ impl AppState {
                     entity.update(cx, |state, cx| {
                         // A newer load owns the row model; drop this
                         // scan's results.
-                        if revision != state.load_revision {
+                        if revision != state.load.load_revision {
                             return;
                         }
                         match result {
@@ -1891,7 +1231,7 @@ impl AppState {
                                 cx.notify();
                             }
                             Err(e) => {
-                                state.error =
+                                state.load.error =
                                     Some(format!("Merge scan failed: {e}"));
                                 log::push(
                                     LogLevel::Error,
@@ -1924,7 +1264,10 @@ impl AppState {
         for warning in warnings {
             log::push(
                 LogLevel::Warning,
-                format!("Comparison warning: {}", format_scan_warning(warning)),
+                format!(
+                    "Comparison warning: {}",
+                    format_scan_warning(warning)
+                ),
                 cx,
             );
         }
@@ -1934,7 +1277,7 @@ impl AppState {
         } else {
             format!("{} comparison warnings: {first}", warnings.len())
         };
-        self.notice = Some(notice.into());
+        self.load.notice = Some(notice.into());
     }
 
     /// Refine the displayed comparison with content hashes in the background.
@@ -1947,17 +1290,17 @@ impl AppState {
     /// selection following the same entry by name.
     fn start_content_pass(&mut self, revision: u64, cx: &mut Context<Self>) {
         let (Some(comparison), Some(token)) =
-            (self.comparison.clone(), self.cancel_token.clone())
+            (self.comparison.clone(), self.load.cancel_token.clone())
         else {
-            self.cancel_token = None;
-            self.loading = false;
-            self.busy_label = None;
+            self.load.cancel_token = None;
+            self.load.loading = false;
+            self.load.busy_label = None;
             cx.notify();
             return;
         };
         // Keep `loading` set: the status bar shows the progress label
         // and transfers wait for the pass to finish.
-        self.busy_label = Some("comparing content…".into());
+        self.load.busy_label = Some("comparing content…".into());
         cx.notify();
 
         log::push(LogLevel::Info, "Background content comparison started", cx);
@@ -2029,12 +1372,12 @@ impl AppState {
                         };
                         state.update(cx, |state, cx| {
                             // Ignore late events after stop or reload.
-                            if revision != state.load_revision
-                                || !state.loading
+                            if revision != state.load.load_revision
+                                || !state.load.loading
                             {
                                 return;
                             }
-                            state.busy_label = Some(
+                            state.load.busy_label = Some(
                                 format!("comparing content {done}/{total}")
                                     .into(),
                             );
@@ -2061,12 +1404,12 @@ impl AppState {
                     state.update(cx, |state, cx| {
                         // A stopped or superseded pass leaves the
                         // displayed comparison as it is.
-                        if revision != state.load_revision {
+                        if revision != state.load.load_revision {
                             return;
                         }
-                        state.loading = false;
-                        state.busy_label = None;
-                        state.cancel_token = None;
+                        state.load.loading = false;
+                        state.load.busy_label = None;
+                        state.load.cancel_token = None;
                         match result {
                             Ok(comparison) => {
                                 // Selection follows the same entry by
@@ -2075,13 +1418,13 @@ impl AppState {
                                     .selected_entry()
                                     .map(|e| e.name.clone());
                                 state.comparison = Some(comparison);
-                                state.recompute_display_order();
-                                state.selected_index = selected_name
-                                    .as_deref()
-                                    .and_then(|name| {
-                                        state.display_index_of_name(name)
-                                    })
-                                    .unwrap_or(0);
+                                state.view.recompute_display_order(
+                                    state.comparison.as_ref(),
+                                );
+                                state.view.select_name(
+                                    state.comparison.as_ref(),
+                                    selected_name.as_deref(),
+                                );
                                 log::push(
                                     LogLevel::Info,
                                     format!(
@@ -2093,7 +1436,7 @@ impl AppState {
                                 );
                             }
                             Err(e) => {
-                                state.notice = Some(
+                                state.load.notice = Some(
                                     format!(
                                         "Content comparison failed, showing \
                                          metadata only: {e}"
@@ -2122,15 +1465,9 @@ impl AppState {
     /// tokio side; the revision guard drops whatever result the task
     /// still delivers.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if !self.loading {
+        if !self.load.stop() {
             return;
         }
-        self.load_revision += 1;
-        if let Some(token) = self.cancel_token.take() {
-            token.cancel();
-        }
-        self.loading = false;
-        self.busy_label = None;
         log::push(LogLevel::Info, "Comparison aborted", cx);
         cx.notify();
     }
@@ -2142,54 +1479,35 @@ impl AppState {
 
     /// Select a row by display-order index, dropping any multi-selection.
     pub fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.tree_rows.len() {
-            self.move_cursor(index, cx);
+        if self.view.select_row(index) {
+            cx.notify();
         }
-    }
-
-    /// Move the cursor to `index`, clearing the multi-selection set so
-    /// the single-row selection model stays coherent.
-    fn move_cursor(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.selected_index = index;
-        self.selected_paths.clear();
-        cx.notify();
     }
 
     /// Whether the row is the cursor row or part of the multi-selection.
     pub fn is_row_selected(&self, row_ix: usize) -> bool {
-        if self.selected_index == row_ix {
-            return true;
-        }
-        self.tree_rows
-            .get(row_ix)
-            .is_some_and(|row| self.selected_paths.contains(row.path()))
+        self.view.is_row_selected(row_ix)
     }
 
     /// Select every visible entry (the Edit ▸ Select all entries
     /// command). The cursor stays put; the other visible rows join the
     /// highlight set until the next cursor move or recompute.
     pub fn select_all_entries(&mut self, cx: &mut Context<Self>) {
-        self.selected_paths = self
-            .tree_rows
-            .iter()
-            .map(|row| row.path().to_string())
-            .collect();
+        self.view.select_all_entries();
         cx.notify();
     }
 
     /// Navigate down by one row.
     pub fn select_next(&mut self, cx: &mut Context<Self>) {
-        if self.selected_index + 1 < self.tree_rows.len() {
-            let index = self.selected_index + 1;
-            self.move_cursor(index, cx);
+        if self.view.select_next() {
+            cx.notify();
         }
     }
 
     /// Navigate up by one row.
     pub fn select_previous(&mut self, cx: &mut Context<Self>) {
-        if self.selected_index > 0 {
-            let index = self.selected_index - 1;
-            self.move_cursor(index, cx);
+        if self.view.select_previous() {
+            cx.notify();
         }
     }
 
@@ -2209,24 +1527,11 @@ impl AppState {
     /// Move the selection `direction` rows to the next non-`Same` entry,
     /// wrapping around the visible list.
     fn select_difference(&mut self, direction: isize, cx: &mut Context<Self>) {
-        let len = self.tree_rows.len() as isize;
-        if len == 0 {
-            return;
-        }
-        let start = self.selected_index as isize;
-        // A full turn covers every visible row, including wrapping back
-        // to the start; landing on the current row is a deliberate no-op.
-        for offset in 1..=len {
-            let index = (start + direction * offset).rem_euclid(len) as usize;
-            let Some(status) = self.entry_at(index).map(|e| e.status) else {
-                continue;
-            };
-            if status_category(&status) != StatusCategory::Same {
-                if index != self.selected_index {
-                    self.move_cursor(index, cx);
-                }
-                return;
-            }
+        if self
+            .view
+            .select_difference(self.comparison.as_ref(), direction)
+        {
+            cx.notify();
         }
     }
 
@@ -2328,8 +1633,8 @@ impl AppState {
         self.nav_steps.push(step);
         self.left = left;
         self.right = right;
-        self.notice = None;
-        self.expanded.clear();
+        self.load.notice = None;
+        self.view.expanded.clear();
         self.record_history();
         self.load_comparison(cx);
     }
@@ -2358,8 +1663,8 @@ impl AppState {
         } else {
             return;
         }
-        self.notice = None;
-        self.expanded.clear();
+        self.load.notice = None;
+        self.view.expanded.clear();
         self.record_history();
         self.load_comparison(cx);
     }
@@ -2380,8 +1685,8 @@ impl AppState {
         );
         self.left = left;
         self.right = right;
-        self.notice = None;
-        self.expanded.clear();
+        self.load.notice = None;
+        self.view.expanded.clear();
         self.record_history();
         self.load_comparison(cx);
     }
@@ -2397,7 +1702,7 @@ impl AppState {
     /// comparison computes the old orientation, so it is aborted rather
     /// than kept running.
     pub fn swap_sides(&mut self, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.load.loading {
             self.stop(cx);
         }
         self.swap_sides_in_place();
@@ -2411,7 +1716,7 @@ impl AppState {
                 other => other,
             };
         }
-        self.notice = None;
+        self.load.notice = None;
         self.record_history();
         log::push(
             LogLevel::Info,
@@ -2424,12 +1729,8 @@ impl AppState {
         );
         // The cursor follows the same entry by name across the
         // recomputation, as for filter and expansion changes.
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
+        self.view
+            .recompute_keeping_selection(self.comparison.as_ref());
         cx.notify();
     }
 
@@ -2500,8 +1801,8 @@ impl AppState {
         );
         self.left = left;
         self.right = right;
-        self.notice = None;
-        self.expanded.clear();
+        self.load.notice = None;
+        self.view.expanded.clear();
         self.load_comparison(cx);
     }
 
@@ -2549,8 +1850,8 @@ impl AppState {
         self.nav_steps.clear();
         self.left = self.root_left.clone();
         self.right = self.root_right.clone();
-        self.notice = None;
-        self.expanded.clear();
+        self.load.notice = None;
+        self.view.expanded.clear();
         log::push(
             LogLevel::Info,
             format!(
@@ -2602,7 +1903,7 @@ impl AppState {
             .filter(|e| e.name_conflict)
             .map(|e| e.name.clone());
         if let Some(name) = conflict {
-            self.notice = Some(
+            self.load.notice = Some(
                 format!(
                     "Skipped \"{name}\": a file and a directory share this \
                      name"
@@ -2615,7 +1916,7 @@ impl AppState {
 
     /// Show `message` in the status bar until the next operation.
     pub fn set_notice(&mut self, message: String, cx: &mut Context<Self>) {
-        self.notice = Some(message.into());
+        self.load.set_notice(message);
         cx.notify();
     }
 
@@ -2720,13 +2021,13 @@ impl AppState {
         done: &'static str,
         cx: &mut Context<Self>,
     ) {
-        if self.loading {
+        if self.load.loading {
             return;
         }
         let name = items.first().map(|i| i.name.clone()).unwrap_or_default();
-        self.loading = true;
-        self.busy_label = Some(busy.into());
-        self.notice = None;
+        self.load.loading = true;
+        self.load.busy_label = Some(busy.into());
+        self.load.notice = None;
         cx.notify();
 
         // Both endpoints are moved into the task so the provider borrows
@@ -2771,9 +2072,9 @@ impl AppState {
                 async_app.update(|cx| {
                     if let Some(state) = weak.upgrade() {
                         state.update(cx, |state, cx| {
-                            state.loading = false;
-                            state.busy_label = None;
-                            state.notice = Some(match result {
+                            state.load.loading = false;
+                            state.load.busy_label = None;
+                            state.load.notice = Some(match result {
                                 Ok(()) => {
                                     let message = format!("{done} \"{name}\"");
                                     log::push(
@@ -2808,7 +2109,7 @@ impl AppState {
 
     /// Reload the current comparison.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.notice = None;
+        self.load.notice = None;
         self.load_comparison(cx);
     }
 
@@ -2863,12 +2164,12 @@ impl AppState {
         + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.loading {
+        if self.load.loading {
             return;
         }
-        self.loading = true;
-        self.busy_label = Some(busy.into());
-        self.notice = None;
+        self.load.loading = true;
+        self.load.busy_label = Some(busy.into());
+        self.load.notice = None;
         cx.notify();
 
         let join_handle = crate::runtime::spawn_on_tokio(async move {
@@ -2885,9 +2186,9 @@ impl AppState {
                 async_app.update(|cx| {
                     let Some(state) = weak.upgrade() else { return };
                     state.update(cx, |state, cx| {
-                        state.loading = false;
-                        state.busy_label = None;
-                        state.notice = Some(match result {
+                        state.load.loading = false;
+                        state.load.busy_label = None;
+                        state.load.notice = Some(match result {
                             Ok(()) => {
                                 let message = done.to_string();
                                 log::push(LogLevel::Info, message.clone(), cx);
@@ -3111,18 +2412,18 @@ impl AppState {
 
     /// Execute a whole-comparison sync run and re-compare afterwards.
     pub fn run_sync(&mut self, kind: SyncKind, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.load.loading {
             return;
         }
         let Some((items, skipped_newer)) = self.sync_plan(kind) else {
-            self.notice = Some("Nothing to synchronize".into());
+            self.load.notice = Some("Nothing to synchronize".into());
             cx.notify();
             return;
         };
         let count = items.len();
-        self.loading = true;
-        self.busy_label = Some(format!("{}…", kind.label()).into());
-        self.notice = None;
+        self.load.loading = true;
+        self.load.busy_label = Some(format!("{}…", kind.label()).into());
+        self.load.notice = None;
         cx.notify();
 
         let left = self.left.clone();
@@ -3164,9 +2465,9 @@ impl AppState {
                 async_app.update(|cx| {
                     let Some(state) = weak.upgrade() else { return };
                     state.update(cx, |state, cx| {
-                        state.loading = false;
-                        state.busy_label = None;
-                        state.notice = Some(match result {
+                        state.load.loading = false;
+                        state.load.busy_label = None;
+                        state.load.notice = Some(match result {
                             Ok(succeeded) => {
                                 let mut message = format!(
                                     "{}: {succeeded}/{count} operations",
@@ -3209,18 +2510,7 @@ impl AppState {
     /// not row index), matching the data-table guidance to keep selection
     /// stable across reordering.
     pub fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
-        if self.sort_key == key {
-            self.sort_descending = !self.sort_descending;
-        } else {
-            self.sort_key = key;
-            self.sort_descending = false;
-        }
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
+        self.view.set_sort(self.comparison.as_ref(), key);
         cx.notify();
     }
 
@@ -3246,13 +2536,8 @@ impl AppState {
         {
             return;
         }
-        self.filters.show_statuses = filter.toggle(self.filters.show_statuses);
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
+        self.view
+            .toggle_status_filter(self.comparison.as_ref(), filter);
         cx.notify();
     }
 
@@ -3260,7 +2545,7 @@ impl AppState {
     /// or `None` when the combination is custom (reachable through the
     /// View menu's filter toggles).
     pub fn filter_preset(&self) -> Option<FilterPreset> {
-        FilterPreset::matching(&self.filters)
+        self.view.filter_preset()
     }
 
     /// Apply a display-filter preset from the toolbar's picker.
@@ -3273,54 +2558,31 @@ impl AppState {
         preset: FilterPreset,
         cx: &mut Context<Self>,
     ) {
-        // Presets select a status group only; hidden display is a
-        // separate dimension the user set independently.
-        let mut filters = preset.filters();
-        filters.show_hidden = self.filters.show_hidden;
-        if filters == self.filters {
-            return;
+        if self
+            .view
+            .set_filter_preset(self.comparison.as_ref(), preset)
+        {
+            cx.notify();
         }
-        self.filters = filters;
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
-        cx.notify();
     }
 
     /// Toggle the display of hidden (dot-prefixed) entries, keeping the
     /// selection on the same entry when it stays visible.
     pub fn toggle_show_hidden(&mut self, cx: &mut Context<Self>) {
-        self.filters.show_hidden = !self.filters.show_hidden;
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
+        self.view.toggle_show_hidden(self.comparison.as_ref());
         cx.notify();
     }
 
     /// Reset every display filter: all status bits and hidden entries.
     pub fn show_all_filters(&mut self, cx: &mut Context<Self>) {
-        if self.filters == DisplayFilters::default() {
-            return;
+        if self.view.show_all_filters(self.comparison.as_ref()) {
+            cx.notify();
         }
-        self.filters = DisplayFilters::default();
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
-        cx.notify();
     }
 
     /// The current name-filter pattern shown in the Filters combo.
     pub fn filter_pattern(&self) -> Option<&str> {
-        self.filter_current.as_deref()
+        self.view.filter_pattern()
     }
 
     /// The entered filter patterns, oldest first (persisted in the
@@ -3347,13 +2609,11 @@ impl AppState {
             return;
         }
         self.settings.filter_rules = rules;
-        self.recompile_name_filter(cx);
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
+        self.view.reapply_filter(
+            self.comparison.as_ref(),
+            &self.settings.filter_rules,
+            cx,
+        );
         cx.notify();
     }
 
@@ -3370,15 +2630,15 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let pattern = pattern.trim();
-        if self.filter_current.as_deref() == Some(pattern) {
+        if self.view.filter_pattern() == Some(pattern) {
             return;
         }
-        self.filter_current = if pattern.is_empty() {
-            None
-        } else {
-            Some(pattern.to_string())
-        };
-        self.recompile_name_filter(cx);
+        self.view.set_filter_pattern(
+            self.comparison.as_ref(),
+            (!pattern.is_empty()).then(|| pattern.to_string()),
+            &self.settings.filter_rules,
+            cx,
+        );
         if !pattern.is_empty()
             && self.settings.name_filter.last().map(String::as_str)
                 != Some(pattern)
@@ -3390,86 +2650,13 @@ impl AppState {
         } else {
             log::push(LogLevel::Info, format!("Filter set: {pattern}"), cx);
         }
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
         cx.notify();
-    }
-
-    /// Recompile [`Self::name_filter`] from the current quick pattern
-    /// and the filter editor rules, logging any glob compilation issues.
-    fn recompile_name_filter(&mut self, cx: &mut Context<Self>) {
-        let pattern = self.filter_current.clone().unwrap_or_default();
-        self.name_filter =
-            compile_name_filters(&pattern, &self.settings.filter_rules);
-        if let Some(filter) = &self.name_filter
-            && !filter.compilation_errors().is_empty()
-        {
-            log::push(
-                LogLevel::Warning,
-                format!(
-                    "Filter pattern issues: {}",
-                    filter.compilation_errors().join("; ")
-                ),
-                cx,
-            );
-        }
-    }
-
-    /// Display-order position of the entry with the given name.
-    fn display_index_of_name(&self, name: &str) -> Option<usize> {
-        self.tree_rows
-            .iter()
-            .position(|row| self.entry_name_at_row(row) == name)
-    }
-
-    /// Name of the entry a tree row points at.
-    fn entry_name_at_row<'a>(&'a self, row: &'a TreeRow) -> &'a str {
-        let entries = match &row.parent {
-            Some(sub) => &sub.entries,
-            None => {
-                return self
-                    .comparison
-                    .as_ref()
-                    .and_then(|c| c.entries.get(row.entry_index))
-                    .map_or("", |e| e.name.as_str());
-            }
-        };
-        entries.get(row.entry_index).map_or("", |e| e.name.as_str())
-    }
-
-    /// Recompute the visible tree rows from the comparison, sort,
-    /// filters, and expansion set. The multi-selection is dropped because
-    /// the visible row set changed.
-    fn recompute_display_order(&mut self) {
-        self.selected_paths.clear();
-        self.tree_rows = self.comparison.as_ref().map_or_else(Vec::new, |c| {
-            compute_tree_rows(
-                c,
-                self.sort_key,
-                self.sort_descending,
-                &self.filters,
-                self.name_filter.as_ref(),
-                &self.expanded,
-            )
-        });
     }
 
     /// Expand or collapse the directory with the given root-relative
     /// path, keeping the selection on the same entry by name.
     pub fn toggle_expanded(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.expanded.remove(path) {
-            self.expanded.insert(path.to_string());
-        }
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
+        self.view.toggle_expanded(self.comparison.as_ref(), path);
         cx.notify();
     }
 
@@ -3482,49 +2669,23 @@ impl AppState {
         expanded: bool,
         cx: &mut Context<Self>,
     ) {
-        let changed = if expanded {
-            self.expanded.insert(path.to_string())
-        } else {
-            self.expanded.remove(path)
-        };
-        if !changed {
-            return;
+        if self
+            .view
+            .set_dir_expanded(self.comparison.as_ref(), path, expanded)
+        {
+            cx.notify();
         }
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
-        cx.notify();
     }
 
     /// Expand every directory in the loaded tree.
     pub fn expand_all(&mut self, cx: &mut Context<Self>) {
-        self.apply_expansion(usize::MAX, cx);
+        self.view.expand_all(self.comparison.as_ref());
+        cx.notify();
     }
 
     /// Collapse every expanded directory.
     pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
-        self.apply_expansion(0, cx);
-    }
-
-    /// Rebuild the expansion set to the directories within `depth`
-    /// levels (`0` collapses everything, `usize::MAX` expands
-    /// everything), keeping the selection on the same entry by name.
-    fn apply_expansion(&mut self, depth: usize, cx: &mut Context<Self>) {
-        self.expanded.clear();
-        if depth > 0
-            && let Some(comparison) = &self.comparison
-        {
-            collect_dir_paths(comparison, depth, &mut self.expanded);
-        }
-        let selected_name = self.selected_entry().map(|e| e.name.clone());
-        self.recompute_display_order();
-        self.selected_index = selected_name
-            .as_deref()
-            .and_then(|name| self.display_index_of_name(name))
-            .unwrap_or(0);
+        self.view.collapse_all(self.comparison.as_ref());
         cx.notify();
     }
 
@@ -3532,20 +2693,7 @@ impl AppState {
     /// become unselected and vice versa. The cursor row counts as
     /// selected.
     pub fn invert_selection(&mut self, cx: &mut Context<Self>) {
-        let cursor_path = self
-            .tree_rows
-            .get(self.selected_index)
-            .map(|row| row.path().to_string());
-        for row in &self.tree_rows {
-            let path = row.path();
-            let was_selected = self.selected_paths.contains(path)
-                || cursor_path.as_deref() == Some(path);
-            if was_selected {
-                self.selected_paths.remove(path);
-            } else {
-                self.selected_paths.insert(path.to_string());
-            }
-        }
+        self.view.invert_selection();
         cx.notify();
     }
 
@@ -3554,18 +2702,14 @@ impl AppState {
     /// pattern and the editor rules, so this selects what the filter
     /// leaves visible. Directories stay out of the selection.
     pub fn select_by_filter(&mut self, cx: &mut Context<Self>) {
-        self.selected_paths = self.visible_file_paths().into_iter().collect();
+        self.view.select_by_filter(self.comparison.as_ref());
         cx.notify();
     }
 
     /// Root-relative paths of every visible file row, in display order
     /// (the Sessions ▸ Export filenames command writes these).
     pub fn visible_file_paths(&self) -> Vec<String> {
-        (0..self.tree_rows.len())
-            .filter_map(|i| self.entry_at(i))
-            .filter(|e| !entry_is_dir(e))
-            .map(entry_tree_path)
-            .collect()
+        self.view.visible_file_paths(self.comparison.as_ref())
     }
 
     /// Point `side` at `path`, keeping the other side, and re-compare.
@@ -3589,8 +2733,8 @@ impl AppState {
         self.root_left = self.left.clone();
         self.root_right = self.right.clone();
         self.nav_steps.clear();
-        self.notice = None;
-        self.expanded.clear();
+        self.load.notice = None;
+        self.view.expanded.clear();
         self.record_history();
         self.load_comparison(cx);
     }
@@ -3638,19 +2782,24 @@ impl AppState {
         comparison: DirComparison,
     ) {
         self.comparison = Some(comparison);
-        self.recompute_display_order();
-        self.selected_index = 0;
+        self.view.recompute_display_order(self.comparison.as_ref());
+        self.view.selected_index = 0;
     }
 
     /// Whether the auto-load has been triggered.
     #[allow(dead_code)]
     pub fn auto_loaded(&self) -> bool {
-        self.comparison.is_some() || self.loading || self.error.is_some()
+        self.comparison.is_some()
+            || self.load.loading
+            || self.load.error.is_some()
     }
 
     /// Mark auto-load as triggered and start loading if not already done.
     pub fn trigger_auto_load(&mut self, cx: &mut Context<Self>) {
-        if !self.loading && self.comparison.is_none() && self.error.is_none() {
+        if !self.load.loading
+            && self.comparison.is_none()
+            && self.load.error.is_none()
+        {
             self.load_comparison(cx);
         }
     }
@@ -3732,6 +2881,7 @@ mod tests {
     use gpui::{AppContext as _, TestAppContext};
 
     use super::*;
+    use crate::state::view::compute_display_order;
 
     fn info(path: &str, size: u64, modified: &str) -> EntryInfo {
         EntryInfo {
@@ -4648,15 +3798,15 @@ mod tests {
             // The sample has no left-newer entry, so the preset hides
             // every row before the swap.
             state.set_filter_preset(FilterPreset::LeftNewer, cx);
-            assert!(state.tree_rows.is_empty());
+            assert!(state.view.tree_rows.is_empty());
 
             state.swap_sides(cx);
 
             // No reload: the displayed comparison was mirrored in place.
-            assert!(!state.loading);
+            assert!(!state.load.loading);
             // delta.txt was right-newer and is now the only visible
             // left-newer row.
-            assert_eq!(state.tree_rows.len(), 1);
+            assert_eq!(state.view.tree_rows.len(), 1);
             let entry = state.selected_entry().unwrap();
             assert_eq!(entry.name, "delta.txt");
             assert_eq!(entry.status, DirEntryStatus::LeftNewer);
@@ -4992,13 +4142,12 @@ mod tests {
             assert!(notice.contains("../evil\\e[31m.txt"));
             assert!(!notice.contains('\u{1b}'));
         });
-        let logged: Vec<(LogLevel, String)> = cx
-            .update(|cx| {
-                cx.global::<crate::log::LogBuffer>()
-                    .entries()
-                    .map(|entry| (entry.level, entry.message.to_string()))
-                    .collect()
-            });
+        let logged: Vec<(LogLevel, String)> = cx.update(|cx| {
+            cx.global::<crate::log::LogBuffer>()
+                .entries()
+                .map(|entry| (entry.level, entry.message.to_string()))
+                .collect()
+        });
         assert_eq!(
             logged
                 .iter()
@@ -5031,9 +4180,9 @@ mod tests {
 
         state.update(cx, |state, cx| {
             // Simulate an in-flight load without spawning the real task.
-            state.loading = true;
-            state.busy_label = Some("scanning…".into());
-            state.cancel_token = Some(CancellationToken::new());
+            state.load.loading = true;
+            state.load.busy_label = Some("scanning…".into());
+            state.load.cancel_token = Some(CancellationToken::new());
             let entries_before = state.entry_count();
 
             state.stop(cx);
@@ -5270,16 +4419,16 @@ mod tests {
         });
 
         state.update(cx, |state, cx| {
-            state.loading = true;
+            state.load.loading = true;
             // Pre-cancel the token so the pass aborts deterministically
             // in its Err arm with FsError::Cancelled, the only failure
             // mode compare_content_pair_node has.
             let token = CancellationToken::new();
             token.cancel();
-            state.cancel_token = Some(token);
+            state.load.cancel_token = Some(token);
             // Keep load_revision unchanged so the pass reaches the Err
             // arm instead of the superseded-load early return.
-            let revision = state.load_revision;
+            let revision = state.load.load_revision;
             state.start_content_pass(revision, cx);
         });
 
