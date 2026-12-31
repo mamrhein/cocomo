@@ -352,11 +352,11 @@ fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
 /// swap between the collision check and the open cannot redirect the write
 /// to a different inode.
 ///
-/// The values are the platform headers', octal as they are spelled there
-/// (`asm-generic/fcntl.h` on Linux and Android, `fcntl.h` on the BSDs and
-/// Apple platforms): an unknown bit is not ignored by `open`, it fails the
-/// whole call with `EINVAL`, so a mistyped constant turns every atomic write
-/// into an error.
+/// The values are the platform headers' (`asm-generic/fcntl.h` on Linux
+/// and Android, `sys/fcntl.h` on the BSDs and Apple platforms, which spells
+/// `O_NOFOLLOW` as `0x100`): an unknown bit is not ignored by `open`, it
+/// fails the whole call with `EINVAL`, so a mistyped constant turns every
+/// atomic write into an error.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const O_NOFOLLOW: i32 = 0o400000;
 /// Whether the platform offers a usable `O_NOFOLLOW` open flag.
@@ -377,7 +377,7 @@ pub(crate) const HAS_O_NOFOLLOW: bool = true;
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-pub(crate) const O_NOFOLLOW: i32 = 0o100;
+pub(crate) const O_NOFOLLOW: i32 = 0o400;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
