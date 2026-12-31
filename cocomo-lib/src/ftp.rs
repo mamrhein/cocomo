@@ -171,10 +171,10 @@ fn ftps_client_config() -> ClientConfig {
 
 /// Mode for an FTP file handle.
 enum FtpFileMode {
-    /// Opened for reading; data is loaded on first read.
+    /// Opened for reading; content is loaded at open time.
     Read {
-        /// Buffered file content. `None` means not yet loaded.
-        data: Option<Vec<u8>>,
+        /// Buffered file content.
+        data: Vec<u8>,
         /// Read position within the buffered data.
         pos: usize,
     },
@@ -184,7 +184,7 @@ enum FtpFileMode {
 
 /// A file handle backed by an FTP connection.
 ///
-/// For reads, the entire file is downloaded on first access and served from
+/// For reads, the entire file is downloaded at open time and served from
 /// memory. For writes, data is buffered and uploaded on `shutdown` or `drop`.
 struct FtpFile {
     /// Shared reference to the FTP filesystem provider.
@@ -247,20 +247,11 @@ impl AsyncRead for FtpFile {
             return Poll::Ready(Ok(()));
         };
 
-        let bytes = match data {
-            None => {
-                // Data not yet loaded; signal pending so the async path
-                // (via the FsFile methods) can load it.
-                return Poll::Pending;
-            }
-            Some(b) => b,
-        };
-
-        if *pos >= bytes.len() {
+        if *pos >= data.len() {
             return Poll::Ready(Ok(()));
         }
 
-        let remaining = &bytes[*pos..];
+        let remaining = &data[*pos..];
         let to_copy = std::cmp::min(remaining.len(), buf.remaining());
         buf.put_slice(&remaining[..to_copy]);
         *pos += to_copy;
@@ -878,12 +869,17 @@ impl FtpFs {
         let meta = self.metadata(path).await?;
 
         let ftp_file = match mode {
-            OpenMode::Read => FtpFile {
-                fs: Arc::new(self.clone()),
-                path: path.to_path_buf(),
-                meta,
-                mode: FtpFileMode::Read { data: None, pos: 0 },
-            },
+            OpenMode::Read => {
+                // Fetch eagerly so fetch errors surface here and the handle
+                // can serve reads without needing a waker.
+                let data = self.load_file_data(path).await?;
+                FtpFile {
+                    fs: Arc::new(self.clone()),
+                    path: path.to_path_buf(),
+                    meta,
+                    mode: FtpFileMode::Read { data, pos: 0 },
+                }
+            }
             OpenMode::Write | OpenMode::Append => {
                 let write_meta = Metadata::file(0, Utc::now());
                 FtpFile {
@@ -1996,9 +1992,81 @@ mod tests {
 
     use std::sync::atomic::AtomicBool;
 
-    use tokio::{io::AsyncWriteExt, net::tcp::OwnedWriteHalf, sync::Notify};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+        net::tcp::OwnedWriteHalf,
+        sync::Notify,
+    };
 
     use crate::test_support::{FTP_TEST_TIMEOUT, TestFtpServer, data_file};
+
+    /// Start a scripted server that serves `data` from offset 0 (or the
+    /// `REST` offset) and reports its length to `SIZE`.
+    async fn start_blob_server(data: Vec<u8>) -> TestFtpServer {
+        let size = data.len();
+        let body = {
+            let full = data;
+            move |offset: u64, mut stream: OwnedWriteHalf| {
+                let full = full.clone();
+                async move {
+                    let from = usize::try_from(offset).unwrap_or(usize::MAX);
+                    if from < full.len() {
+                        let _ = stream.write_all(&full[from..]).await;
+                    }
+                }
+            }
+        };
+        TestFtpServer::start_with_size(body, size).await
+    }
+
+    /// Serve FTP metadata commands for a 4-byte file, but refuse data
+    /// connections with `425` so fetch-on-open fails.
+    async fn start_pasv_failing_server() -> u16 {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("failed to bind test FTP server");
+        let port = listener.local_addr().expect("local addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (read_half, mut writer) = stream.into_split();
+                    let mut reader = tokio::io::BufReader::new(read_half);
+                    if writer.write_all(b"220 test server\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        {
+                            return;
+                        }
+                        let cmd = line.trim_end_matches("\r\n");
+                        let (name, _arg) =
+                            cmd.split_once(' ').unwrap_or((cmd, ""));
+                        let reply = match name.to_ascii_uppercase().as_str() {
+                            "USER" | "PASS" => "230 logged in\r\n",
+                            "TYPE" => "200 Type set\r\n",
+                            "PWD" => "257 \"/\"\r\n",
+                            "CWD" => "550 Not a directory\r\n",
+                            "SIZE" => "213 4\r\n",
+                            "PASV" => "425 No data connection\r\n",
+                            _ => "502 Command not implemented\r\n",
+                        };
+                        if writer.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
 
     async fn wait_for(flag: &AtomicBool) {
         tokio::time::timeout(FTP_TEST_TIMEOUT, async {
@@ -2222,5 +2290,111 @@ mod tests {
         .expect("read ok");
         assert!(got.is_empty());
         assert_eq!(server.retr_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn ftpfs_open_read_completes_through_async_read() {
+        // Regression test for issue #182: `FtpFile::poll_read` returned
+        // `Poll::Pending` without registering a waker, so generic async
+        // readers hung forever.
+        let data = data_file(4096);
+        let server = start_blob_server(data.clone()).await;
+        let fs = FtpFs::new("test", server.config());
+        let mut file = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.open(Path::new("/blob.bin"), OpenMode::Read),
+        )
+        .await
+        .expect("open blocked")
+        .expect("open ok");
+        let mut got = Vec::new();
+        tokio::time::timeout(FTP_TEST_TIMEOUT, file.read_to_end(&mut got))
+            .await
+            .expect("async read hung without a waker")
+            .expect("read ok");
+        assert_eq!(got, data);
+    }
+
+    #[tokio::test]
+    async fn ftpfs_open_read_returns_eof_and_empty_after_complete() {
+        let data = data_file(1024);
+        let server = start_blob_server(data.clone()).await;
+        let fs = FtpFs::new("test", server.config());
+        let mut file = fs
+            .open(Path::new("/blob.bin"), OpenMode::Read)
+            .await
+            .expect("open ok");
+
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).await.expect("first read ok");
+        assert_eq!(got, data);
+
+        // Reading after the content is exhausted yields EOF and no bytes.
+        let mut tail = Vec::new();
+        let n = file.read_to_end(&mut tail).await.expect("second read ok");
+        assert_eq!(n, 0);
+        assert!(tail.is_empty());
+
+        // A zero-length buffer read at EOF makes no progress.
+        let mut probe = [0u8; 8];
+        let n = file.read(&mut probe).await.expect("eof read ok");
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn ftpfs_open_read_empty_file_completes() {
+        let server = start_blob_server(Vec::new()).await;
+        let fs = FtpFs::new("test", server.config());
+        let mut file = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.open(Path::new("/empty.bin"), OpenMode::Read),
+        )
+        .await
+        .expect("open blocked")
+        .expect("open ok");
+
+        let mut got = Vec::new();
+        let n =
+            tokio::time::timeout(FTP_TEST_TIMEOUT, file.read_to_end(&mut got))
+                .await
+                .expect("empty read blocked")
+                .expect("read ok");
+        assert_eq!(n, 0);
+        assert!(got.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ftpfs_open_read_propagates_fetch_error() {
+        let port = start_pasv_failing_server().await;
+        let config = FtpConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "user".into(),
+            password: "pass".into(),
+            tls: false,
+            root_path: None,
+        };
+        let fs = FtpFs::new("test", config);
+        let node_id = fs.resolve_path(Path::new("/blob.bin")).await.unwrap();
+        let result = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.open_node(FileId::new(*node_id.get()), OpenMode::Read),
+        )
+        .await
+        .expect("open_node blocked");
+        let err = match result {
+            Ok(_) => panic!("fetch failure must surface from open"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                FsError::Io {
+                    operation: FsOperation::Read,
+                    ..
+                }
+            ),
+            "expected read fetch error, got: {err:?}"
+        );
     }
 }
