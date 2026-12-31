@@ -327,6 +327,10 @@ impl<'a, N> FsPair<'a, N, N> {
 ///   single-side operations run against the provider addressing their side.
 /// * `options` - POSIX `cp`-like preservation behavior for executed copies;
 ///   see [`CopyOptions`].
+///
+/// A batch that writes to a read-only destination is rejected once up front:
+/// the result reports every item as failed with a single read-only error,
+/// and no item is attempted.
 pub async fn execute_transfers<L, R>(
     items: &[TransferItem],
     left_path: &Path,
@@ -338,6 +342,33 @@ where
     L: crate::fs::WritableFileSystem<Nid = u64>,
     R: crate::fs::WritableFileSystem<Nid = u64>,
 {
+    // Check write capability once per destination side before running any
+    // item, so a mixed batch cannot partially apply before hitting a
+    // read-only provider.
+    match pair {
+        FsPair::Shared(fs) => {
+            if let Some(item) = items.first()
+                && let Err(error) = fs.check_writable(FsOperation::Write)
+            {
+                return preflight_failure(items, item, error);
+            }
+        }
+        FsPair::Separate(left, right) => {
+            if let Some(item) =
+                items.iter().find(|item| writes_left_side(item.action))
+                && let Err(error) = left.check_writable(FsOperation::Write)
+            {
+                return preflight_failure(items, item, error);
+            }
+            if let Some(item) =
+                items.iter().find(|item| writes_right_side(item.action))
+                && let Err(error) = right.check_writable(FsOperation::Write)
+            {
+                return preflight_failure(items, item, error);
+            }
+        }
+    }
+
     let mut result = TransferResult::default();
 
     for item in items {
@@ -359,6 +390,47 @@ where
     }
 
     result
+}
+
+/// Whether `action` writes to the left side of an [`FsPair::Separate`].
+fn writes_left_side(action: TransferAction) -> bool {
+    matches!(
+        action,
+        TransferAction::CopyLeft
+            | TransferAction::DeleteLeft
+            | TransferAction::MoveLeft
+            | TransferAction::MoveRight
+    )
+}
+
+/// Whether `action` writes to the right side of an [`FsPair::Separate`].
+fn writes_right_side(action: TransferAction) -> bool {
+    matches!(
+        action,
+        TransferAction::CopyRight
+            | TransferAction::DeleteRight
+            | TransferAction::MoveLeft
+            | TransferAction::MoveRight
+    )
+}
+
+/// Build the batch result for a read-only destination refusal: no item ran,
+/// every item counts as failed, and the read-only error is reported once
+/// against the item that would write the read-only side.
+fn preflight_failure(
+    items: &[TransferItem],
+    item: &TransferItem,
+    error: FsError,
+) -> TransferResult {
+    TransferResult {
+        succeeded: 0,
+        failed: items.len(),
+        errors: vec![TransferFailure {
+            action: item.action,
+            path: item_rel(item).to_owned(),
+            error,
+        }],
+    }
 }
 
 /// Execute a single transfer item against the provider pair.
@@ -1191,7 +1263,7 @@ mod tests {
     use super::*;
     use crate::{
         CompareConfig, DirEntry, DirEntryStatus, EntryInfo, LocalFs, MockFs,
-        Provider,
+        Provider, ZipFs,
         compare::compare_directories_node,
         error::Result,
         file::FsFile,
@@ -3366,6 +3438,188 @@ mod tests {
         assert_eq!(
             mock_content(&dst, "/dst/big.bin").await,
             content.as_slice()
+        );
+    }
+
+    /// Write a minimal ZIP archive with one file entry and return its path.
+    fn write_test_zip(dir: &Path, name: &str, content: &[u8]) -> PathBuf {
+        use std::io::Write as _;
+
+        let path = dir.join("archive.zip");
+        let mut zw =
+            ::zip::ZipWriter::new(fs_err::File::create(&path).unwrap());
+        let opts = ::zip::write::SimpleFileOptions::default();
+        zw.start_file(name, opts).unwrap();
+        zw.write_all(content).unwrap();
+        zw.finish().unwrap();
+        path
+    }
+
+    fn assert_read_only_failure(result: &TransferResult, failed: usize) {
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.failed, failed);
+        assert_eq!(result.errors.len(), 1);
+        match &result.errors[0].error {
+            FsError::Io {
+                operation, message, ..
+            } => {
+                assert_eq!(*operation, FsOperation::Write);
+                assert!(
+                    message.contains("read-only"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected an Io read-only error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_from_zip_to_local_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_test_zip(dir.path(), "hello.txt", b"from zip");
+        let zip = Provider::Zip(ZipFs::open(&archive).unwrap());
+        let local_root = dir.path().join("local");
+        fs_err::create_dir_all(&local_root).unwrap();
+        let local = LocalFs::new("local");
+
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "hello.txt".to_string(),
+            false,
+            "hello.txt".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            Path::new("/"),
+            &local_root,
+            FsPair::Separate(&zip, &local),
+            &CopyOptions::default(),
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "copy from archive should succeed: {:?}",
+            result.errors
+        );
+        assert_eq!(
+            fs_err::read_to_string(local_root.join("hello.txt")).unwrap(),
+            "from zip"
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_into_zip_provider_are_rejected_at_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_test_zip(dir.path(), "hello.txt", b"from zip");
+        let zip = Provider::Zip(ZipFs::open(&archive).unwrap());
+        let local_root = dir.path().join("local");
+        fs_err::create_dir_all(&local_root).unwrap();
+        fs_err::write(local_root.join("new.txt"), b"new").unwrap();
+        let local = LocalFs::new("local");
+
+        for (action, name) in [
+            (TransferAction::CopyLeft, "new.txt"),
+            (TransferAction::MoveLeft, "new.txt"),
+            (TransferAction::DeleteLeft, "hello.txt"),
+        ] {
+            let items = vec![TransferItem::new(
+                action,
+                name.to_string(),
+                false,
+                name.to_string(),
+            )];
+            let result = execute_transfers(
+                &items,
+                Path::new("/"),
+                &local_root,
+                FsPair::Separate(&zip, &local),
+                &CopyOptions::default(),
+            )
+            .await;
+            assert_read_only_failure(&result, 1);
+        }
+
+        // The right side is checked with the same capability hook.
+        let items = vec![TransferItem::new(
+            TransferAction::CopyRight,
+            "new.txt".to_string(),
+            false,
+            "new.txt".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            &local_root,
+            Path::new("/"),
+            FsPair::Separate(&local, &zip),
+            &CopyOptions::default(),
+        )
+        .await;
+        assert_read_only_failure(&result, 1);
+
+        // A shared provider reaches the same boundary check.
+        let items = vec![TransferItem::new(
+            TransferAction::DeleteLeft,
+            "hello.txt".to_string(),
+            false,
+            "hello.txt".to_string(),
+        )];
+        let result = execute_transfers(
+            &items,
+            Path::new("/"),
+            Path::new("/"),
+            FsPair::shared(&zip),
+            &CopyOptions::default(),
+        )
+        .await;
+        assert_read_only_failure(&result, 1);
+
+        assert_eq!(
+            fs_err::read_to_string(local_root.join("new.txt")).unwrap(),
+            "new"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_with_read_only_side_performs_no_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_test_zip(dir.path(), "hello.txt", b"from zip");
+        let zip = Provider::Zip(ZipFs::open(&archive).unwrap());
+        let local_root = dir.path().join("local");
+        fs_err::create_dir_all(&local_root).unwrap();
+        fs_err::write(local_root.join("local.txt"), b"to zip").unwrap();
+        let local = LocalFs::new("local");
+
+        let items = vec![
+            TransferItem::new(
+                TransferAction::CopyRight,
+                "hello.txt".to_string(),
+                false,
+                "hello.txt".to_string(),
+            ),
+            TransferItem::new(
+                TransferAction::CopyLeft,
+                "local.txt".to_string(),
+                false,
+                "local.txt".to_string(),
+            ),
+        ];
+        let result = execute_transfers(
+            &items,
+            Path::new("/"),
+            &local_root,
+            FsPair::Separate(&zip, &local),
+            &CopyOptions::default(),
+        )
+        .await;
+
+        // The allowed copy must not have run before the read-only rejection.
+        assert_read_only_failure(&result, 2);
+        assert_eq!(result.errors[0].action, TransferAction::CopyLeft);
+        assert_eq!(result.errors[0].path, "local.txt");
+        assert!(
+            !local_root.join("hello.txt").exists(),
+            "the allowed copy must not be applied once the batch is rejected"
         );
     }
 }
