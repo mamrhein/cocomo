@@ -1036,7 +1036,6 @@ fn profile_matches_endpoint<S: SecretState>(
 impl NodeFileSystem for Provider {
     type FsId = u64;
     type Nid = u64;
-    type Error = FsError;
 
     fn id(&self) -> FileSystemId<Self::FsId> {
         match self {

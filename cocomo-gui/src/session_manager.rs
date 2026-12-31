@@ -35,7 +35,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
-    Endpoint, FsError, ProviderRef, Session, SessionConfig, SessionSettings,
+    Endpoint, ProviderRef, Session, SessionConfig, SessionSettings,
     SessionType, default_session_dir, sanitize_session_file_name,
 };
 use gpui::{
@@ -55,7 +55,7 @@ use crate::{
 /// Type-erased node filesystem, matching what [`Session`] accepts.
 #[allow(dead_code)]
 type AnyNodeFs =
-    dyn cocomo_lib::fs::NodeFileSystem<Nid = u64, FsId = u64, Error = FsError>;
+    dyn cocomo_lib::fs::NodeFileSystem<Nid = u64, FsId = u64>;
 
 /// A single open tab in the GUI.
 ///

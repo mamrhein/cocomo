@@ -850,7 +850,6 @@ impl LocalFs {
 impl NodeFileSystem for LocalFs {
     type FsId = u64;
     type Nid = u64;
-    type Error = FsError;
 
     fn id(&self) -> FileSystemId<Self::FsId> {
         self.fs_id

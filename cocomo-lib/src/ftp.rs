@@ -1180,7 +1180,6 @@ impl FtpFs {
 impl NodeFileSystem for FtpFs {
     type FsId = u64;
     type Nid = u64;
-    type Error = FsError;
 
     fn id(&self) -> FileSystemId<Self::FsId> {
         self.fs_id

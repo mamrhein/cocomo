@@ -637,7 +637,6 @@ mod tests {
     impl NodeFileSystem for FailingReadDirNode {
         type FsId = u64;
         type Nid = u64;
-        type Error = FsError;
 
         fn id(&self) -> FileSystemId<Self::FsId> {
             self.0.id()

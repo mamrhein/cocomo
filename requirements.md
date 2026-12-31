@@ -179,7 +179,6 @@ I/O uses node identifiers.
 pub trait NodeFileSystem: Send + Sync {
     type FsId: Copy + Eq + Hash + Debug + Default;
     type Nid: Copy + Eq + Hash + Debug + Default;
-    type Error: Into<FsError>;
 
     fn id(&self) -> FileSystemId<Self::FsId>;
     fn label(&self) -> &str;

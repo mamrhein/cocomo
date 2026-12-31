@@ -740,7 +740,6 @@ impl fmt::Debug for ZipFs {
 impl NodeFileSystem for ZipFs {
     type FsId = u64;
     type Nid = u64;
-    type Error = FsError;
 
     fn id(&self) -> FileSystemId<Self::FsId> {
         self.fs_id

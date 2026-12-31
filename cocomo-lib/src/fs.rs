@@ -33,8 +33,11 @@ use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
+// Only referenced by intra-doc links in the trait documentation.
+#[allow(unused_imports)]
+use crate::error::FsError;
 use crate::{
-    error::{FsError, Result},
+    error::Result,
     file::FsFile,
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
@@ -156,9 +159,6 @@ pub trait NodeFileSystem: Send + Sync {
     /// across `await` points and inside `Send` streams), hence the `Send`
     /// bound.
     type Nid: Copy + Eq + Hash + Debug + Default + Send;
-
-    /// Provider-specific error type, convertible into [`FsError`].
-    type Error: Into<FsError>;
 
     /// Return the filesystem instance identifier.
     fn id(&self) -> FileSystemId<Self::FsId>;

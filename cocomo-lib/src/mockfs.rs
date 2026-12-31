@@ -859,7 +859,6 @@ impl MockFs {
 impl NodeFileSystem for MockFs {
     type FsId = u64;
     type Nid = u64;
-    type Error = FsError;
 
     fn id(&self) -> FileSystemId<Self::FsId> {
         self.fs_id

@@ -40,7 +40,7 @@ use crate::{
     Result,
     atomic::{self, FilePermissions},
     config::config_dir,
-    error::{FsError, FsOperation},
+    error::FsOperation,
     fs::{CopyOptions, NodeFileSystem},
     identity::NodeId,
     text::{TextCompareSettings, WhitespaceMode},
@@ -48,10 +48,9 @@ use crate::{
 
 /// Type alias for a type-erased node-based filesystem.
 ///
-/// All current backends use `u64` for both filesystem and node IDs, and
-/// `FsError` as the error type. This alias enables trait objects so sessions
-/// can hold heterogeneous providers.
-type AnyNodeFs = dyn NodeFileSystem<Nid = u64, FsId = u64, Error = FsError>;
+/// All current backends use `u64` for both filesystem and node IDs. This
+/// alias enables trait objects so sessions can hold heterogeneous providers.
+type AnyNodeFs = dyn NodeFileSystem<Nid = u64, FsId = u64>;
 
 /// Type alias for a resolved node ID in a session.
 type SessionNodeId = NodeId<u64>;
