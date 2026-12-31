@@ -82,6 +82,7 @@ pub mod merge;
 pub mod meta;
 pub mod mockfs;
 pub mod node;
+mod node_cache;
 pub mod patch;
 pub mod profile;
 pub mod provider;
