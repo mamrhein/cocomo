@@ -39,7 +39,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::hash_map::DefaultHasher,
     ffi::OsStr,
     fmt,
     future::Future,
@@ -48,10 +48,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -84,6 +81,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, SymlinkTarget},
+    node_cache::NodeCache,
     profile::ProviderType,
     provider::ProviderKey,
 };
@@ -613,12 +611,8 @@ pub struct SftpFs {
     config: SftpConfig,
     /// SFTP session, protected by a mutex. `None` means not connected.
     pub(crate) connection: tokio::sync::Mutex<Option<SftpSession>>,
-    /// Node cache: node ID \u{2192} node.
-    nodes: parking_lot::RwLock<HashMap<u64, Arc<Node>>>,
-    /// Reverse lookup: absolute path \u{2192} node ID.
-    path_to_id: parking_lot::RwLock<HashMap<PathBuf, u64>>,
-    /// Monotonically increasing counter for node ID generation.
-    next_id: AtomicU64,
+    /// Node ID cache keyed by path and ID.
+    cache: NodeCache,
 }
 
 impl SftpFs {
@@ -647,9 +641,7 @@ impl SftpFs {
             fs_id: FileSystemId::new(fs_id_val),
             config,
             connection: tokio::sync::Mutex::new(None),
-            nodes: parking_lot::RwLock::new(HashMap::new()),
-            path_to_id: parking_lot::RwLock::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
+            cache: NodeCache::new(),
         }
     }
 
@@ -661,11 +653,6 @@ impl SftpFs {
     /// Return the structured key naming the source of this instance.
     pub fn provider_key(&self) -> &ProviderKey {
         &self.key
-    }
-
-    /// Generate a new unique node ID.
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     // ── Connection management ──
@@ -931,42 +918,6 @@ impl SftpFs {
             Node::file(name, path.to_path_buf(), meta.clone())
                 .with_parent(parent_id)
         }
-    }
-
-    /// Cache a node and return its ID. If the path is already cached, return
-    /// the existing ID without replacing the node.
-    fn cache_node(&self, node: Node) -> u64 {
-        let path = node.path().to_path_buf();
-        // Check if already cached (under write lock).
-        {
-            let ptid = self.path_to_id.write();
-            if let Some(&id) = ptid.get(&path) {
-                return id;
-            }
-        }
-
-        let id = self.alloc_id();
-        let arc_node = Arc::new(node);
-        {
-            let mut nodes = self.nodes.write();
-            nodes.insert(id, arc_node.clone());
-        }
-        {
-            let mut ptid = self.path_to_id.write();
-            ptid.insert(path, id);
-        }
-        id
-    }
-
-    /// Lookup a node ID from a path in the cache. Returns `None` if not
-    /// cached.
-    fn lookup_path(&self, path: &Path) -> Option<u64> {
-        self.path_to_id.read().get(path).copied()
-    }
-
-    /// Resolve the parent directory ID for a node path, if a parent exists.
-    fn resolve_parent_id(&self, path: &Path) -> Option<u64> {
-        path.parent().and_then(|p| self.lookup_path(p))
     }
 
     // ── Server operations ──
@@ -1412,8 +1363,8 @@ impl NodeFileSystem for SftpFs {
 
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
         // Check cache first.
-        if let Some(id) = self.lookup_path(path) {
-            let node = self.nodes.read().get(&id).cloned();
+        if let Some(id) = self.cache.lookup_path(path) {
+            let node = self.cache.get(id);
             return match node {
                 Some(n) if n.is_deleted() => Err(FsError::StaleNode),
                 Some(_) => Ok(NodeId::new(id)),
@@ -1423,10 +1374,10 @@ impl NodeFileSystem for SftpFs {
 
         // lstat the path to determine node kind without following symlinks.
         let meta = self.lstat_path(path).await?;
-        let parent_id = self.resolve_parent_id(path);
+        let parent_id = self.cache.resolve_parent_id(path);
 
         let node = self.build_node(path, &meta, parent_id).await;
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(NodeId::new(id))
     }
@@ -1461,17 +1412,13 @@ impl NodeFileSystem for SftpFs {
     }
 
     fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
-        let nodes = self.nodes.read();
-        match nodes.get(id.get()).cloned() {
+        match self.cache.get(*id.get()) {
             Some(node) if node.is_deleted() => Err(FsError::StaleNode),
             Some(node) => Ok(node),
-            None => {
-                drop(nodes);
-                Err(FsError::not_found_with_message(
-                    PathBuf::from("(unknown node)"),
-                    "node is not in the cache",
-                ))
-            }
+            None => Err(FsError::not_found_with_message(
+                PathBuf::from("(unknown node)"),
+                "node is not in the cache",
+            )),
         }
     }
 
@@ -1485,15 +1432,14 @@ impl NodeFileSystem for SftpFs {
         id: NodeId<Self::Nid>,
         hash: String,
     ) -> Result<()> {
-        let mut nodes = self.nodes.write();
-        let Some(arc) = nodes.get_mut(id.get()) else {
-            return Err(FsError::not_found_with_message(
+        if self.cache.modify(*id.get(), |node| node.set_cached_hash(hash)) {
+            Ok(())
+        } else {
+            Err(FsError::not_found_with_message(
                 PathBuf::from("(unknown node)"),
                 "node is not in the cache",
-            ));
-        };
-        Arc::make_mut(arc).set_cached_hash(hash);
-        Ok(())
+            ))
+        }
     }
 
     async fn read_dir_node(&self, dir_id: DirId<Self::Nid>) -> Result<()> {
@@ -1525,16 +1471,12 @@ impl NodeFileSystem for SftpFs {
             let node = self
                 .build_node(&entry_path, &meta, Some(*dir_id.get()))
                 .await;
-            self.cache_node(node);
+            self.cache.cache_node(node);
         }
 
         // Update the directory node's children.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(dir_id.get()) {
-                Arc::make_mut(arc).set_children(child_names);
-            }
-        }
+        self.cache
+            .modify(*dir_id.get(), |node| node.set_children(child_names));
 
         Ok(())
     }
@@ -1599,7 +1541,7 @@ impl WritableFileSystem for SftpFs {
         let node = self
             .build_node(&file_path, &meta, Some(*parent.get()))
             .await;
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(FileId::new(id))
     }
@@ -1619,7 +1561,7 @@ impl WritableFileSystem for SftpFs {
         let meta = self.lstat_path(&dir_path).await?;
         let node =
             self.build_node(&dir_path, &meta, Some(*parent.get())).await;
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(DirId::new(id))
     }
@@ -1641,7 +1583,7 @@ impl WritableFileSystem for SftpFs {
         let node = self
             .build_node(&link_path, &meta, Some(*parent.get()))
             .await;
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(NodeId::new(id))
     }
@@ -1657,9 +1599,7 @@ impl WritableFileSystem for SftpFs {
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time.
         let meta = self.lstat_path(node.path()).await?;
-        if let Some(arc) = self.nodes.write().get_mut(id.get()) {
-            Arc::make_mut(arc).set_metadata(meta);
-        }
+        self.cache.modify(*id.get(), |node| node.set_metadata(meta));
         Ok(())
     }
 
@@ -1711,9 +1651,7 @@ impl WritableFileSystem for SftpFs {
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time (mirrors `write_node`).
         let meta = self.lstat_path(path).await?;
-        if let Some(arc) = self.nodes.write().get_mut(id.get()) {
-            Arc::make_mut(arc).set_metadata(meta);
-        }
+        self.cache.modify(*id.get(), |node| node.set_metadata(meta));
         Ok(())
     }
 
@@ -1727,18 +1665,13 @@ impl WritableFileSystem for SftpFs {
         let path = node.path().to_path_buf();
 
         // Tombstone the node.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        self.cache.tombstone(*id.get());
 
         // Remove from the SFTP server.
         self.remove(&path).await?;
 
         // Remove from cache.
-        self.path_to_id.write().remove(&path);
+        self.cache.remove_path(&path);
 
         Ok(())
     }
@@ -1748,25 +1681,13 @@ impl WritableFileSystem for SftpFs {
         let path = node.path().to_path_buf();
 
         // Tombstone the node.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        self.cache.tombstone(*id.get());
 
         // Remove recursively from the SFTP server.
         self.remove_all_impl(&path).await?;
 
         // Clean up cache entries for this path and its children.
-        {
-            let mut ptid = self.path_to_id.write();
-            let prefix = path.to_string_lossy().to_string();
-            ptid.retain(|p, _| {
-                let pstr = p.to_string_lossy();
-                !pstr.starts_with(&prefix)
-            });
-        }
+        self.cache.remove_subtree(&path);
 
         Ok(())
     }
@@ -1785,19 +1706,7 @@ impl WritableFileSystem for SftpFs {
         self.rename(&old_path, &new_path).await?;
 
         // Update cache: remove old entries, insert new node.
-        {
-            let mut ptid = self.path_to_id.write();
-            ptid.remove(&old_path);
-            ptid.insert(new_path.clone(), *id.get());
-        }
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                let n = Arc::make_mut(arc);
-                n.set_name(new_name.to_os_string());
-                n.set_path(new_path);
-            }
-        }
+        self.cache.rename_path(&old_path, &new_path, *id.get());
 
         Ok(())
     }
@@ -1844,13 +1753,8 @@ impl WritableFileSystem for SftpFs {
         self.rename(&src_path, &dst_path).await?;
 
         // Tombstone the source and update cache.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(src.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
-        self.path_to_id.write().remove(&src_path);
+        self.cache.tombstone(*src.get());
+        self.cache.remove_path(&src_path);
 
         // Resolve the destination into the cache.
         self.resolve_path(&dst_path).await
@@ -1865,11 +1769,7 @@ impl Clone for SftpFs {
             fs_id: self.fs_id,
             config: self.config.clone(),
             connection: tokio::sync::Mutex::new(None),
-            nodes: parking_lot::RwLock::new(self.nodes.read().clone()),
-            path_to_id: parking_lot::RwLock::new(
-                self.path_to_id.read().clone(),
-            ),
-            next_id: AtomicU64::new(self.next_id.load(Ordering::Relaxed)),
+            cache: self.cache.clone(),
         }
     }
 }
@@ -2102,13 +2002,25 @@ mod tests {
     }
 
     #[test]
-    fn sftpfs_alloc_id_is_monotonic() {
+    fn sftpfs_cache_node_allocates_increasing_ids() {
         let config = make_config();
         let fs = SftpFs::new("test", config);
 
-        let id1 = fs.alloc_id();
-        let id2 = fs.alloc_id();
-        let id3 = fs.alloc_id();
+        let id1 = fs.cache.cache_node(Node::file(
+            "a".into(),
+            PathBuf::from("/a"),
+            Metadata::file(1, Utc::now()),
+        ));
+        let id2 = fs.cache.cache_node(Node::file(
+            "b".into(),
+            PathBuf::from("/b"),
+            Metadata::file(1, Utc::now()),
+        ));
+        let id3 = fs.cache.cache_node(Node::file(
+            "c".into(),
+            PathBuf::from("/c"),
+            Metadata::file(1, Utc::now()),
+        ));
 
         assert_eq!(id1, 1);
         assert_eq!(id2, 2);
@@ -2126,7 +2038,7 @@ mod tests {
             path.clone(),
             Metadata::file(100, Utc::now()),
         );
-        let id1 = fs.cache_node(node1);
+        let id1 = fs.cache.cache_node(node1);
 
         // Caching the same path should return the same ID.
         let node2 = Node::file(
@@ -2134,14 +2046,11 @@ mod tests {
             path.clone(),
             Metadata::file(200, Utc::now()),
         );
-        let id2 = fs.cache_node(node2);
+        let id2 = fs.cache.cache_node(node2);
 
         assert_eq!(id1, id2);
         // The original node data should be preserved (size should be 100).
-        let cached_size = {
-            let guard = fs.nodes.read();
-            guard.get(&id1).unwrap().metadata().size
-        };
+        let cached_size = fs.cache.get(id1).unwrap().metadata().size;
         assert_eq!(cached_size, 100);
     }
 
@@ -2150,7 +2059,7 @@ mod tests {
         let config = make_config();
         let fs = SftpFs::new("test", config);
 
-        assert!(fs.lookup_path(Path::new("/nonexistent")).is_none());
+        assert!(fs.cache.lookup_path(Path::new("/nonexistent")).is_none());
     }
 
     #[test]
@@ -2197,15 +2106,10 @@ mod tests {
             path.clone(),
             Metadata::file(100, Utc::now()),
         );
-        let id = fs.cache_node(node);
+        let id = fs.cache.cache_node(node);
 
         // Tombstone the node.
-        {
-            let mut nodes = fs.nodes.write();
-            if let Some(arc) = nodes.get_mut(&id) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        fs.cache.tombstone(id);
 
         let result = fs.get_node(NodeId::new(id));
         assert!(matches!(result, Err(FsError::StaleNode)));
@@ -2222,7 +2126,7 @@ mod tests {
             path.clone(),
             Metadata::file(100, Utc::now()),
         );
-        let id = fs.cache_node(node);
+        let id = fs.cache.cache_node(node);
 
         assert!(
             fs.get_node(NodeId::new(id))
@@ -2253,7 +2157,7 @@ mod tests {
             path.clone(),
             Metadata::file(100, Utc::now()),
         );
-        let id = fs.cache_node(node);
+        let id = fs.cache.cache_node(node);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(fs.read_dir_node(DirId::new(id)));
@@ -2286,7 +2190,7 @@ mod tests {
         assert!(!path.is_dir());
         let node =
             Node::directory("dir".into(), path, Metadata::dir(Utc::now()));
-        let id = fs.cache_node(node);
+        let id = fs.cache.cache_node(node);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let result = rt.block_on(fs.read_dir_node(DirId::new(id)));

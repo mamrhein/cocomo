@@ -26,7 +26,7 @@
 //! [`FtpConfig`].
 
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::hash_map::DefaultHasher,
     ffi::OsStr,
     fmt,
     hash::{Hash, Hasher},
@@ -34,10 +34,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -62,6 +59,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind},
+    node_cache::NodeCache,
     profile::ProviderType,
     provider::ProviderKey,
     stream::read_to_stream,
@@ -409,12 +407,8 @@ pub struct FtpFs {
     /// the rustls configuration, and an unboxed stream would bloat every
     /// `Provider` enum instance.
     pub(crate) connection: tokio::sync::Mutex<Option<Box<FtpStream>>>,
-    /// Node cache: node ID \u{2192} node.
-    nodes: parking_lot::RwLock<HashMap<u64, Arc<Node>>>,
-    /// Reverse lookup: absolute path \u{2192} node ID.
-    path_to_id: parking_lot::RwLock<HashMap<PathBuf, u64>>,
-    /// Monotonically increasing counter for node ID generation.
-    next_id: AtomicU64,
+    /// Node ID cache keyed by path and ID.
+    cache: NodeCache,
 }
 
 impl FtpFs {
@@ -443,9 +437,7 @@ impl FtpFs {
             fs_id: FileSystemId::new(fs_id_val),
             config,
             connection: tokio::sync::Mutex::new(None),
-            nodes: parking_lot::RwLock::new(HashMap::new()),
-            path_to_id: parking_lot::RwLock::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
+            cache: NodeCache::new(),
         }
     }
 
@@ -457,11 +449,6 @@ impl FtpFs {
     /// Return the structured key naming the source of this instance.
     pub fn provider_key(&self) -> &ProviderKey {
         &self.key
-    }
-
-    /// Generate a new unique node ID.
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     // ── Connection management ──
@@ -602,42 +589,6 @@ impl FtpFs {
             Node::file(name, path.to_path_buf(), metadata)
                 .with_parent(parent_id)
         }
-    }
-
-    /// Cache a node and return its ID. If the path is already cached, return
-    /// the existing ID without replacing the node.
-    fn cache_node(&self, node: Node) -> u64 {
-        let path = node.path().to_path_buf();
-        // Check if already cached (under write lock).
-        {
-            let ptid = self.path_to_id.write();
-            if let Some(&id) = ptid.get(&path) {
-                return id;
-            }
-        }
-
-        let id = self.alloc_id();
-        let arc_node = Arc::new(node);
-        {
-            let mut nodes = self.nodes.write();
-            nodes.insert(id, arc_node.clone());
-        }
-        {
-            let mut ptid = self.path_to_id.write();
-            ptid.insert(path, id);
-        }
-        id
-    }
-
-    /// Lookup a node ID from a path in the cache. Returns `None` if not
-    /// cached.
-    fn lookup_path(&self, path: &Path) -> Option<u64> {
-        self.path_to_id.read().get(path).copied()
-    }
-
-    /// Resolve the parent directory ID for a node path, if a parent exists.
-    fn resolve_parent_id(&self, path: &Path) -> Option<u64> {
-        path.parent().and_then(|p| self.lookup_path(p))
     }
 
     /// Helper to get a mutable reference to the FtpStream from a MutexGuard.
@@ -1191,8 +1142,8 @@ impl NodeFileSystem for FtpFs {
 
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
         // Check cache first.
-        if let Some(id) = self.lookup_path(path) {
-            let node = self.nodes.read().get(&id).cloned();
+        if let Some(id) = self.cache.lookup_path(path) {
+            let node = self.cache.get(id);
             return match node {
                 Some(n) if n.is_deleted() => Err(FsError::StaleNode),
                 Some(_) => Ok(NodeId::new(id)),
@@ -1202,7 +1153,7 @@ impl NodeFileSystem for FtpFs {
 
         // Stat the path to determine node kind.
         let meta = self.stat_path(path).await?;
-        let parent_id = self.resolve_parent_id(path);
+        let parent_id = self.cache.resolve_parent_id(path);
 
         let node = self.build_node(
             path,
@@ -1211,7 +1162,7 @@ impl NodeFileSystem for FtpFs {
             meta.is_dir,
             parent_id,
         );
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(NodeId::new(id))
     }
@@ -1228,17 +1179,13 @@ impl NodeFileSystem for FtpFs {
     }
 
     fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
-        let nodes = self.nodes.read();
-        match nodes.get(id.get()).cloned() {
+        match self.cache.get(*id.get()) {
             Some(node) if node.is_deleted() => Err(FsError::StaleNode),
             Some(node) => Ok(node),
-            None => {
-                drop(nodes);
-                Err(FsError::not_found_with_message(
-                    PathBuf::from("(unknown node)"),
-                    "node is not in the cache",
-                ))
-            }
+            None => Err(FsError::not_found_with_message(
+                PathBuf::from("(unknown node)"),
+                "node is not in the cache",
+            )),
         }
     }
 
@@ -1252,15 +1199,14 @@ impl NodeFileSystem for FtpFs {
         id: NodeId<Self::Nid>,
         hash: String,
     ) -> Result<()> {
-        let mut nodes = self.nodes.write();
-        let Some(arc) = nodes.get_mut(id.get()) else {
-            return Err(FsError::not_found_with_message(
+        if self.cache.modify(*id.get(), |node| node.set_cached_hash(hash)) {
+            Ok(())
+        } else {
+            Err(FsError::not_found_with_message(
                 PathBuf::from("(unknown node)"),
                 "node is not in the cache",
-            ));
-        };
-        Arc::make_mut(arc).set_cached_hash(hash);
-        Ok(())
+            ))
+        }
     }
 
     async fn read_dir_node(&self, dir_id: DirId<Self::Nid>) -> Result<()> {
@@ -1296,16 +1242,12 @@ impl NodeFileSystem for FtpFs {
                 is_dir,
                 Some(*dir_id.get()),
             );
-            self.cache_node(node);
+            self.cache.cache_node(node);
         }
 
         // Update the directory node's children.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(dir_id.get()) {
-                Arc::make_mut(arc).set_children(child_names);
-            }
-        }
+        self.cache
+            .modify(*dir_id.get(), |node| node.set_children(child_names));
 
         Ok(())
     }
@@ -1369,7 +1311,7 @@ impl WritableFileSystem for FtpFs {
             false,
             Some(*parent.get()),
         );
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(FileId::new(id))
     }
@@ -1394,7 +1336,7 @@ impl WritableFileSystem for FtpFs {
             true,
             Some(*parent.get()),
         );
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(DirId::new(id))
     }
@@ -1423,9 +1365,7 @@ impl WritableFileSystem for FtpFs {
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time.
         let meta = self.stat_path(node.path()).await?;
-        if let Some(arc) = self.nodes.write().get_mut(id.get()) {
-            Arc::make_mut(arc).set_metadata(meta);
-        }
+        self.cache.modify(*id.get(), |node| node.set_metadata(meta));
         Ok(())
     }
 
@@ -1457,9 +1397,7 @@ impl WritableFileSystem for FtpFs {
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time (mirrors `write_node`).
         let meta = self.stat_path(path).await?;
-        if let Some(arc) = self.nodes.write().get_mut(id.get()) {
-            Arc::make_mut(arc).set_metadata(meta);
-        }
+        self.cache.modify(*id.get(), |node| node.set_metadata(meta));
         Ok(())
     }
 
@@ -1473,18 +1411,13 @@ impl WritableFileSystem for FtpFs {
         let path = node.path().to_path_buf();
 
         // Tombstone the node.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        self.cache.tombstone(*id.get());
 
         // Remove from FTP server.
         self.remove(&path).await?;
 
         // Remove from cache.
-        self.path_to_id.write().remove(&path);
+        self.cache.remove_path(&path);
 
         Ok(())
     }
@@ -1494,25 +1427,13 @@ impl WritableFileSystem for FtpFs {
         let path = node.path().to_path_buf();
 
         // Tombstone the node.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        self.cache.tombstone(*id.get());
 
         // Remove recursively from FTP server.
         self.remove_all_impl(&path).await?;
 
         // Clean up cache entries for this path and its children.
-        {
-            let mut ptid = self.path_to_id.write();
-            let prefix = path.to_string_lossy().to_string();
-            ptid.retain(|p, _| {
-                let pstr = p.to_string_lossy();
-                !pstr.starts_with(&prefix)
-            });
-        }
+        self.cache.remove_subtree(&path);
 
         Ok(())
     }
@@ -1531,19 +1452,7 @@ impl WritableFileSystem for FtpFs {
         self.rename(&old_path, &new_path).await?;
 
         // Update cache: remove old entries, insert new node.
-        {
-            let mut ptid = self.path_to_id.write();
-            ptid.remove(&old_path);
-            ptid.insert(new_path.clone(), *id.get());
-        }
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                let n = Arc::make_mut(arc);
-                n.set_name(new_name.to_os_string());
-                n.set_path(new_path);
-            }
-        }
+        self.cache.rename_path(&old_path, &new_path, *id.get());
 
         Ok(())
     }
@@ -1586,13 +1495,8 @@ impl WritableFileSystem for FtpFs {
         self.rename(&src_path, &dst_path).await?;
 
         // Tombstone the source and update cache.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(src.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
-        self.path_to_id.write().remove(&src_path);
+        self.cache.tombstone(*src.get());
+        self.cache.remove_path(&src_path);
 
         // Resolve the destination into the cache.
         self.resolve_path(&dst_path).await
@@ -1607,11 +1511,7 @@ impl Clone for FtpFs {
             fs_id: self.fs_id,
             config: self.config.clone(),
             connection: tokio::sync::Mutex::new(None),
-            nodes: parking_lot::RwLock::new(self.nodes.read().clone()),
-            path_to_id: parking_lot::RwLock::new(
-                self.path_to_id.read().clone(),
-            ),
-            next_id: AtomicU64::new(self.next_id.load(Ordering::Relaxed)),
+            cache: self.cache.clone(),
         }
     }
 }
@@ -1801,13 +1701,19 @@ mod tests {
     }
 
     #[test]
-    fn ftpfs_alloc_id_is_monotonic() {
+    fn ftpfs_cache_node_allocates_increasing_ids() {
         let config = make_config();
         let fs = FtpFs::new("test", config);
 
-        let id1 = fs.alloc_id();
-        let id2 = fs.alloc_id();
-        let id3 = fs.alloc_id();
+        let id1 = fs
+            .cache
+            .cache_node(fs.build_node(Path::new("/a"), 1, Utc::now(), false, None));
+        let id2 = fs
+            .cache
+            .cache_node(fs.build_node(Path::new("/b"), 1, Utc::now(), false, None));
+        let id3 = fs
+            .cache
+            .cache_node(fs.build_node(Path::new("/c"), 1, Utc::now(), false, None));
 
         assert_eq!(id1, 1);
         assert_eq!(id2, 2);
@@ -1821,18 +1727,15 @@ mod tests {
 
         let path = PathBuf::from("/test/file.txt");
         let node1 = fs.build_node(&path, 100, Utc::now(), false, None);
-        let id1 = fs.cache_node(node1);
+        let id1 = fs.cache.cache_node(node1);
 
         // Caching the same path should return the same ID.
         let node2 = fs.build_node(&path, 200, Utc::now(), false, None);
-        let id2 = fs.cache_node(node2);
+        let id2 = fs.cache.cache_node(node2);
 
         assert_eq!(id1, id2);
         // The original node data should be preserved (size should be 100).
-        let cached_size = {
-            let guard = fs.nodes.read();
-            guard.get(&id1).unwrap().metadata().size
-        };
+        let cached_size = fs.cache.get(id1).unwrap().metadata().size;
         assert_eq!(cached_size, 100);
     }
 
@@ -1841,7 +1744,7 @@ mod tests {
         let config = make_config();
         let fs = FtpFs::new("test", config);
 
-        assert!(fs.lookup_path(Path::new("/nonexistent")).is_none());
+        assert!(fs.cache.lookup_path(Path::new("/nonexistent")).is_none());
     }
 
     #[test]
@@ -1880,15 +1783,10 @@ mod tests {
 
         let path = PathBuf::from("/test/file.txt");
         let node = fs.build_node(&path, 100, Utc::now(), false, None);
-        let id = fs.cache_node(node);
+        let id = fs.cache.cache_node(node);
 
         // Tombstone the node.
-        {
-            let mut nodes = fs.nodes.write();
-            if let Some(arc) = nodes.get_mut(&id) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        fs.cache.tombstone(id);
 
         let result = fs.get_node(NodeId::new(id));
         assert!(matches!(result, Err(FsError::StaleNode)));
@@ -1901,7 +1799,7 @@ mod tests {
 
         let path = PathBuf::from("/test/file.txt");
         let node = fs.build_node(&path, 100, Utc::now(), false, None);
-        let id = fs.cache_node(node);
+        let id = fs.cache.cache_node(node);
 
         assert!(
             fs.get_node(NodeId::new(id))
@@ -1989,7 +1887,7 @@ mod tests {
 
     // -- Streaming against a scripted in-process FTP server -----------------
 
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
