@@ -18,10 +18,7 @@ use std::{
     ops::Range,
     path::{Component, Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll},
     time::SystemTime,
 };
@@ -43,6 +40,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, SymlinkTarget, UserPermissions},
+    node_cache::NodeCache,
     profile::ProviderType,
     provider::ProviderKey,
 };
@@ -151,12 +149,8 @@ pub struct LocalFs {
     /// Filesystem instance identifier (device ID on unix, volume serial on
     /// windows).
     fs_id: FileSystemId<u64>,
-    /// Node cache: node ID → node.
-    nodes: parking_lot::RwLock<HashMap<u64, Arc<Node>>>,
-    /// Reverse lookup: absolute path → node ID.
-    path_to_id: parking_lot::RwLock<HashMap<PathBuf, u64>>,
-    /// Monotonically increasing counter for node ID generation.
-    next_id: AtomicU64,
+    /// Node ID cache keyed by path and ID.
+    cache: NodeCache,
 }
 
 impl LocalFs {
@@ -180,15 +174,8 @@ impl LocalFs {
             label: label.into(),
             key,
             fs_id: FileSystemId::new(fs_id),
-            nodes: parking_lot::RwLock::new(HashMap::new()),
-            path_to_id: parking_lot::RwLock::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
+            cache: NodeCache::new(),
         }
-    }
-
-    /// Allocate a new unique node ID.
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Return the structured key naming the source of this instance.
@@ -221,9 +208,7 @@ impl LocalFs {
     /// pre-write metadata (e.g. a copied file reported as 0 bytes).
     fn refresh_cached_metadata(&self, id: u64, meta: &fs::Metadata) {
         let metadata = Self::os_metadata(meta);
-        if let Some(arc) = self.nodes.write().get_mut(&id) {
-            Arc::make_mut(arc).set_metadata(metadata);
-        }
+        self.cache.modify(id, |node| node.set_metadata(metadata));
     }
 
     /// Build a [`Node`] from OS metadata.
@@ -256,37 +241,6 @@ impl LocalFs {
         }
     }
 
-    /// Cache a node and return its ID. If the path is already cached, return
-    /// the existing ID without replacing the node.
-    fn cache_node(&self, node: Node) -> u64 {
-        let path = node.path().to_path_buf();
-        // Check if already cached (under write lock).
-        {
-            let ptid = self.path_to_id.write();
-            if let Some(&id) = ptid.get(&path) {
-                return id;
-            }
-        }
-
-        let id = self.alloc_id();
-        let arc_node = Arc::new(node);
-        {
-            let mut nodes = self.nodes.write();
-            nodes.insert(id, arc_node.clone());
-        }
-        {
-            let mut ptid = self.path_to_id.write();
-            ptid.insert(path, id);
-        }
-        id
-    }
-
-    /// Lookup a node ID from a path in the cache. Returns `None` if not
-    /// cached.
-    fn lookup_path(&self, path: &Path) -> Option<u64> {
-        self.path_to_id.read().get(path).copied()
-    }
-
     /// Turn `path` into the cache key for it.
     ///
     /// A relative path is anchored at the working directory and `.` and
@@ -305,11 +259,6 @@ impl LocalFs {
                 .join(path)
         };
         Ok(lex_normalize(&abs))
-    }
-
-    /// Resolve the parent directory ID for a node path, if a parent exists.
-    fn resolve_parent_id(&self, path: &Path) -> Option<u64> {
-        path.parent().and_then(|p| self.lookup_path(p))
     }
 
     /// Create a temp file in the target's directory for an atomic write,
@@ -870,8 +819,8 @@ impl NodeFileSystem for LocalFs {
         // made outside of this provider does not leave a stale size or
         // mtime behind, and a path that has vanished is reported instead
         // of resolving to a node that no longer exists.
-        if let Some(id) = self.lookup_path(&abs) {
-            let node = self.nodes.read().get(&id).cloned();
+        if let Some(id) = self.cache.lookup_path(&abs) {
+            let node = self.cache.get(id);
             return match node {
                 Some(n) if n.is_deleted() => Err(FsError::StaleNode),
                 Some(_) => match fs_err::symlink_metadata(&abs) {
@@ -893,9 +842,9 @@ impl NodeFileSystem for LocalFs {
         let meta = fs_err::symlink_metadata(&abs)
             .map_err(|e| wrap(e, FsOperation::Resolve, abs.clone()))?;
 
-        let parent_id = self.resolve_parent_id(&abs);
+        let parent_id = self.cache.resolve_parent_id(&abs);
         let node = Self::build_node(&abs, &meta, parent_id);
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(NodeId::new(id))
     }
@@ -930,17 +879,13 @@ impl NodeFileSystem for LocalFs {
     }
 
     fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
-        let nodes = self.nodes.read();
-        match nodes.get(id.get()).cloned() {
+        match self.cache.get(*id.get()) {
             Some(node) if node.is_deleted() => Err(FsError::StaleNode),
             Some(node) => Ok(node),
-            None => {
-                drop(nodes);
-                Err(FsError::not_found_with_message(
-                    PathBuf::from("(unknown node)"),
-                    "node is not in the cache",
-                ))
-            }
+            None => Err(FsError::not_found_with_message(
+                PathBuf::from("(unknown node)"),
+                "node is not in the cache",
+            )),
         }
     }
 
@@ -954,17 +899,14 @@ impl NodeFileSystem for LocalFs {
         id: NodeId<Self::Nid>,
         hash: String,
     ) -> Result<()> {
-        let mut nodes = self.nodes.write();
-        let Some(arc) = nodes.get_mut(id.get()) else {
-            return Err(FsError::not_found_with_message(
+        if self.cache.modify(*id.get(), |node| node.set_cached_hash(hash)) {
+            Ok(())
+        } else {
+            Err(FsError::not_found_with_message(
                 PathBuf::from("(unknown node)"),
                 "node is not in the cache",
-            ));
-        };
-        // Arc::make_mut clones the inner value if the arc is shared,
-        // ensuring exclusive access to update the cached hash.
-        Arc::make_mut(arc).set_cached_hash(hash);
-        Ok(())
+            ))
+        }
     }
 
     async fn read_dir_node(&self, dir_id: DirId<Self::Nid>) -> Result<()> {
@@ -1004,17 +946,11 @@ impl NodeFileSystem for LocalFs {
             })?;
             let node =
                 Self::build_node(&entry_path, &meta, Some(*dir_id.get()));
-            self.cache_node(node);
+            self.cache.cache_node(node);
         }
 
         // Update the directory node's children.
-        // Update the directory node's children.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(dir_id.get()) {
-                Arc::make_mut(arc).set_children(child_names);
-            }
-        }
+        self.cache.modify(*dir_id.get(), |node| node.set_children(child_names));
 
         Ok(())
     }
@@ -1096,7 +1032,7 @@ impl WritableFileSystem for LocalFs {
         let meta = fs_err::symlink_metadata(&file_path)
             .map_err(|e| wrap(e, FsOperation::Resolve, file_path.clone()))?;
         let node = Self::build_node(&file_path, &meta, Some(*parent.get()));
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(FileId::new(id))
     }
@@ -1118,7 +1054,7 @@ impl WritableFileSystem for LocalFs {
         let meta = fs_err::symlink_metadata(&dir_path)
             .map_err(|e| wrap(e, FsOperation::Resolve, dir_path.clone()))?;
         let node = Self::build_node(&dir_path, &meta, Some(*parent.get()));
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(DirId::new(id))
     }
@@ -1140,7 +1076,7 @@ impl WritableFileSystem for LocalFs {
         let meta = fs_err::symlink_metadata(&link_path)
             .map_err(|e| wrap(e, FsOperation::Resolve, link_path.clone()))?;
         let node = Self::build_node(&link_path, &meta, Some(*parent.get()));
-        let id = self.cache_node(node);
+        let id = self.cache.cache_node(node);
 
         Ok(NodeId::new(id))
     }
@@ -1224,12 +1160,7 @@ impl WritableFileSystem for LocalFs {
         let path = node.path().to_path_buf();
 
         // Tombstone the node.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        self.cache.tombstone(*id.get());
 
         // Remove from filesystem.
         if node.kind().is_directory() {
@@ -1241,7 +1172,7 @@ impl WritableFileSystem for LocalFs {
                 .await
                 .map_err(|e| wrap(e, FsOperation::Remove, path.clone()))?;
         }
-        self.path_to_id.write().remove(&path);
+        self.cache.remove_path(&path);
         Ok(())
     }
 
@@ -1250,12 +1181,7 @@ impl WritableFileSystem for LocalFs {
         let path = node.path().to_path_buf();
 
         // Tombstone the node.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
+        self.cache.tombstone(*id.get());
 
         // Remove recursively from filesystem.
         if node.kind().is_directory() {
@@ -1273,26 +1199,7 @@ impl WritableFileSystem for LocalFs {
         // prefix with `/a/foo` and must survive its deletion. Affected node
         // IDs are tombstoned, so a handle to a removed descendant reports
         // `StaleNode` instead of resolving to whatever occupies its path.
-        {
-            let victims: Vec<u64> = {
-                let ptid = self.path_to_id.read();
-                ptid.iter()
-                    .filter(|(p, _)| *p == &path || p.starts_with(&path))
-                    .map(|(_, &id)| id)
-                    .collect()
-            };
-            {
-                let mut nodes = self.nodes.write();
-                for victim in &victims {
-                    if let Some(arc) = nodes.get_mut(victim) {
-                        Arc::make_mut(arc).set_deleted();
-                    }
-                }
-            }
-            self.path_to_id
-                .write()
-                .retain(|p, _| !(p == &path || p.starts_with(&path)));
-        }
+        self.cache.remove_subtree(&path);
 
         Ok(())
     }
@@ -1313,19 +1220,7 @@ impl WritableFileSystem for LocalFs {
             .map_err(|e| wrap(e, FsOperation::Rename, old_path.clone()))?;
 
         // Update cache: remove old entries, insert new node.
-        {
-            let mut ptid = self.path_to_id.write();
-            ptid.remove(&old_path);
-            ptid.insert(new_path.clone(), *id.get());
-        }
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(id.get()) {
-                let n = Arc::make_mut(arc);
-                n.set_name(OsString::from(new_name));
-                n.set_path(new_path);
-            }
-        }
+        self.cache.rename_path(&old_path, &new_path, *id.get());
 
         Ok(())
     }
@@ -1422,13 +1317,8 @@ impl WritableFileSystem for LocalFs {
         let _ = moved;
 
         // Tombstone the source and update cache.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(src.get()) {
-                Arc::make_mut(arc).set_deleted();
-            }
-        }
-        self.path_to_id.write().remove(&src_path);
+        self.cache.tombstone(*src.get());
+        self.cache.remove_path(&src_path);
 
         // Resolve the destination into the cache.
         self.resolve_path(&dst_path).await
@@ -3210,7 +3100,7 @@ mod tests {
                                     DateTime::<Utc>::default(),
                                 ),
                             );
-                            ids.push(cache.cache_node(node));
+                            ids.push(cache.cache.cache_node(node));
                         }
                         ids
                     })
@@ -3230,13 +3120,13 @@ mod tests {
             );
             let path = base.join(format!("f{round}"));
             assert_eq!(
-                cache.lookup_path(&path),
+                cache.cache.lookup_path(&path),
                 Some(first),
                 "the path must map to the winning ID"
             );
         }
         assert_eq!(
-            cache.nodes.read().len(),
+            cache.cache.len(),
             ROUNDS,
             "each path must have exactly one cached node"
         );

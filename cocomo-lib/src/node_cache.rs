@@ -131,6 +131,11 @@ impl NodeCache {
         self.inner.read().nodes.get(&id).cloned()
     }
 
+    /// Return the number of cached nodes, including tombstoned ones.
+    pub(crate) fn len(&self) -> usize {
+        self.inner.read().nodes.len()
+    }
+
     /// Mutate the cached node for `id`. Returns `false` if `id` is not
     /// cached. Clones the inner node when the arc is shared.
     pub(crate) fn modify(

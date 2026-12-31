@@ -46,10 +46,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -72,6 +69,7 @@ use crate::{
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
     node::{Node, NodeKind, UserPermissions},
+    node_cache::NodeCache,
     provider::ProviderKey,
     url::Url,
 };
@@ -503,12 +501,8 @@ pub struct ZipFs {
     /// prefixed names). Exposed through [`Self::rejected_entries`] so a
     /// caller can warn that these entries were dropped.
     rejected_entries: Vec<String>,
-    /// Node cache: node ID \u{2192} node.
-    nodes: parking_lot::RwLock<HashMap<u64, Arc<Node>>>,
-    /// Reverse lookup: node path \u{2192} node ID.
-    path_to_id: parking_lot::RwLock<HashMap<PathBuf, u64>>,
-    /// Monotonically increasing counter for node ID generation.
-    next_id: AtomicU64,
+    /// Node ID cache keyed by path and ID.
+    cache: NodeCache,
 }
 
 impl ZipFs {
@@ -587,9 +581,7 @@ impl ZipFs {
             archive: Arc::new(parking_lot::Mutex::new(zip)),
             tree,
             rejected_entries,
-            nodes: parking_lot::RwLock::new(HashMap::new()),
-            path_to_id: parking_lot::RwLock::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
+            cache: NodeCache::new(),
         })
     }
 
@@ -645,33 +637,6 @@ impl ZipFs {
             Node::file(name, path, metadata)
         };
         node.with_parent(parent_id)
-    }
-
-    /// Cache a node and return its ID. If the path is already cached, return
-    /// the existing ID without replacing the node.
-    fn cache_node(&self, node: Node) -> u64 {
-        let path = node.path().to_path_buf();
-        {
-            let ptid = self.path_to_id.read();
-            if let Some(&id) = ptid.get(&path) {
-                return id;
-            }
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let arc_node = Arc::new(node);
-        self.nodes.write().insert(id, arc_node);
-        self.path_to_id.write().insert(path, id);
-        id
-    }
-
-    /// Lookup a node ID from a node path in the cache.
-    fn lookup_path(&self, path: &Path) -> Option<u64> {
-        self.path_to_id.read().get(path).copied()
-    }
-
-    /// Resolve the parent directory ID for a node path, if cached.
-    fn resolve_parent_id(&self, path: &Path) -> Option<u64> {
-        path.parent().and_then(|p| self.lookup_path(p))
     }
 
     /// Decompress the archive entry with the given central-directory index.
@@ -745,8 +710,8 @@ impl NodeFileSystem for ZipFs {
         let npath = node_path(&key);
 
         // Check cache first.
-        if let Some(id) = self.lookup_path(&npath) {
-            let node = self.nodes.read().get(&id).cloned();
+        if let Some(id) = self.cache.lookup_path(&npath) {
+            let node = self.cache.get(id);
             return match node {
                 Some(n) if n.is_deleted() => Err(FsError::StaleNode),
                 Some(_) => Ok(NodeId::new(id)),
@@ -760,9 +725,9 @@ impl NodeFileSystem for ZipFs {
                 "entry not found in archive",
             )
         })?;
-        let parent_id = self.resolve_parent_id(&npath);
+        let parent_id = self.cache.resolve_parent_id(&npath);
         let node = Self::build_node(&key, info, parent_id);
-        Ok(NodeId::new(self.cache_node(node)))
+        Ok(NodeId::new(self.cache.cache_node(node)))
     }
 
     async fn resolve_symlink(
@@ -784,17 +749,13 @@ impl NodeFileSystem for ZipFs {
     }
 
     fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
-        let nodes = self.nodes.read();
-        match nodes.get(id.get()).cloned() {
+        match self.cache.get(*id.get()) {
             Some(node) if node.is_deleted() => Err(FsError::StaleNode),
             Some(node) => Ok(node),
-            None => {
-                drop(nodes);
-                Err(FsError::not_found_with_message(
-                    PathBuf::from("(unknown node)"),
-                    "node is not in the cache",
-                ))
-            }
+            None => Err(FsError::not_found_with_message(
+                PathBuf::from("(unknown node)"),
+                "node is not in the cache",
+            )),
         }
     }
 
@@ -809,15 +770,14 @@ impl NodeFileSystem for ZipFs {
         hash: String,
     ) -> Result<()> {
         // Metadata-only cache update, allowed on a read-only provider.
-        let mut nodes = self.nodes.write();
-        let Some(arc) = nodes.get_mut(id.get()) else {
-            return Err(FsError::not_found_with_message(
+        if self.cache.modify(*id.get(), |node| node.set_cached_hash(hash)) {
+            Ok(())
+        } else {
+            Err(FsError::not_found_with_message(
                 PathBuf::from("(unknown node)"),
                 "node is not in the cache",
-            ));
-        };
-        Arc::make_mut(arc).set_cached_hash(hash);
-        Ok(())
+            ))
+        }
     }
 
     async fn read_dir_node(&self, dir_id: DirId<Self::Nid>) -> Result<()> {
@@ -839,16 +799,12 @@ impl NodeFileSystem for ZipFs {
             child_names.push(child_info.name.clone().into());
             let child_node =
                 Self::build_node(child_key, child_info, Some(*dir_id.get()));
-            self.cache_node(child_node);
+            self.cache.cache_node(child_node);
         }
 
         // Update the directory node's children.
-        {
-            let mut nodes = self.nodes.write();
-            if let Some(arc) = nodes.get_mut(dir_id.get()) {
-                Arc::make_mut(arc).set_children(child_names);
-            }
-        }
+        self.cache
+            .modify(*dir_id.get(), |node| node.set_children(child_names));
         Ok(())
     }
 
