@@ -36,7 +36,7 @@ hex = "0.4"
 hmac = "0.13"
 parking_lot = "0.13"
 regex.workspace = true
-rpassword = { version = "7.5", optional = true }
+rpassword = { version = "8", optional = true }
 russh = "0.67"
 russh-sftp = "4"
 serde.workspace = true
