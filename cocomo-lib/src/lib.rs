@@ -45,6 +45,8 @@
 //! - [`text`] — Line-based text comparison engine.
 //! - [`mockfs`] — [`MockFs`], an in-memory node-based filesystem double for
 //!   tests.
+//! - [`mutation`] — Endpoint-level mutation helpers (touch, rename, exchange,
+//!   folder creation) shared by the frontends.
 //! - [`patch`] — Unified diff generation and patch application.
 //! - [`grammar`] — Syntax-aware grammar rules for smart diffing.
 //! - [`format`] — File format registry and format-specific settings.
@@ -82,6 +84,7 @@ pub mod local;
 pub mod merge;
 pub mod meta;
 pub mod mockfs;
+pub mod mutation;
 pub mod node;
 mod node_cache;
 pub mod patch;
@@ -136,6 +139,9 @@ pub use local::LocalFs;
 pub use merge::{MergeKind, MergeResult, MergeSection, merge_texts};
 pub use meta::Metadata;
 pub use mockfs::{MockFile, MockFs, MockWritableFile};
+pub use mutation::{
+    create_folder, create_folder_named, exchange, rename, touch,
+};
 pub use node::{Node, NodeKind, SymlinkTarget, UserPermissions};
 pub use patch::{
     PatchError, PatchResult, apply_patch, generate_unified_diff,
