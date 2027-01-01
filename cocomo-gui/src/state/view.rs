@@ -30,7 +30,7 @@ pub enum SortKey {
     ///
     /// Not offered by the pane headers (which sort by name, size, and
     /// date), but kept for callers that order by comparison outcome.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by sorting tests"))]
     Status,
     /// Entry name, case-insensitive.
     Name,

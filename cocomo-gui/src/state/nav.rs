@@ -115,16 +115,19 @@ impl NavHistory {
     }
 
     /// Return the directories entered since the session roots.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by state tests"))]
     pub(super) fn nav_steps(&self) -> &[NavStep] {
         &self.nav_steps
     }
 
     /// Return the left session root (the breadcrumb's first crumb).
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by state tests"))]
     pub(super) fn root_left(&self) -> &Endpoint {
         &self.root_left
     }
 
     /// Return the right session root.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by state tests"))]
     pub(super) fn root_right(&self) -> &Endpoint {
         &self.root_right
     }

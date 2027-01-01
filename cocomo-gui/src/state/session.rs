@@ -193,12 +193,13 @@ impl FolderSession {
     }
 
     /// The ancestor endpoint of a folder merge session, if any.
+    #[expect(dead_code, reason = "part of the FolderSession facade API")]
     pub(super) fn center(&self) -> Option<&Endpoint> {
         self.center.as_ref()
     }
 
     /// Return the session type.
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "part of the FolderSession facade API")]
     pub(super) fn session_type(&self) -> SessionType {
         self.session_type
     }
@@ -243,6 +244,7 @@ impl FolderSession {
     }
 
     /// The current session settings, for the rules dialog.
+    #[expect(dead_code, reason = "part of the FolderSession facade API")]
     pub(super) fn settings_mut(&mut self) -> &mut SessionSettings {
         &mut self.settings
     }
