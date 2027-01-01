@@ -14,20 +14,15 @@
 //! compare directories asynchronously, and the UI observes this entity
 //! for updates.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use cocomo_lib::{
-    CancellationToken, CompareConfig, ContentCache, CopyOptions,
-    DirComparison, DirEntry, DirEntryStatus, Endpoint, FsPair, NodeFileSystem,
-    ScanWarning, SessionConfig, SessionSettings, SessionType, TransferAction,
-    TransferItem, compare_content_pair_node, compare_defaults,
-    compare_directories_node, compare_directories_pair_node, copy_defaults,
-    execute_transfers, filter::compile_name_filters, resolve_copy_options,
-    resolve_final_target, resolve_follow_links, sanitize_name,
+    CancellationToken, CompareConfig, CopyOptions, DirComparison, DirEntry,
+    DirEntryStatus, Endpoint, FsPair, NodeFileSystem, ScanWarning,
+    SessionConfig, SessionSettings, SessionType, TransferAction, TransferItem,
+    compare_content_pair_node, compare_directories_node,
+    compare_directories_pair_node, execute_transfers,
+    filter::compile_name_filters, resolve_final_target, sanitize_name,
 };
 use gpui::{App, Context, FocusHandle, SharedString};
 use serde::{Deserialize, Serialize};
@@ -38,42 +33,25 @@ use crate::{
 };
 
 mod load;
+mod nav;
+mod session;
 mod view;
 
-pub(crate) use self::view::TreeRow;
-pub use self::view::{
-    DisplayFilters, FilterPreset, SortKey, StatusCategory, StatusFilter,
-    status_category,
-};
 use self::{
     load::LoadState,
-    view::{ViewState, entry_is_dir, entry_tree_path},
+    nav::{NavHistory, nav_step_for},
+    session::{FolderSession, collect_changes, derive_merge_status},
+    view::{ViewState, entry_is_dir},
 };
-
-/// Absolute endpoints for an entry's two sides.
-///
-/// An entry's side `path` is relative to the comparison root, so it is
-/// joined onto the root to obtain the absolute endpoint; a side missing
-/// the entry falls back to the entry name.
-pub(crate) fn entry_endpoints(
-    entry: &DirEntry,
-    left_root: &Endpoint,
-    right_root: &Endpoint,
-) -> (Endpoint, Endpoint) {
-    let left = left_root.join(
-        entry
-            .left
-            .as_ref()
-            .map_or(entry.name.as_str(), |l| l.path.as_str()),
-    );
-    let right = right_root.join(
-        entry
-            .right
-            .as_ref()
-            .map_or(entry.name.as_str(), |r| r.path.as_str()),
-    );
-    (left, right)
-}
+pub use self::{
+    nav::NavStep,
+    session::MergeRowStatus,
+    view::{
+        DisplayFilters, FilterPreset, SortKey, StatusCategory, StatusFilter,
+        status_category,
+    },
+};
+pub(crate) use self::{session::entry_endpoints, view::TreeRow};
 
 /// Resolve one endpoint that addresses a symbolic link to its final
 /// target.
@@ -117,68 +95,6 @@ pub(crate) async fn resolve_open_pair(
         return (left, right, false);
     };
     (left_target, right_target, left_dir && right_dir)
-}
-
-/// One entered directory of the paired navigation, with the per-side
-/// relative path segments.
-///
-/// A side's `path` is relative to the current comparison root and the two
-/// sides may address the same entry through different paths, so each step
-/// records both segments. The label is the entry name shown in the
-/// breadcrumb.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NavStep {
-    /// Entry name, used as the breadcrumb label.
-    pub label: SharedString,
-    /// Left-side relative path segment.
-    pub left: String,
-    /// Right-side relative path segment.
-    pub right: String,
-}
-
-/// The compared endpoints at a given navigation depth.
-///
-/// Pure helper over the session roots and the entered steps, so endpoint
-/// recomputation is testable without triggering a comparison load.
-fn endpoints_at_depth(
-    root_left: &Endpoint,
-    root_right: &Endpoint,
-    steps: &[NavStep],
-) -> (Endpoint, Endpoint) {
-    let mut left = root_left.clone();
-    let mut right = root_right.clone();
-    for step in steps {
-        left = left.join(&step.left);
-        right = right.join(&step.right);
-    }
-    (left, right)
-}
-
-/// Build the navigation step recorded for entering `entry`.
-fn nav_step_for(entry: &DirEntry) -> NavStep {
-    NavStep {
-        label: entry.name.as_str().into(),
-        left: entry
-            .left
-            .as_ref()
-            .map_or(entry.name.as_str(), |l| l.path.as_str())
-            .to_string(),
-        right: entry
-            .right
-            .as_ref()
-            .map_or(entry.name.as_str(), |r| r.path.as_str())
-            .to_string(),
-    }
-}
-
-/// A restorable navigation position in the session's back/forward
-/// history: the compared base-folder pair and the directories entered
-/// below it.
-#[derive(Clone, Debug)]
-struct HistoryEntry {
-    root_left: Endpoint,
-    root_right: Endpoint,
-    nav_steps: Vec<NavStep>,
 }
 
 /// Which side(s) a "set as base folder" command re-roots.
@@ -483,86 +399,6 @@ pub(crate) fn transfer_plan_for(
 }
 
 // ---------------------------------------------------------------------------
-// Folder merge
-// ---------------------------------------------------------------------------
-
-/// How one path relates across the three sides of a folder merge.
-///
-/// Derived from two ancestor comparisons (ancestor↔left and
-/// ancestor↔right): a path only one side changed can be taken from that
-/// side; a path both sides changed differently is a conflict.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MergeRowStatus {
-    /// All three sides agree, or neither side changed it.
-    Unchanged,
-    /// Only the left differs from the ancestor: safe to take left.
-    TakeLeft,
-    /// Only the right differs from the ancestor: safe to take right.
-    TakeRight,
-    /// Both sides changed the path and they disagree: a conflict.
-    Conflict,
-}
-
-/// Whether an ancestor-comparison status means "this side changed the
-/// path": a difference or an orphan (added/removed) both count.
-fn side_changed(status: Option<DirEntryStatus>) -> bool {
-    status.is_some_and(|s| !s.intersects(DirEntryStatus::EQUAL))
-}
-
-/// Derive per-path merge statuses from the two ancestor comparisons.
-///
-/// `left_changes` and `right_changes` map a path to its status in the
-/// ancestor↔side comparison (absent means the side matches the ancestor).
-/// `both_changed` reports whether the direct left↔right comparison also
-/// finds the two sides disagreeing on the path, which turns a
-/// both-changed path into a conflict rather than a coincidental match.
-pub(crate) fn derive_merge_status(
-    left_changes: &HashMap<String, DirEntryStatus>,
-    right_changes: &HashMap<String, DirEntryStatus>,
-    both_changed: &mut impl FnMut(&str) -> bool,
-) -> HashMap<String, MergeRowStatus> {
-    let mut out = HashMap::new();
-    let paths: HashSet<&String> =
-        left_changes.keys().chain(right_changes.keys()).collect();
-    for path in paths {
-        let left = side_changed(left_changes.get(path).copied());
-        let right = side_changed(right_changes.get(path).copied());
-        let status = match (left, right) {
-            (false, false) => MergeRowStatus::Unchanged,
-            (true, false) => MergeRowStatus::TakeLeft,
-            (false, true) => MergeRowStatus::TakeRight,
-            (true, true) => {
-                if both_changed(path) {
-                    MergeRowStatus::Conflict
-                } else {
-                    // Both sides changed the path the same way; there is
-                    // nothing to reconcile.
-                    MergeRowStatus::Unchanged
-                }
-            }
-        };
-        out.insert(path.clone(), status);
-    }
-    out
-}
-
-/// Collect the paths whose status is not plain equality from a
-/// comparison, keyed by the entry's tree path (already root-relative).
-fn collect_changes(
-    comparison: &DirComparison,
-    out: &mut HashMap<String, DirEntryStatus>,
-) {
-    for entry in &comparison.entries {
-        if !entry.status.intersects(DirEntryStatus::EQUAL) {
-            out.insert(entry_tree_path(entry), entry.status);
-        }
-        if let Some(sub) = &entry.sub_entries {
-            collect_changes(sub, out);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Application state
 // ---------------------------------------------------------------------------
 
@@ -572,38 +408,14 @@ pub struct AppState {
     focus_handle: FocusHandle,
     /// Window title.
     title: SharedString,
-    /// Left-side endpoint (directory).
-    left: Endpoint,
-    /// Right-side endpoint (directory).
-    right: Endpoint,
-    /// Comparison result, or `None` if not yet loaded.
-    comparison: Option<DirComparison>,
+    /// Session endpoints, comparison result, settings, and merge status.
+    session: FolderSession,
     /// View-only state: sorting, filtering, expansion, and selection.
     view: ViewState,
     /// Load status, notices, errors, and cancellation.
     load: LoadState,
-    /// Session root of the left side; the breadcrumb starts here.
-    root_left: Endpoint,
-    /// Session root of the right side.
-    root_right: Endpoint,
-    /// Directories entered since the session roots, oldest first.
-    nav_steps: Vec<NavStep>,
-    /// Per-session comparison settings.
-    settings: SessionSettings,
-    /// Session type.
-    session_type: SessionType,
-    /// Ancestor endpoint of a folder merge session (`DirMerge`).
-    center: Option<Endpoint>,
-    /// Per-path merge status derived from the ancestor comparisons of a
-    /// folder merge; empty until both ancestor scans complete.
-    merge_status: HashMap<String, MergeRowStatus>,
-    /// Hash cache shared by the metadata scan, the background content
-    /// pass, and later reloads of this session.
-    content_cache: Arc<ContentCache>,
-    /// Back/forward history of compared base-folder pairs, oldest first.
-    history: Vec<HistoryEntry>,
-    /// Position of the current state within `history`.
-    history_pos: usize,
+    /// Navigation roots, entered steps, and back/forward history.
+    nav: NavHistory,
 }
 
 /// Format one scan warning for logs and status notices, escaping control
@@ -616,15 +428,6 @@ fn format_scan_warning(warning: &ScanWarning) -> String {
     )
 }
 
-/// The history entry recorded for a freshly opened session root pair.
-fn initial_history(left: &Endpoint, right: &Endpoint) -> Vec<HistoryEntry> {
-    vec![HistoryEntry {
-        root_left: left.clone(),
-        root_right: right.clone(),
-        nav_steps: Vec::new(),
-    }]
-}
-
 // TODO: remove this
 #[allow(dead_code)]
 impl AppState {
@@ -635,27 +438,23 @@ impl AppState {
         title: SharedString,
         cx: &mut Context<Self>,
     ) -> Self {
-        let history = initial_history(&left, &right);
+        let nav = NavHistory::new(left.clone(), right.clone());
+        let session = FolderSession::new(
+            left,
+            right,
+            None,
+            SessionSettings::default(),
+            SessionType::DirCompare,
+        );
         let view = ViewState::new(DisplayFilters::default(), None, None);
         let load = LoadState::new();
         Self {
             focus_handle: cx.focus_handle(),
             title,
-            left: left.clone(),
-            right: right.clone(),
-            comparison: None,
+            session,
             view,
             load,
-            root_left: left,
-            root_right: right,
-            nav_steps: Vec::new(),
-            settings: SessionSettings::default(),
-            session_type: SessionType::DirCompare,
-            center: None,
-            merge_status: HashMap::new(),
-            content_cache: Arc::new(ContentCache::default_config()),
-            history,
-            history_pos: 0,
+            nav,
         }
     }
 
@@ -669,7 +468,7 @@ impl AppState {
         title: SharedString,
         cx: &mut Context<Self>,
     ) -> Self {
-        let history = initial_history(&left, &right);
+        let nav = NavHistory::new(left.clone(), right.clone());
         let filter_current = config.settings.name_filter.last().cloned();
         let name_filter = compile_name_filters(
             filter_current.as_deref().unwrap_or(""),
@@ -686,26 +485,22 @@ impl AppState {
         } else {
             DisplayFilters::default()
         };
+        let session = FolderSession::new(
+            left,
+            right,
+            center,
+            config.settings.clone(),
+            config.session_type,
+        );
         let view = ViewState::new(filters, filter_current, name_filter);
         let load = LoadState::new();
         Self {
             focus_handle: cx.focus_handle(),
             title,
-            left: left.clone(),
-            right: right.clone(),
-            comparison: None,
+            session,
             view,
             load,
-            root_left: left,
-            root_right: right,
-            nav_steps: Vec::new(),
-            settings: config.settings.clone(),
-            session_type: config.session_type,
-            center,
-            merge_status: HashMap::new(),
-            content_cache: Arc::new(ContentCache::default_config()),
-            history,
-            history_pos: 0,
+            nav,
         }
     }
 
@@ -725,17 +520,17 @@ impl AppState {
 
     /// Return the left-side endpoint.
     pub fn left(&self) -> &Endpoint {
-        &self.left
+        self.session.left()
     }
 
     /// Return the right-side endpoint.
     pub fn right(&self) -> &Endpoint {
-        &self.right
+        self.session.right()
     }
 
     /// Return the comparison result, if loaded.
     pub fn comparison(&self) -> Option<&DirComparison> {
-        self.comparison.as_ref()
+        self.session.comparison()
     }
 
     /// Return the selected row index in display order.
@@ -774,17 +569,17 @@ impl AppState {
 
     /// Return the directories entered since the session roots.
     pub fn nav_steps(&self) -> &[NavStep] {
-        &self.nav_steps
+        self.nav.nav_steps()
     }
 
     /// Return the left session root (the breadcrumb's first crumb).
     pub fn root_left(&self) -> &Endpoint {
-        &self.root_left
+        self.nav.root_left()
     }
 
     /// Return the right session root.
     pub fn root_right(&self) -> &Endpoint {
-        &self.root_right
+        self.nav.root_right()
     }
 
     /// Return the label for the in-flight operation, if any.
@@ -809,7 +604,8 @@ impl AppState {
 
     /// Return the entry at a display-order position, if any.
     pub fn entry_at(&self, display_index: usize) -> Option<&DirEntry> {
-        self.view.entry_at(self.comparison.as_ref(), display_index)
+        self.view
+            .entry_at(self.session.comparison.as_ref(), display_index)
     }
 
     /// Return the tree row at a display-order position, if any.
@@ -824,7 +620,7 @@ impl AppState {
 
     /// Return the currently selected entry, if any.
     pub fn selected_entry(&self) -> Option<&DirEntry> {
-        self.view.selected_entry(self.comparison.as_ref())
+        self.view.selected_entry(self.session.comparison.as_ref())
     }
 
     /// Whether the selected entry exists on the left, so its left path
@@ -848,7 +644,8 @@ impl AppState {
             return None;
         }
         let entry = self.selected_entry()?;
-        let (left, _) = entry_endpoints(entry, &self.left, &self.right);
+        let (left, _) =
+            entry_endpoints(entry, &self.session.left, &self.session.right);
         Some(left.display())
     }
 
@@ -859,7 +656,8 @@ impl AppState {
             return None;
         }
         let entry = self.selected_entry()?;
-        let (_, right) = entry_endpoints(entry, &self.left, &self.right);
+        let (_, right) =
+            entry_endpoints(entry, &self.session.left, &self.session.right);
         Some(right.display())
     }
 
@@ -879,43 +677,40 @@ impl AppState {
     /// Return the session type.
     #[allow(dead_code)]
     pub fn session_type(&self) -> SessionType {
-        self.session_type
+        self.session.session_type()
     }
 
     /// The ancestor endpoint of a folder merge session, if any.
     pub fn center(&self) -> Option<&Endpoint> {
-        self.center.as_ref()
+        self.session.center()
     }
 
     /// Whether this session is a folder sync: only actionable rows are
     /// shown and the same-content filter stays off.
     pub fn is_sync_mode(&self) -> bool {
-        self.session_type == SessionType::DirSync
+        self.session.is_sync_mode()
     }
 
     /// Whether this session is a three-folder merge.
     pub fn is_merge_mode(&self) -> bool {
-        self.session_type == SessionType::DirMerge
+        self.session.is_merge_mode()
     }
 
     /// The merge status of the tree row at `path`, once the ancestor
     /// scans have completed. `None` outside merge mode or for paths the
     /// scans do not cover.
     pub fn merge_row_status(&self, path: &str) -> Option<MergeRowStatus> {
-        self.merge_status.get(path).copied()
+        self.session.merge_row_status(path)
     }
 
     /// Number of merge rows that both sides changed differently.
     pub fn merge_conflict_count(&self) -> usize {
-        self.merge_status
-            .values()
-            .filter(|s| **s == MergeRowStatus::Conflict)
-            .count()
+        self.session.merge_conflict_count()
     }
 
     /// Return the session settings.
     pub fn settings(&self) -> &SessionSettings {
-        &self.settings
+        self.session.settings()
     }
 
     /// The effective copy options for this session: the per-session
@@ -925,8 +720,7 @@ impl AppState {
     /// An unreadable config (first run, restrictive permissions) falls
     /// back to the built-in defaults rather than failing the transfer.
     pub(crate) fn resolved_copy_options(&self) -> CopyOptions {
-        let global = copy_defaults().unwrap_or_default();
-        resolve_copy_options(&self.settings, &global)
+        self.session.resolved_copy_options()
     }
 
     /// The effective "Follow links" comparison option for this
@@ -936,25 +730,17 @@ impl AppState {
     /// Like [`Self::resolved_copy_options`], an unreadable config falls
     /// back to the built-in default rather than failing the comparison.
     pub(crate) fn resolved_follow_links(&self) -> bool {
-        let global = compare_defaults().unwrap_or_default();
-        resolve_follow_links(&self.settings, global)
+        self.session.resolved_follow_links()
     }
 
     /// Whether the entry name is marked ignored in the session settings.
     pub fn is_ignored(&self, name: &str) -> bool {
-        self.settings.ignored.iter().any(|n| n == name)
+        self.session.is_ignored(name)
     }
 
     /// Convert the current state to a serializable session config.
     pub fn to_config(&self, name: String) -> SessionConfig {
-        SessionConfig {
-            name,
-            session_type: self.session_type,
-            left: self.left.to_provider_ref(),
-            right: self.right.to_provider_ref(),
-            center: self.center.as_ref().map(Endpoint::to_provider_ref),
-            settings: self.settings.clone(),
-        }
+        self.session.to_config(name)
     }
 
     // -----------------------------------------------------------------------
@@ -976,8 +762,8 @@ impl AppState {
         // A side without a path (a session started from a single CLI
         // path) has nothing to compare against; the view stays empty
         // until both path bars carry a path.
-        if self.left.path().as_os_str().is_empty()
-            || self.right.path().as_os_str().is_empty()
+        if self.session.left.path().as_os_str().is_empty()
+            || self.session.right.path().as_os_str().is_empty()
         {
             return;
         }
@@ -985,19 +771,19 @@ impl AppState {
         self.load.loading = true;
         self.load.busy_label = Some("scanning…".into());
         self.load.error = None;
-        self.merge_status.clear();
+        self.session.merge_status.clear();
         self.load.load_revision += 1;
         let revision = self.load.load_revision;
         let token = CancellationToken::new();
         self.load.cancel_token = Some(token.clone());
         cx.notify();
 
-        let left = self.left.clone();
-        let right = self.right.clone();
+        let left = self.session.left.clone();
+        let right = self.session.right.clone();
         let left_display = left.display();
         let right_display = right.display();
-        let compare_files = self.settings.compare_files;
-        let cache = self.content_cache.clone();
+        let compare_files = self.session.settings.compare_files;
+        let cache = self.session.content_cache.clone();
         let weak = cx.entity().downgrade();
 
         log::push(
@@ -1068,9 +854,9 @@ impl AppState {
                             Ok(comparison) => {
                                 let count = comparison.entries.len();
                                 let warnings = comparison.warnings.clone();
-                                state.comparison = Some(comparison);
+                                state.session.comparison = Some(comparison);
                                 state.view.recompute_display_order(
-                                    state.comparison.as_ref(),
+                                    state.session.comparison.as_ref(),
                                 );
                                 state.view.selected_index = 0;
                                 state.start_merge_scan(cx);
@@ -1129,15 +915,15 @@ impl AppState {
         if !self.is_merge_mode() {
             return;
         }
-        let Some(center_root) = self.center.clone() else {
+        let Some(center_root) = self.session.center.clone() else {
             return;
         };
         let mut center = center_root;
-        for step in &self.nav_steps {
+        for step in &self.nav.nav_steps {
             center = center.join(&step.left);
         }
-        let left = self.left.clone();
-        let right = self.right.clone();
+        let left = self.session.left.clone();
+        let right = self.session.right.clone();
         let revision = self.load.load_revision;
         let weak = cx.entity().downgrade();
 
@@ -1209,16 +995,17 @@ impl AppState {
                                     &mut right_changes,
                                 );
                                 let mut main_changes = HashMap::new();
-                                if let Some(main) = &state.comparison {
+                                if let Some(main) = &state.session.comparison {
                                     collect_changes(main, &mut main_changes);
                                 }
-                                state.merge_status = derive_merge_status(
-                                    &left_changes,
-                                    &right_changes,
-                                    &mut |path| {
-                                        main_changes.contains_key(path)
-                                    },
-                                );
+                                state.session.merge_status =
+                                    derive_merge_status(
+                                        &left_changes,
+                                        &right_changes,
+                                        &mut |path| {
+                                            main_changes.contains_key(path)
+                                        },
+                                    );
                                 let conflicts = state.merge_conflict_count();
                                 log::push(
                                     LogLevel::Info,
@@ -1289,9 +1076,10 @@ impl AppState {
     /// The refined comparison replaces the displayed one with the row
     /// selection following the same entry by name.
     fn start_content_pass(&mut self, revision: u64, cx: &mut Context<Self>) {
-        let (Some(comparison), Some(token)) =
-            (self.comparison.clone(), self.load.cancel_token.clone())
-        else {
+        let (Some(comparison), Some(token)) = (
+            self.session.comparison.clone(),
+            self.load.cancel_token.clone(),
+        ) else {
             self.load.cancel_token = None;
             self.load.loading = false;
             self.load.busy_label = None;
@@ -1306,9 +1094,9 @@ impl AppState {
         log::push(LogLevel::Info, "Background content comparison started", cx);
         let started = Instant::now();
 
-        let left = self.left.clone();
-        let right = self.right.clone();
-        let cache = self.content_cache.clone();
+        let left = self.session.left.clone();
+        let right = self.session.right.clone();
+        let cache = self.session.content_cache.clone();
         // The same link policy the metadata pass above was run with:
         // a link is only resolved when the comparison follows links and
         // does not preserve them.
@@ -1417,12 +1205,12 @@ impl AppState {
                                 let selected_name = state
                                     .selected_entry()
                                     .map(|e| e.name.clone());
-                                state.comparison = Some(comparison);
+                                state.session.comparison = Some(comparison);
                                 state.view.recompute_display_order(
-                                    state.comparison.as_ref(),
+                                    state.session.comparison.as_ref(),
                                 );
                                 state.view.select_name(
-                                    state.comparison.as_ref(),
+                                    state.session.comparison.as_ref(),
                                     selected_name.as_deref(),
                                 );
                                 log::push(
@@ -1474,7 +1262,7 @@ impl AppState {
 
     /// Whether a comparison result is currently displayed.
     pub fn has_comparison(&self) -> bool {
-        self.comparison.is_some()
+        self.session.has_comparison()
     }
 
     /// Select a row by display-order index, dropping any multi-selection.
@@ -1529,7 +1317,7 @@ impl AppState {
     fn select_difference(&mut self, direction: isize, cx: &mut Context<Self>) {
         if self
             .view
-            .select_difference(self.comparison.as_ref(), direction)
+            .select_difference(self.session.comparison.as_ref(), direction)
         {
             cx.notify();
         }
@@ -1559,8 +1347,8 @@ impl AppState {
         // the endpoint path rather than used as the endpoint path directly
         // (which would drop the root and resolve to a non-existent location).
         let step = nav_step_for(entry);
-        let left_sub = self.left.join(&step.left);
-        let right_sub = self.right.join(&step.right);
+        let left_sub = self.session.left.join(&step.left);
+        let right_sub = self.session.right.join(&step.right);
 
         let both_links = entry.left.as_ref().is_some_and(|l| l.is_symlink)
             && entry.right.as_ref().is_some_and(|r| r.is_symlink);
@@ -1569,9 +1357,9 @@ impl AppState {
             return;
         }
 
-        let depth = self.nav_steps.len();
-        let base_left = self.left.clone();
-        let base_right = self.right.clone();
+        let depth = self.nav.nav_steps.len();
+        let base_left = self.session.left.clone();
+        let base_right = self.session.right.clone();
         let weak = cx.entity().downgrade();
         let join_handle = crate::runtime::spawn_on_tokio({
             // Clone into the resolution future; the originals stay for
@@ -1594,9 +1382,9 @@ impl AppState {
                         // A navigation that happened while the links
                         // were being resolved owns the pair; drop this
                         // stale step instead of stacking it onto it.
-                        if state.nav_steps.len() != depth
-                            || state.left != base_left
-                            || state.right != base_right
+                        if state.nav.nav_steps.len() != depth
+                            || state.session.left != base_left
+                            || state.session.right != base_right
                         {
                             return;
                         }
@@ -1630,12 +1418,12 @@ impl AppState {
             Some((left, right, true)) => (left, right),
             _ => (left_sub, right_sub),
         };
-        self.nav_steps.push(step);
-        self.left = left;
-        self.right = right;
+        self.nav.nav_steps.push(step);
+        self.session.left = left;
+        self.session.right = right;
         self.load.notice = None;
         self.view.expanded.clear();
-        self.record_history();
+        self.nav.record_history();
         self.load_comparison(cx);
     }
 
@@ -1645,27 +1433,23 @@ impl AppState {
     /// root it moves both sides one level up and re-roots the session,
     /// mirroring how a compare tool follows the user out of the pair.
     pub fn navigate_up(&mut self, cx: &mut Context<Self>) {
-        if self.nav_steps.pop().is_some() {
-            let (left, right) = endpoints_at_depth(
-                &self.root_left,
-                &self.root_right,
-                &self.nav_steps,
-            );
-            self.left = left;
-            self.right = right;
+        if self.nav.nav_steps.pop().is_some() {
+            let (left, right) = self.nav.endpoints_at_current_depth();
+            self.session.left = left;
+            self.session.right = right;
         } else if let (Some(lp), Some(rp)) =
-            (self.left.parent(), self.right.parent())
+            (self.session.left.parent(), self.session.right.parent())
         {
-            self.left = lp;
-            self.right = rp;
-            self.root_left = self.left.clone();
-            self.root_right = self.right.clone();
+            self.session.left = lp;
+            self.session.right = rp;
+            self.nav.root_left = self.session.left.clone();
+            self.nav.root_right = self.session.right.clone();
         } else {
             return;
         }
         self.load.notice = None;
         self.view.expanded.clear();
-        self.record_history();
+        self.nav.record_history();
         self.load_comparison(cx);
     }
 
@@ -1674,20 +1458,16 @@ impl AppState {
     /// Clicks on the breadcrumb's current (last) crumb are ignored; the
     /// pair is already there.
     pub fn navigate_to_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
-        if depth >= self.nav_steps.len() {
+        if depth >= self.nav.nav_steps.len() {
             return;
         }
-        self.nav_steps.truncate(depth);
-        let (left, right) = endpoints_at_depth(
-            &self.root_left,
-            &self.root_right,
-            &self.nav_steps,
-        );
-        self.left = left;
-        self.right = right;
+        self.nav.nav_steps.truncate(depth);
+        let (left, right) = self.nav.endpoints_at_current_depth();
+        self.session.left = left;
+        self.session.right = right;
         self.load.notice = None;
         self.view.expanded.clear();
-        self.record_history();
+        self.nav.record_history();
         self.load_comparison(cx);
     }
 
@@ -1706,10 +1486,10 @@ impl AppState {
             self.stop(cx);
         }
         self.swap_sides_in_place();
-        if let Some(comparison) = &mut self.comparison {
+        if let Some(comparison) = &mut self.session.comparison {
             comparison.swap_sides();
         }
-        for status in self.merge_status.values_mut() {
+        for status in self.session.merge_status.values_mut() {
             *status = match *status {
                 MergeRowStatus::TakeLeft => MergeRowStatus::TakeRight,
                 MergeRowStatus::TakeRight => MergeRowStatus::TakeLeft,
@@ -1717,90 +1497,65 @@ impl AppState {
             };
         }
         self.load.notice = None;
-        self.record_history();
+        self.nav.record_history();
         log::push(
             LogLevel::Info,
             format!(
                 "Sides swapped: {} ↔ {}",
-                self.left.display(),
-                self.right.display()
+                self.session.left.display(),
+                self.session.right.display()
             ),
             cx,
         );
         // The cursor follows the same entry by name across the
         // recomputation, as for filter and expansion changes.
         self.view
-            .recompute_keeping_selection(self.comparison.as_ref());
+            .recompute_keeping_selection(self.session.comparison.as_ref());
         cx.notify();
     }
 
     /// Exchange the sides' endpoints, roots, and step segments without
     /// triggering a reload.
     fn swap_sides_in_place(&mut self) {
-        std::mem::swap(&mut self.left, &mut self.right);
-        std::mem::swap(&mut self.root_left, &mut self.root_right);
-        for step in &mut self.nav_steps {
-            std::mem::swap(&mut step.left, &mut step.right);
-        }
+        std::mem::swap(&mut self.session.left, &mut self.session.right);
+        self.nav.swap_sides();
     }
 
     // -----------------------------------------------------------------------
     // Back/forward session history
     // -----------------------------------------------------------------------
 
-    /// Record the current root pair and navigation steps as a new
-    /// history entry, dropping any forward entries.
-    fn record_history(&mut self) {
-        self.history.truncate(self.history_pos + 1);
-        self.history.push(HistoryEntry {
-            root_left: self.root_left.clone(),
-            root_right: self.root_right.clone(),
-            nav_steps: self.nav_steps.clone(),
-        });
-        self.history_pos = self.history.len() - 1;
-    }
-
     /// Whether the pair can step back to a previously compared state.
     pub fn can_go_back(&self) -> bool {
-        self.history_pos > 0
+        self.nav.can_go_back()
     }
 
     /// Whether the pair can step forward after going back.
     pub fn can_go_forward(&self) -> bool {
-        self.history_pos + 1 < self.history.len()
+        self.nav.can_go_forward()
     }
 
     /// Step back to the previously compared base-folder pair.
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
-        if !self.can_go_back() {
+        if !self.nav.step_back() {
             return;
         }
-        self.history_pos -= 1;
         self.restore_history(cx);
     }
 
     /// Step forward to the next compared base-folder pair.
     pub fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if !self.can_go_forward() {
+        if !self.nav.step_forward() {
             return;
         }
-        self.history_pos += 1;
         self.restore_history(cx);
     }
 
-    /// Restore the roots and steps at `history_pos` and re-compare.
+    /// Restore the roots and steps at the history cursor and re-compare.
     fn restore_history(&mut self, cx: &mut Context<Self>) {
-        let entry = self.history[self.history_pos].clone();
-        self.root_left = entry.root_left;
-        self.root_right = entry.root_right;
-        self.nav_steps = entry.nav_steps;
-        let (left, right) = endpoints_at_depth(
-            &self.root_left,
-            &self.root_right,
-            &self.nav_steps,
-        );
-        self.left = left;
-        self.right = right;
+        let (left, right) = self.nav.restore_current();
+        self.session.left = left;
+        self.session.right = right;
         self.load.notice = None;
         self.view.expanded.clear();
         self.load_comparison(cx);
@@ -1838,18 +1593,19 @@ impl AppState {
         let Some(entry) = self.selected_entry() else {
             return;
         };
-        let (left, right) = entry_endpoints(entry, &self.left, &self.right);
+        let (left, right) =
+            entry_endpoints(entry, &self.session.left, &self.session.right);
         match side {
-            BaseSide::Left => self.root_left = left,
-            BaseSide::Right => self.root_right = right,
+            BaseSide::Left => self.nav.root_left = left,
+            BaseSide::Right => self.nav.root_right = right,
             BaseSide::Both => {
-                self.root_left = left;
-                self.root_right = right;
+                self.nav.root_left = left;
+                self.nav.root_right = right;
             }
         }
-        self.nav_steps.clear();
-        self.left = self.root_left.clone();
-        self.right = self.root_right.clone();
+        self.nav.nav_steps.clear();
+        self.session.left = self.nav.root_left.clone();
+        self.session.right = self.nav.root_right.clone();
         self.load.notice = None;
         self.view.expanded.clear();
         log::push(
@@ -1857,20 +1613,20 @@ impl AppState {
             format!(
                 "Base folder set: {}",
                 match side {
-                    BaseSide::Left => self.root_left.display(),
-                    BaseSide::Right => self.root_right.display(),
+                    BaseSide::Left => self.nav.root_left.display(),
+                    BaseSide::Right => self.nav.root_right.display(),
                     BaseSide::Both => {
                         format!(
                             "{} ↔ {}",
-                            self.root_left.display(),
-                            self.root_right.display()
+                            self.nav.root_left.display(),
+                            self.nav.root_right.display()
                         )
                     }
                 }
             ),
             cx,
         );
-        self.record_history();
+        self.nav.record_history();
         self.load_comparison(cx);
     }
 
@@ -1924,7 +1680,8 @@ impl AppState {
     /// modal.
     pub fn selected_attributes(&self) -> Option<AttributesDetail> {
         let entry = self.selected_entry()?;
-        let (left, right) = entry_endpoints(entry, &self.left, &self.right);
+        let (left, right) =
+            entry_endpoints(entry, &self.session.left, &self.session.right);
         let side = |info: Option<&cocomo_lib::EntryInfo>,
                     endpoint: &Endpoint| {
             match info {
@@ -1958,7 +1715,11 @@ impl AppState {
     /// user sees which sides — and therefore which nodes of which
     /// providers — a failure happened between.
     fn endpoints_label(&self) -> String {
-        format!("[left: {} | right: {}]", self.left.url(), self.right.url())
+        format!(
+            "[left: {} | right: {}]",
+            self.session.left.url(),
+            self.session.right.url()
+        )
     }
 
     /// Execute a previously planned transfer on the selected entry, then
@@ -1984,8 +1745,8 @@ impl AppState {
         // When both endpoints address the same directory the entry is a
         // single file, so a second delete would fail on what the first
         // one just removed.
-        if self.left.same_provider(&self.right)
-            && self.left.path() == self.right.path()
+        if self.session.left.same_provider(&self.session.right)
+            && self.session.left.path() == self.session.right.path()
         {
             return Some(vec![left.item]);
         }
@@ -2032,8 +1793,8 @@ impl AppState {
 
         // Both endpoints are moved into the task so the provider borrows
         // the `FsPair` addresses outlive the await.
-        let left = self.left.clone();
-        let right = self.right.clone();
+        let left = self.session.left.clone();
+        let right = self.session.right.clone();
         // Endpoint label for failure messages: names the sides (and their
         // providers) a transfer error happened between.
         let endpoints = self.endpoints_label();
@@ -2120,13 +1881,13 @@ impl AppState {
         settings: SessionSettings,
         cx: &mut Context<Self>,
     ) {
-        self.settings = settings;
+        self.session.update_settings(settings);
         self.reload(cx);
     }
 
     /// The current session settings, for the rules dialog.
     pub fn settings_mut(&mut self) -> &mut SessionSettings {
-        &mut self.settings
+        self.session.settings_mut()
     }
 
     // -----------------------------------------------------------------------
@@ -2136,7 +1897,11 @@ impl AppState {
     /// Absolute endpoints of the selected entry's two sides.
     pub fn selected_endpoints(&self) -> Option<(Endpoint, Endpoint)> {
         let entry = self.selected_entry()?;
-        Some(entry_endpoints(entry, &self.left, &self.right))
+        Some(entry_endpoints(
+            entry,
+            &self.session.left,
+            &self.session.right,
+        ))
     }
 
     /// The endpoints of the selected entry's two sides, if the entry is
@@ -2148,8 +1913,9 @@ impl AppState {
         let files_on_both_sides =
             entry.left.as_ref().is_some_and(|l| !l.is_dir)
                 && entry.right.as_ref().is_some_and(|r| !r.is_dir);
-        files_on_both_sides
-            .then(|| entry_endpoints(entry, &self.left, &self.right))
+        files_on_both_sides.then(|| {
+            entry_endpoints(entry, &self.session.left, &self.session.right)
+        })
     }
 
     /// Run a filesystem operation on the tokio runtime, then re-compare
@@ -2300,8 +2066,8 @@ impl AppState {
     /// Create a new folder inside `side`'s current directory.
     pub fn new_folder(&mut self, side: Side, cx: &mut Context<Self>) {
         let endpoint = match side {
-            Side::Left => self.left.clone(),
-            Side::Right => self.right.clone(),
+            Side::Left => self.session.left.clone(),
+            Side::Right => self.session.right.clone(),
         };
         self.run_fs_op(
             "Creating folder…",
@@ -2320,8 +2086,8 @@ impl AppState {
     /// which fails when the right side already carries that name. Both
     /// sides go through the provider, so a remote side is supported.
     pub fn new_folder_both(&mut self, cx: &mut Context<Self>) {
-        let left = self.left.clone();
-        let right = self.right.clone();
+        let left = self.session.left.clone();
+        let right = self.session.right.clone();
         self.run_fs_op(
             "Creating folder…",
             "Created a new folder on both sides",
@@ -2336,20 +2102,7 @@ impl AppState {
     /// The compared path of `side` at every recorded history position,
     /// oldest first, for the path bar's history dropdown.
     pub fn side_path_history(&self, side: Side) -> Vec<String> {
-        self.history
-            .iter()
-            .map(|h| {
-                let (left, right) = endpoints_at_depth(
-                    &h.root_left,
-                    &h.root_right,
-                    &h.nav_steps,
-                );
-                match side {
-                    Side::Left => left.display(),
-                    Side::Right => right.display(),
-                }
-            })
-            .collect()
+        self.nav.side_path_history(side)
     }
 
     /// Copy (or move) the selected entry into `dest_dir`.
@@ -2364,9 +2117,9 @@ impl AppState {
         };
         // Copy from the side that exists, preferring the left.
         let source = if entry.left.is_some() {
-            entry_endpoints(entry, &self.left, &self.right).0
+            entry_endpoints(entry, &self.session.left, &self.session.right).0
         } else {
-            entry_endpoints(entry, &self.left, &self.right).1
+            entry_endpoints(entry, &self.session.left, &self.session.right).1
         };
         let busy = if move_entry {
             "Moving to folder…"
@@ -2403,7 +2156,7 @@ impl AppState {
         &self,
         kind: SyncKind,
     ) -> Option<(Vec<TransferItem>, usize)> {
-        let comparison = self.comparison.as_ref()?;
+        let comparison = self.session.comparison.as_ref()?;
         let mut items = Vec::new();
         let mut skipped_newer = 0usize;
         collect_sync_items(comparison, kind, &mut items, &mut skipped_newer);
@@ -2426,8 +2179,8 @@ impl AppState {
         self.load.notice = None;
         cx.notify();
 
-        let left = self.left.clone();
-        let right = self.right.clone();
+        let left = self.session.left.clone();
+        let right = self.session.right.clone();
         // Endpoint label for failure messages (see `run_transfer_items`).
         let endpoints = self.endpoints_label();
         let copy_options = self.resolved_copy_options();
@@ -2510,7 +2263,7 @@ impl AppState {
     /// not row index), matching the data-table guidance to keep selection
     /// stable across reordering.
     pub fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
-        self.view.set_sort(self.comparison.as_ref(), key);
+        self.view.set_sort(self.session.comparison.as_ref(), key);
         cx.notify();
     }
 
@@ -2531,13 +2284,13 @@ impl AppState {
     ) {
         // A sync session is defined by showing only actionable rows; the
         // same-content toggle is inert there.
-        if self.session_type == SessionType::DirSync
+        if self.session.session_type == SessionType::DirSync
             && filter == StatusFilter::Equal
         {
             return;
         }
         self.view
-            .toggle_status_filter(self.comparison.as_ref(), filter);
+            .toggle_status_filter(self.session.comparison.as_ref(), filter);
         cx.notify();
     }
 
@@ -2560,7 +2313,7 @@ impl AppState {
     ) {
         if self
             .view
-            .set_filter_preset(self.comparison.as_ref(), preset)
+            .set_filter_preset(self.session.comparison.as_ref(), preset)
         {
             cx.notify();
         }
@@ -2569,13 +2322,14 @@ impl AppState {
     /// Toggle the display of hidden (dot-prefixed) entries, keeping the
     /// selection on the same entry when it stays visible.
     pub fn toggle_show_hidden(&mut self, cx: &mut Context<Self>) {
-        self.view.toggle_show_hidden(self.comparison.as_ref());
+        self.view
+            .toggle_show_hidden(self.session.comparison.as_ref());
         cx.notify();
     }
 
     /// Reset every display filter: all status bits and hidden entries.
     pub fn show_all_filters(&mut self, cx: &mut Context<Self>) {
-        if self.view.show_all_filters(self.comparison.as_ref()) {
+        if self.view.show_all_filters(self.session.comparison.as_ref()) {
             cx.notify();
         }
     }
@@ -2588,13 +2342,13 @@ impl AppState {
     /// The entered filter patterns, oldest first (persisted in the
     /// session settings).
     pub fn filter_history(&self) -> &[String] {
-        &self.settings.name_filter
+        &self.session.settings.name_filter
     }
 
     /// The full filter editor's rules, one glob token per entry with a
     /// `!` prefix marking excludes (persisted in the session settings).
     pub fn filter_rules(&self) -> &[String] {
-        &self.settings.filter_rules
+        &self.session.settings.filter_rules
     }
 
     /// Replace the filter editor's rules and re-apply the combined name
@@ -2605,13 +2359,13 @@ impl AppState {
         rules: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        if rules == self.settings.filter_rules {
+        if rules == self.session.settings.filter_rules {
             return;
         }
-        self.settings.filter_rules = rules;
+        self.session.settings.filter_rules = rules;
         self.view.reapply_filter(
-            self.comparison.as_ref(),
-            &self.settings.filter_rules,
+            self.session.comparison.as_ref(),
+            &self.session.settings.filter_rules,
             cx,
         );
         cx.notify();
@@ -2634,16 +2388,16 @@ impl AppState {
             return;
         }
         self.view.set_filter_pattern(
-            self.comparison.as_ref(),
+            self.session.comparison.as_ref(),
             (!pattern.is_empty()).then(|| pattern.to_string()),
-            &self.settings.filter_rules,
+            &self.session.settings.filter_rules,
             cx,
         );
         if !pattern.is_empty()
-            && self.settings.name_filter.last().map(String::as_str)
+            && self.session.settings.name_filter.last().map(String::as_str)
                 != Some(pattern)
         {
-            self.settings.name_filter.push(pattern.to_string());
+            self.session.settings.name_filter.push(pattern.to_string());
         }
         if pattern.is_empty() {
             log::push(LogLevel::Info, "Filter cleared", cx);
@@ -2656,7 +2410,8 @@ impl AppState {
     /// Expand or collapse the directory with the given root-relative
     /// path, keeping the selection on the same entry by name.
     pub fn toggle_expanded(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.view.toggle_expanded(self.comparison.as_ref(), path);
+        self.view
+            .toggle_expanded(self.session.comparison.as_ref(), path);
         cx.notify();
     }
 
@@ -2669,23 +2424,24 @@ impl AppState {
         expanded: bool,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .view
-            .set_dir_expanded(self.comparison.as_ref(), path, expanded)
-        {
+        if self.view.set_dir_expanded(
+            self.session.comparison.as_ref(),
+            path,
+            expanded,
+        ) {
             cx.notify();
         }
     }
 
     /// Expand every directory in the loaded tree.
     pub fn expand_all(&mut self, cx: &mut Context<Self>) {
-        self.view.expand_all(self.comparison.as_ref());
+        self.view.expand_all(self.session.comparison.as_ref());
         cx.notify();
     }
 
     /// Collapse every expanded directory.
     pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
-        self.view.collapse_all(self.comparison.as_ref());
+        self.view.collapse_all(self.session.comparison.as_ref());
         cx.notify();
     }
 
@@ -2702,14 +2458,15 @@ impl AppState {
     /// pattern and the editor rules, so this selects what the filter
     /// leaves visible. Directories stay out of the selection.
     pub fn select_by_filter(&mut self, cx: &mut Context<Self>) {
-        self.view.select_by_filter(self.comparison.as_ref());
+        self.view.select_by_filter(self.session.comparison.as_ref());
         cx.notify();
     }
 
     /// Root-relative paths of every visible file row, in display order
     /// (the Sessions ▸ Export filenames command writes these).
     pub fn visible_file_paths(&self) -> Vec<String> {
-        self.view.visible_file_paths(self.comparison.as_ref())
+        self.view
+            .visible_file_paths(self.session.comparison.as_ref())
     }
 
     /// Point `side` at `path`, keeping the other side, and re-compare.
@@ -2727,15 +2484,19 @@ impl AppState {
             return;
         }
         match side {
-            Side::Left => self.left = self.left.with_path(path),
-            Side::Right => self.right = self.right.with_path(path),
+            Side::Left => {
+                self.session.left = self.session.left.with_path(path)
+            }
+            Side::Right => {
+                self.session.right = self.session.right.with_path(path)
+            }
         }
-        self.root_left = self.left.clone();
-        self.root_right = self.right.clone();
-        self.nav_steps.clear();
+        self.nav.root_left = self.session.left.clone();
+        self.nav.root_right = self.session.right.clone();
+        self.nav.nav_steps.clear();
         self.load.notice = None;
         self.view.expanded.clear();
-        self.record_history();
+        self.nav.record_history();
         self.load_comparison(cx);
     }
 
@@ -2748,20 +2509,19 @@ impl AppState {
         compare_files: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.settings.compare_files == compare_files {
-            return;
+        if self.session.set_compare_files(compare_files) {
+            self.reload(cx);
         }
-        self.settings.compare_files = compare_files;
-        self.reload(cx);
     }
 
     /// Toggle `name` in the session's ignore list.
     pub fn toggle_ignored(&mut self, name: &str, cx: &mut Context<Self>) {
-        if let Some(pos) = self.settings.ignored.iter().position(|n| n == name)
+        if let Some(pos) =
+            self.session.settings.ignored.iter().position(|n| n == name)
         {
-            self.settings.ignored.remove(pos);
+            self.session.settings.ignored.remove(pos);
         } else {
-            self.settings.ignored.push(name.to_string());
+            self.session.settings.ignored.push(name.to_string());
         }
         cx.notify();
     }
@@ -2781,15 +2541,16 @@ impl AppState {
         &mut self,
         comparison: DirComparison,
     ) {
-        self.comparison = Some(comparison);
-        self.view.recompute_display_order(self.comparison.as_ref());
+        self.session.comparison = Some(comparison);
+        self.view
+            .recompute_display_order(self.session.comparison.as_ref());
         self.view.selected_index = 0;
     }
 
     /// Whether the auto-load has been triggered.
     #[allow(dead_code)]
     pub fn auto_loaded(&self) -> bool {
-        self.comparison.is_some()
+        self.session.comparison.is_some()
             || self.load.loading
             || self.load.error.is_some()
     }
@@ -2797,7 +2558,7 @@ impl AppState {
     /// Mark auto-load as triggered and start loading if not already done.
     pub fn trigger_auto_load(&mut self, cx: &mut Context<Self>) {
         if !self.load.loading
-            && self.comparison.is_none()
+            && self.session.comparison.is_none()
             && self.load.error.is_none()
         {
             self.load_comparison(cx);
@@ -2881,7 +2642,7 @@ mod tests {
     use gpui::{AppContext as _, TestAppContext};
 
     use super::*;
-    use crate::state::view::compute_display_order;
+    use crate::state::{nav::endpoints_at_depth, view::compute_display_order};
 
     fn info(path: &str, size: u64, modified: &str) -> EntryInfo {
         EntryInfo {
@@ -3762,20 +3523,20 @@ mod tests {
             // Exercise the pure bookkeeping half of the swap; the
             // public method mirrors the comparison in place and is
             // covered by the dedicated swap test below.
-            state.nav_steps.push(NavStep {
+            state.nav.nav_steps.push(NavStep {
                 label: "sub".into(),
                 left: "sub".into(),
                 right: "other/sub".into(),
             });
-            state.left = state.left.join("sub");
-            state.right = state.right.join("other/sub");
+            state.session.left = state.session.left.join("sub");
+            state.session.right = state.session.right.join("other/sub");
             state.swap_sides_in_place();
-            assert_eq!(state.left.display(), "/right/other/sub");
-            assert_eq!(state.right.display(), "/left/sub");
-            assert_eq!(state.root_left.display(), "/right");
-            assert_eq!(state.root_right.display(), "/left");
-            assert_eq!(state.nav_steps[0].left, "other/sub");
-            assert_eq!(state.nav_steps[0].right, "sub");
+            assert_eq!(state.session.left.display(), "/right/other/sub");
+            assert_eq!(state.session.right.display(), "/left/sub");
+            assert_eq!(state.nav.root_left.display(), "/right");
+            assert_eq!(state.nav.root_right.display(), "/left");
+            assert_eq!(state.nav.nav_steps[0].left, "other/sub");
+            assert_eq!(state.nav.nav_steps[0].right, "sub");
         });
     }
 
@@ -3815,7 +3576,7 @@ mod tests {
             assert_eq!(entry.right.as_ref().unwrap().size, 300);
 
             // The left orphan became a right orphan.
-            let entries = &state.comparison.as_ref().unwrap().entries;
+            let entries = &state.session.comparison.as_ref().unwrap().entries;
             let charlie =
                 entries.iter().find(|e| e.name == "charlie.txt").unwrap();
             assert_eq!(charlie.status, DirEntryStatus::RightOrphan);
@@ -4215,18 +3976,18 @@ mod tests {
             assert!(!state.can_go_forward());
 
             // Recording a navigation step makes back available.
-            state.nav_steps.push(NavStep {
+            state.nav.nav_steps.push(NavStep {
                 label: "sub".into(),
                 left: "sub".into(),
                 right: "sub".into(),
             });
-            state.left = state.left.join("sub");
-            state.right = state.right.join("sub");
-            state.record_history();
+            state.session.left = state.session.left.join("sub");
+            state.session.right = state.session.right.join("sub");
+            state.nav.record_history();
             assert!(state.can_go_back());
 
             // Stepping back restores the session roots.
-            state.history_pos -= 1;
+            state.nav.history_pos -= 1;
             state.restore_history(_cx);
             assert_eq!(state.left().display(), "/left");
             assert_eq!(state.right().display(), "/right");
@@ -4234,7 +3995,7 @@ mod tests {
             assert!(state.can_go_forward());
 
             // Stepping forward returns to the entered directory.
-            state.history_pos += 1;
+            state.nav.history_pos += 1;
             state.restore_history(_cx);
             assert_eq!(state.left().display(), "/left/sub");
             assert_eq!(state.nav_steps().len(), 1);
@@ -4356,10 +4117,10 @@ mod tests {
                 "merge-fail".into(),
                 cx,
             );
-            state.session_type = SessionType::DirMerge;
-            state.center = Some(Endpoint::local(&center_absent));
+            state.session.session_type = SessionType::DirMerge;
+            state.session.center = Some(Endpoint::local(&center_absent));
             // Isolate the merge scan; the content pass is out of scope.
-            state.settings.compare_files = false;
+            state.session.settings.compare_files = false;
             state
         });
 
