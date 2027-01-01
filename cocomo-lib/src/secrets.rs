@@ -19,6 +19,10 @@
 //!   `COCOMO_FTP_PASSWORD` for `Secrets::get("ftp", "password")`) and then, on
 //!   macOS with the `keychain` feature enabled, the macOS keychain via the
 //!   `/usr/bin/security` tool.
+//! - [`KeyStorage`]: the read/write/delete key-storage abstraction used for
+//!   the profile store master key. The system backend stores secrets in the
+//!   macOS keychain when available and leaves writes invisible in process
+//!   arguments by feeding them over stdin.
 //! - [`Prompter`]: an abstraction over interactive, one-time credential entry.
 //!   Secrets read through a prompter are used for the current process only and
 //!   never persisted. [`NullPrompter`] never prompts (the default for
@@ -27,9 +31,249 @@
 
 use std::env;
 #[cfg(feature = "prompt")]
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal};
+#[cfg(any(
+    feature = "prompt",
+    all(feature = "keychain", target_os = "macos")
+))]
+use std::io::Write;
 #[cfg(all(feature = "keychain", target_os = "macos"))]
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+use thiserror::Error;
+#[cfg(any(
+    test,
+    all(feature = "keychain", target_os = "macos")
+))]
+use zeroize::Zeroizing;
+
+/// Keychain service name for the profile store master key.
+pub(crate) const MASTER_KEY_SERVICE: &str = "cocomo";
+/// Keychain account name for the profile store master key.
+pub(crate) const MASTER_KEY_ACCOUNT: &str = "master_key";
+
+/// Error returned by a [`KeyStorage`] backend.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub(crate) struct KeyStorageError(pub(crate) String);
+
+impl KeyStorageError {
+    /// Create an error with the given reason.
+    pub(crate) fn new(reason: impl Into<String>) -> Self {
+        Self(reason.into())
+    }
+}
+
+/// Storage for a key that can be read, written, and deleted.
+pub(crate) trait KeyStorage {
+    /// Read the secret stored under `account` for `service`.
+    fn read(&self, service: &str, account: &str) -> Option<String>;
+
+    /// Write `secret` under `account` for `service`, replacing any existing
+    /// value.
+    fn write(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), KeyStorageError>;
+
+    /// Delete the entry stored under `account` for `service`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "part of the key-storage API")
+    )]
+    fn delete(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<(), KeyStorageError>;
+}
+
+/// System key storage backed by the macOS keychain where available.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SystemKeyStorage;
+
+impl SystemKeyStorage {
+    /// Create a system key store.
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl KeyStorage for SystemKeyStorage {
+    fn read(&self, service: &str, account: &str) -> Option<String> {
+        #[cfg(all(feature = "keychain", target_os = "macos"))]
+        {
+            keychain_lookup(service, account)
+        }
+        #[cfg(not(all(feature = "keychain", target_os = "macos")))]
+        {
+            let _ = (service, account);
+            None
+        }
+    }
+
+    fn write(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), KeyStorageError> {
+        #[cfg(all(feature = "keychain", target_os = "macos"))]
+        {
+            keychain_store(service, account, secret)
+        }
+        #[cfg(not(all(feature = "keychain", target_os = "macos")))]
+        {
+            let _ = (service, account, secret);
+            Err(KeyStorageError::new(
+                "the system keychain is not available on this platform",
+            ))
+        }
+    }
+
+    fn delete(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<(), KeyStorageError> {
+        #[cfg(all(feature = "keychain", target_os = "macos"))]
+        {
+            keychain_delete(service, account)
+        }
+        #[cfg(not(all(feature = "keychain", target_os = "macos")))]
+        {
+            let _ = (service, account);
+            Err(KeyStorageError::new(
+                "the system keychain is not available on this platform",
+            ))
+        }
+    }
+}
+
+/// The command fed to `security -i` for writing a keychain entry.
+#[cfg(any(
+    test,
+    all(feature = "keychain", target_os = "macos")
+))]
+struct KeychainWritePlan {
+    args: Vec<String>,
+    stdin: Zeroizing<String>,
+}
+
+#[cfg(any(
+    test,
+    all(feature = "keychain", target_os = "macos")
+))]
+fn quote_security_arg(arg: &str) -> String {
+    let mut quoted = String::from("'");
+    for ch in arg.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Build the `security -i` invocation that writes an entry.
+///
+/// The secret is hex-encoded and sent over stdin, so it never appears in
+/// process arguments visible to other local users.
+#[cfg(any(
+    test,
+    all(feature = "keychain", target_os = "macos")
+))]
+fn keychain_write_plan(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> KeychainWritePlan {
+    let hex_secret = Zeroizing::new(hex::encode(secret));
+    let command = Zeroizing::new(format!(
+        "add-generic-password -U -a {} -s {} -X {}\n",
+        quote_security_arg(account),
+        quote_security_arg(service),
+        &*hex_secret
+    ));
+    KeychainWritePlan {
+        args: vec!["-i".to_string()],
+        stdin: command,
+    }
+}
+
+#[cfg(all(feature = "keychain", target_os = "macos"))]
+fn keychain_store(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), KeyStorageError> {
+    let plan = keychain_write_plan(service, account, secret);
+    let mut child = Command::new("/usr/bin/security")
+        .args(&plan.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            KeyStorageError::new(format!(
+                "failed to run the security tool: {e}"
+            ))
+        })?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(plan.stdin.as_bytes())
+    {
+        let _ = child.kill();
+        return Err(KeyStorageError::new(format!(
+            "failed to send the secret to the security tool: {e}"
+        )));
+    }
+    let output = child.wait_with_output().map_err(|e| {
+        KeyStorageError::new(format!("failed to wait for security tool: {e}"))
+    })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let message = String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned();
+        Err(KeyStorageError::new(if message.is_empty() {
+            "security tool failed to store the entry".to_string()
+        } else {
+            message
+        }))
+    }
+}
+
+#[cfg(all(feature = "keychain", target_os = "macos"))]
+fn keychain_delete(
+    service: &str,
+    account: &str,
+) -> Result<(), KeyStorageError> {
+    let output = Command::new("/usr/bin/security")
+        .args(["delete-generic-password", "-s", service, "-a", account])
+        .output()
+        .map_err(|e| {
+            KeyStorageError::new(format!(
+                "failed to run the security tool: {e}"
+            ))
+        })?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let message = String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned();
+        Err(KeyStorageError::new(if message.is_empty() {
+            "security tool failed to delete the entry".to_string()
+        } else {
+            message
+        }))
+    }
+}
 
 /// A read-only password safe backed by environment variables and, on macOS
 /// with the `keychain` feature, the macOS keychain.
@@ -272,6 +516,74 @@ mod tests {
         temp_env::with_var("COCOMO_FTP_PASSWORD", Some(""), || {
             assert_eq!(secrets.get("ftp", "password"), None);
         });
+    }
+
+    #[derive(Default)]
+    struct FakeKeyStorage {
+        entries: std::cell::RefCell<
+            std::collections::BTreeMap<(String, String), String>,
+        >,
+    }
+
+    impl KeyStorage for FakeKeyStorage {
+        fn read(&self, service: &str, account: &str) -> Option<String> {
+            self.entries
+                .borrow()
+                .get(&(service.to_string(), account.to_string()))
+                .cloned()
+        }
+
+        fn write(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &str,
+        ) -> Result<(), KeyStorageError> {
+            self.entries.borrow_mut().insert(
+                (service.to_string(), account.to_string()),
+                secret.to_string(),
+            );
+            Ok(())
+        }
+
+        fn delete(
+            &self,
+            service: &str,
+            account: &str,
+        ) -> Result<(), KeyStorageError> {
+            self.entries
+                .borrow_mut()
+                .remove(&(service.to_string(), account.to_string()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn key_storage_round_trips_with_injected_backend() {
+        let storage = FakeKeyStorage::default();
+        assert_eq!(storage.read("svc", "acct"), None);
+
+        storage.write("svc", "acct", "secret").unwrap();
+        assert_eq!(storage.read("svc", "acct").as_deref(), Some("secret"));
+
+        storage.delete("svc", "acct").unwrap();
+        assert_eq!(storage.read("svc", "acct"), None);
+    }
+
+    #[test]
+    fn keychain_write_keeps_secret_out_of_arguments() {
+        let secret = "top-secret-master-key";
+        let plan = keychain_write_plan("cocomo", "master_key", secret);
+        assert_eq!(plan.args, ["-i"]);
+        assert!(
+            !plan.args.iter().any(|arg| arg.contains(secret)),
+            "secret leaked into process args: {:?}",
+            plan.args
+        );
+        assert!(
+            plan.stdin.contains(&hex::encode(secret)),
+            "secret must travel over stdin"
+        );
     }
 
     #[test]

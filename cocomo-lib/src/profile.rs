@@ -36,7 +36,10 @@
 //! profile has an `[[profile]]` table containing its `id`, `provider_type`,
 //! and `settings`. Encrypted secrets are stored in the same file under the
 //! `secrets` key of each profile table. The hex-encoded master key needed
-//! to decrypt them lives in `cocomo/config.toml`, and
+//! to decrypt them is resolved from `COCOMO_MASTER_KEY` first, then the
+//! system keychain where available, then a legacy `master_key` entry in
+//! `cocomo/config.toml`; legacy config keys are migrated to the keychain
+//! when possible and removed from the file only after the write succeeds.
 //! [`ProfileStore::open_default`] loads both files from the default config
 //! directory.
 
@@ -68,6 +71,9 @@ use crate::{
     config::config_dir,
     fs::CopyOptions,
     provider::{Provider, ProviderError},
+    secrets::{
+        KeyStorage, MASTER_KEY_ACCOUNT, MASTER_KEY_SERVICE, SystemKeyStorage,
+    },
 };
 
 type HmacSha256 = SimpleHmac<Sha256>;
@@ -1091,22 +1097,31 @@ impl CompareFile {
 
 /// Resolve the master key for the default profile store.
 ///
-/// Checks the `COCOMO_MASTER_KEY` environment variable first, then the
-/// `master_key` entry of `config.toml`, and finally generates a fresh
-/// random key that is persisted to `config.toml` (with owner-only
-/// permissions) so encrypted secrets stay decryptable on the next run.
+/// Checks the `COCOMO_MASTER_KEY` environment variable first, then a legacy
+/// `master_key` entry in `config.toml` (migrating it to the keychain when
+/// possible), then the keychain, and finally generates a fresh random key
+/// stored in the keychain or, when that is unavailable, in `config.toml`
+/// (with owner-only permissions) so encrypted secrets stay decryptable on
+/// the next run.
 pub fn default_master_key() -> ProfileResult<Zeroizing<Vec<u8>>> {
     read_master_key(&default_config_path())
 }
 
-/// Read the master key from one specific config file.
-///
-/// Falls back to a freshly generated key when neither the environment
-/// nor the file provides one. Failing to persist that fresh key is an
-/// error: secrets encrypted with an ephemeral key could not be decrypted
-/// on the next run, so the user has to learn about it now.
+/// Read the master key from one specific config file using the system
+/// keychain backend.
 fn read_master_key(
     config_path: &Path,
+) -> ProfileResult<Zeroizing<Vec<u8>>> {
+    read_master_key_with(config_path, &SystemKeyStorage::new())
+}
+
+/// Read the master key with an injectable key-storage backend.
+///
+/// Resolution order is `COCOMO_MASTER_KEY`, a valid legacy key in the
+/// config file, the keychain, and finally a freshly generated key.
+fn read_master_key_with(
+    config_path: &Path,
+    keychain: &dyn KeyStorage,
 ) -> ProfileResult<Zeroizing<Vec<u8>>> {
     if let Ok(hex_key) = env::var(MASTER_KEY_ENV) {
         let hex_key = Zeroizing::new(hex_key);
@@ -1124,6 +1139,25 @@ fn read_master_key(
         if let Ok(bytes) = hex::decode(&*hex_key) {
             let bytes = Zeroizing::new(bytes);
             if bytes.len() >= 32 {
+                let encoded = Zeroizing::new(hex::encode(&*bytes));
+                if keychain
+                    .write(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT, &encoded)
+                    .is_ok()
+                {
+                    remove_master_key(config_path)?;
+                }
+                return Ok(bytes);
+            }
+        }
+    }
+
+    if let Some(hex_key) =
+        keychain.read(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT)
+    {
+        let hex_key = Zeroizing::new(hex_key);
+        if let Ok(bytes) = hex::decode(&*hex_key) {
+            let bytes = Zeroizing::new(bytes);
+            if bytes.len() >= 32 {
                 return Ok(bytes);
             }
         }
@@ -1135,6 +1169,13 @@ fn read_master_key(
             reason: e.to_string(),
         }
     })?;
+    let encoded = Zeroizing::new(hex::encode(&*key));
+    if keychain
+        .write(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT, &encoded)
+        .is_ok()
+    {
+        return Ok(key);
+    }
     // Propagate: silently swallowing this would encrypt the next secrets
     // with a key that dies with the process.
     write_master_key(config_path, &key)?;
@@ -1176,6 +1217,17 @@ fn write_master_key(config_path: &Path, key: &[u8]) -> ProfileResult<()> {
     let hex_key = Zeroizing::new(hex::encode(key));
     config.master_key = Some(hex_key.to_string());
     write_config(config_path, &config)
+}
+
+/// Remove the legacy master-key entry from `config.toml`.
+///
+/// Every other section, notably `[copy]` and `[compare]`, is preserved.
+fn remove_master_key(config_path: &Path) -> ProfileResult<()> {
+    let mut config = read_config(config_path)?;
+    if config.master_key.take().is_some() {
+        write_config(config_path, &config)?;
+    }
+    Ok(())
 }
 
 /// Read the global copy defaults from `config.toml`.
@@ -1435,7 +1487,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::fs::NodeFileSystem;
+    use crate::{
+        fs::NodeFileSystem,
+        secrets::KeyStorageError,
+    };
 
     fn make_test_store() -> (ProfileStore, PathBuf) {
         let dir = std::env::temp_dir()
@@ -1448,6 +1503,75 @@ mod tests {
 
     fn cleanup(dir: &Path) {
         let _ = fs_err::remove_dir_all(dir);
+    }
+
+    struct FakeKeyStorage {
+        entries: std::cell::RefCell<BTreeMap<(String, String), String>>,
+        fail_writes: bool,
+    }
+
+    impl FakeKeyStorage {
+        fn new() -> Self {
+            Self {
+                entries: std::cell::RefCell::new(BTreeMap::new()),
+                fail_writes: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                entries: std::cell::RefCell::new(BTreeMap::new()),
+                fail_writes: true,
+            }
+        }
+
+        fn with_entry(service: &str, account: &str, secret: &str) -> Self {
+            let storage = Self::new();
+            storage
+                .entries
+                .borrow_mut()
+                .insert((service.into(), account.into()), secret.into());
+            storage
+        }
+
+        fn entry(&self, service: &str, account: &str) -> Option<String> {
+            self.entries.borrow().get(&(service.into(), account.into())).cloned()
+        }
+    }
+
+    impl KeyStorage for FakeKeyStorage {
+        fn read(&self, service: &str, account: &str) -> Option<String> {
+            self.entry(service, account)
+        }
+
+        fn write(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &str,
+        ) -> Result<(), KeyStorageError> {
+            if self.fail_writes {
+                return Err(KeyStorageError::new(
+                    "injected keychain failure",
+                ));
+            }
+            self.entries.borrow_mut().insert(
+                (service.into(), account.into()),
+                secret.into(),
+            );
+            Ok(())
+        }
+
+        fn delete(
+            &self,
+            service: &str,
+            account: &str,
+        ) -> Result<(), KeyStorageError> {
+            self.entries
+                .borrow_mut()
+                .remove(&(service.into(), account.into()));
+            Ok(())
+        }
     }
 
     #[test]
@@ -2089,21 +2213,28 @@ mod tests {
                 ("APPDATA", Some(config_dir.as_str())),
             ],
             || {
-                let first = default_master_key().unwrap();
+                let keychain = FakeKeyStorage::failing();
+                let path = default_config_path();
+                let first =
+                    read_master_key_with(&path, &keychain).unwrap();
                 assert_eq!(first.len(), 32);
                 // A second lookup must return the persisted key, not a
                 // fresh random one, otherwise secrets encrypted in the
                 // first run would be unreadable in the second.
-                assert_eq!(default_master_key().unwrap(), first);
-                let content =
-                    fs_err::read_to_string(default_config_path()).unwrap();
+                assert_eq!(
+                    read_master_key_with(&path, &keychain).unwrap(),
+                    first
+                );
+                let content = fs_err::read_to_string(&path).unwrap();
                 assert!(content.contains("master_key"));
                 // The environment variable takes precedence over the
                 // stored key.
                 let hex_key = "bb".repeat(32);
                 temp_env::with_var(MASTER_KEY_ENV, Some(&hex_key), || {
                     assert_eq!(
-                        default_master_key().unwrap().as_slice(),
+                        read_master_key_with(&path, &keychain)
+                            .unwrap()
+                            .as_slice(),
                         &[0xBBu8; 32]
                     );
                 });
@@ -2120,8 +2251,9 @@ mod tests {
             format!("master_key = \"{}\"", hex::encode([0x42u8; 32])),
         )
         .unwrap();
+        let keychain = FakeKeyStorage::failing();
         assert_eq!(
-            read_master_key(&path).unwrap().as_slice(),
+            read_master_key_with(&path, &keychain).unwrap().as_slice(),
             &[0x42u8; 32]
         );
     }
@@ -2130,15 +2262,213 @@ mod tests {
     fn master_key_generated_and_persisted() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
+        let keychain = FakeKeyStorage::failing();
         temp_env::with_var_unset(MASTER_KEY_ENV, || {
-            let first = read_master_key(&path).unwrap();
+            let first = read_master_key_with(&path, &keychain).unwrap();
             assert_eq!(first.len(), 32);
             // A second read must find the persisted key, not a fresh one
             // (otherwise encrypted secrets would be unreadable next run).
-            assert_eq!(read_master_key(&path).unwrap(), first);
+            assert_eq!(
+                read_master_key_with(&path, &keychain).unwrap(),
+                first
+            );
             let content = fs_err::read_to_string(&path).unwrap();
             assert!(content.contains("master_key"));
         });
+    }
+
+    #[test]
+    fn master_key_lookup_order_prefers_env_then_config_then_keychain() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config_key = [0x42u8; 32];
+        let keychain_key = [0x43u8; 32];
+        let env_key = [0x44u8; 32];
+        fs_err::write(
+            &path,
+            format!(
+                "master_key = \"{}\"\n[copy]\npreserve_mode = true\n",
+                hex::encode(config_key)
+            ),
+        )
+        .unwrap();
+        let keychain = FakeKeyStorage::with_entry(
+            MASTER_KEY_SERVICE,
+            MASTER_KEY_ACCOUNT,
+            &hex::encode(keychain_key),
+        );
+
+        temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            assert_eq!(
+                read_master_key_with(&path, &keychain).unwrap().as_slice(),
+                &config_key
+            );
+        });
+        // Config key is authoritative over a conflicting keychain entry
+        // and migrates there.
+        assert_eq!(
+            keychain
+                .entry(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT)
+                .unwrap(),
+            hex::encode(config_key)
+        );
+
+        // With no config key left, the keychain provides the key.
+        temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            assert_eq!(
+                read_master_key_with(&path, &keychain).unwrap().as_slice(),
+                &config_key
+            );
+        });
+
+        temp_env::with_var(MASTER_KEY_ENV, Some(&hex::encode(env_key)), || {
+            assert_eq!(
+                read_master_key_with(&path, &keychain).unwrap().as_slice(),
+                &env_key
+            );
+        });
+    }
+
+    #[test]
+    fn legacy_config_key_migrates_to_keychain_and_preserves_sections() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let key = [0x42u8; 32];
+        fs_err::write(
+            &path,
+            format!(
+                "master_key = \"{}\"\n[copy]\npreserve_mode = true\n\
+                 [compare]\nfollow_links = true\n",
+                hex::encode(key)
+            ),
+        )
+        .unwrap();
+        let keychain = FakeKeyStorage::new();
+
+        temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            assert_eq!(
+                read_master_key_with(&path, &keychain).unwrap().as_slice(),
+                &key
+            );
+        });
+
+        assert_eq!(
+            keychain
+                .entry(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT)
+                .unwrap(),
+            hex::encode(key)
+        );
+        let content = fs_err::read_to_string(&path).unwrap();
+        assert!(!content.contains("master_key"), "{content}");
+        assert_eq!(
+            read_copy_defaults(&path).unwrap(),
+            CopyOptions {
+                preserve_mode: true,
+                ..CopyOptions::default()
+            }
+        );
+        assert!(read_compare_defaults(&path).unwrap());
+    }
+
+    #[test]
+    fn legacy_config_key_migration_failure_keeps_config_key() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let key = [0x42u8; 32];
+        fs_err::write(
+            &path,
+            format!(
+                "master_key = \"{}\"\n[copy]\npreserve_mode = true\n\
+                 [compare]\nfollow_links = true\n",
+                hex::encode(key)
+            ),
+        )
+        .unwrap();
+        let keychain = FakeKeyStorage::failing();
+
+        temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            assert_eq!(
+                read_master_key_with(&path, &keychain).unwrap().as_slice(),
+                &key
+            );
+        });
+
+        let content = fs_err::read_to_string(&path).unwrap();
+        assert!(
+            content.contains(&hex::encode(key)),
+            "config key must remain after migration failure: {content}"
+        );
+        assert_eq!(
+            read_copy_defaults(&path).unwrap(),
+            CopyOptions {
+                preserve_mode: true,
+                ..CopyOptions::default()
+            }
+        );
+        assert!(read_compare_defaults(&path).unwrap());
+    }
+
+    #[test]
+    fn master_key_prefers_keychain_when_no_config_key() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let key = [0x42u8; 32];
+        let keychain = FakeKeyStorage::with_entry(
+            MASTER_KEY_SERVICE,
+            MASTER_KEY_ACCOUNT,
+            &hex::encode(key),
+        );
+        temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            assert_eq!(
+                read_master_key_with(&path, &keychain).unwrap().as_slice(),
+                &key
+            );
+        });
+        assert!(!path.exists(), "keychain hit must not create config");
+    }
+
+    #[test]
+    fn master_key_generated_into_keychain_when_available() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let keychain = FakeKeyStorage::new();
+        temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            let key = read_master_key_with(&path, &keychain).unwrap();
+            assert_eq!(key.len(), 32);
+            assert_eq!(
+                keychain
+                    .entry(MASTER_KEY_SERVICE, MASTER_KEY_ACCOUNT)
+                    .unwrap(),
+                hex::encode(&*key)
+            );
+        });
+        assert!(!path.exists(), "keychain write must not create config");
+    }
+
+    #[test]
+    fn keychain_unavailable_falls_back_to_config() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs_err::write(
+            &path,
+            "[copy]\npreserve_mode = true\n[compare]\nfollow_links = true\n",
+        )
+        .unwrap();
+        let keychain = FakeKeyStorage::failing();
+        let key = temp_env::with_var_unset(MASTER_KEY_ENV, || {
+            read_master_key_with(&path, &keychain).unwrap()
+        });
+        assert_eq!(key.len(), 32);
+        let content = fs_err::read_to_string(&path).unwrap();
+        assert!(content.contains("master_key"), "{content}");
+        assert_eq!(
+            read_copy_defaults(&path).unwrap(),
+            CopyOptions {
+                preserve_mode: true,
+                ..CopyOptions::default()
+            }
+        );
+        assert!(read_compare_defaults(&path).unwrap());
     }
 
     #[test]
@@ -2419,8 +2749,10 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o500))
             .unwrap();
         let key_path = locked.join("config.toml");
+        let keychain = FakeKeyStorage::failing();
         temp_env::with_var_unset(MASTER_KEY_ENV, || {
-            let err = read_master_key(&key_path).unwrap_err();
+            let err =
+                read_master_key_with(&key_path, &keychain).unwrap_err();
             assert!(
                 matches!(err, ProfileError::Io(_)),
                 "expected an I/O error, got {err:?}"
