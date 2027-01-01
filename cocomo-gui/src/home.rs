@@ -17,7 +17,9 @@
 
 use std::{cell::Cell, path::PathBuf, sync::Arc};
 
-use cocomo_lib::{Endpoint, Provider, SessionConfig, SessionType, Url, ZipFs};
+use cocomo_lib::{
+    Endpoint, LocalEndpoints, Provider, SessionConfig, SessionType, Url, ZipFs,
+};
 use gpui::{
     App, AsyncApp, ClickEvent, Context, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, PathPromptOptions,
@@ -104,14 +106,11 @@ fn prompt_file_pair(
                 return;
             };
             cx.update(|cx| {
+                let local = LocalEndpoints::new();
+                let left = local.endpoint(left);
+                let right = local.endpoint(right);
                 mgr.update(cx, |m, cx| {
-                    m.add_file_pair_tab(
-                        kind,
-                        Endpoint::local(left),
-                        Endpoint::local(right),
-                        None,
-                        cx,
-                    );
+                    m.add_file_pair_tab(kind, left, right, None, cx);
                 });
             });
         }
@@ -156,20 +155,18 @@ fn prompt_text_merge_triple(mgr: Entity<GuiSessionManager>, cx: &mut App) {
                     "Choose the ancestor file (Cancel for a two-way merge)",
                 ))
             });
+            let local = LocalEndpoints::new();
             let ancestor = match ancestor_receiver.await {
                 Ok(Ok(Some(paths))) => {
-                    paths.into_iter().next().map(Endpoint::local)
+                    paths.into_iter().next().map(|p| local.endpoint(p))
                 }
                 _ => None,
             };
             cx.update(|cx| {
+                let left = local.endpoint(left);
+                let right = local.endpoint(right);
                 mgr.update(cx, |m, cx| {
-                    m.add_text_merge_tab(
-                        Endpoint::local(left),
-                        Endpoint::local(right),
-                        ancestor,
-                        cx,
-                    );
+                    m.add_text_merge_tab(left, right, ancestor, cx);
                 });
             });
         }
@@ -181,7 +178,10 @@ fn prompt_text_merge_triple(mgr: Entity<GuiSessionManager>, cx: &mut App) {
 ///
 /// A directory becomes a local endpoint; a `.zip` file is opened as a
 /// read-only archive side (the archive provider).
-fn folder_or_archive_endpoint(path: PathBuf) -> anyhow::Result<Endpoint> {
+fn folder_or_archive_endpoint(
+    local: &LocalEndpoints,
+    path: PathBuf,
+) -> anyhow::Result<Endpoint> {
     if path.is_file() {
         anyhow::ensure!(
             path.extension()
@@ -196,7 +196,7 @@ fn folder_or_archive_endpoint(path: PathBuf) -> anyhow::Result<Endpoint> {
         url.scheme = Url::ZIP_SCHEME.to_string();
         Ok(Endpoint::new(Arc::new(Provider::Zip(zip)), url))
     } else {
-        Ok(Endpoint::local(path))
+        Ok(local.endpoint(path))
     }
 }
 
@@ -235,8 +235,9 @@ fn prompt_dir_pair(mgr: Entity<GuiSessionManager>, cx: &mut App) {
                 return;
             };
             let opened = cx.update(|cx| -> anyhow::Result<()> {
-                let left = folder_or_archive_endpoint(left)?;
-                let right = folder_or_archive_endpoint(right)?;
+                let local = LocalEndpoints::new();
+                let left = folder_or_archive_endpoint(&local, left)?;
+                let right = folder_or_archive_endpoint(&local, right)?;
                 mgr.update(cx, |m, cx| {
                     m.add_folder_tab_with_type(
                         SessionType::DirSync,
@@ -310,9 +311,10 @@ fn prompt_dir_triple(mgr: Entity<GuiSessionManager>, cx: &mut App) {
                 return;
             };
             let opened = cx.update(|cx| -> anyhow::Result<()> {
-                let left = folder_or_archive_endpoint(left)?;
-                let right = folder_or_archive_endpoint(right)?;
-                let ancestor = folder_or_archive_endpoint(ancestor)?;
+                let local = LocalEndpoints::new();
+                let left = folder_or_archive_endpoint(&local, left)?;
+                let right = folder_or_archive_endpoint(&local, right)?;
+                let ancestor = folder_or_archive_endpoint(&local, ancestor)?;
                 mgr.update(cx, |m, cx| {
                     m.add_folder_tab_with_type(
                         SessionType::DirMerge,

@@ -1831,7 +1831,9 @@ struct Noop;
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::{DirComparison, DirEntryStatus, EntryInfo};
+    use cocomo_lib::{
+        DirComparison, DirEntryStatus, EntryInfo, LocalEndpoints,
+    };
     use gpui::TestAppContext;
 
     use super::*;
@@ -1869,10 +1871,18 @@ mod tests {
     /// Build a table row over `entry` against a state rooted at
     /// `/left` ↔ `/right`.
     fn row(entry: &DirEntry, cx: &mut TestAppContext) -> TableRow {
+        row_in(&LocalEndpoints::new(), entry, cx)
+    }
+
+    fn row_in(
+        local_scope: &LocalEndpoints,
+        entry: &DirEntry,
+        cx: &mut TestAppContext,
+    ) -> TableRow {
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1958,6 +1968,7 @@ mod tests {
 
     #[gpui::test]
     fn open_action_opens_dir_diff_for_directories(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let entry = entry(
             "sub",
             DirEntryStatus::Same,
@@ -1965,14 +1976,19 @@ mod tests {
             Some(info("sub", true)),
         );
         let expected = OpenDirDiff {
-            left_path: Endpoint::local("/left/sub"),
-            right_path: Endpoint::local("/right/sub"),
+            left_path: local_scope.endpoint("/left/sub"),
+            right_path: local_scope.endpoint("/right/sub"),
         };
-        assert!(row(&entry, cx).open_action().partial_eq(&expected));
+        assert!(
+            row_in(&local_scope, &entry, cx)
+                .open_action()
+                .partial_eq(&expected)
+        );
     }
 
     #[gpui::test]
     fn open_action_opens_file_diff_with_both_sides(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let entry = entry(
             "a.txt",
             DirEntryStatus::DIFFERENT,
@@ -1980,14 +1996,19 @@ mod tests {
             Some(info("a.txt", false)),
         );
         let expected = OpenFileDiff {
-            left_path: Endpoint::local("/left/a.txt"),
-            right_path: Endpoint::local("/right/a.txt"),
+            left_path: local_scope.endpoint("/left/a.txt"),
+            right_path: local_scope.endpoint("/right/a.txt"),
         };
-        assert!(row(&entry, cx).open_action().partial_eq(&expected));
+        assert!(
+            row_in(&local_scope, &entry, cx)
+                .open_action()
+                .partial_eq(&expected)
+        );
     }
 
     #[gpui::test]
     fn open_action_mirrors_the_missing_right_side(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let entry = entry(
             "only-left.txt",
             DirEntryStatus::LeftOrphan,
@@ -1998,10 +2019,14 @@ mod tests {
         // entry shows an empty file there instead of duplicating the
         // left file (issue #39).
         let expected = OpenFileDiff {
-            left_path: Endpoint::local("/left/only-left.txt"),
-            right_path: Endpoint::local("/right/only-left.txt"),
+            left_path: local_scope.endpoint("/left/only-left.txt"),
+            right_path: local_scope.endpoint("/right/only-left.txt"),
         };
-        assert!(row(&entry, cx).open_action().partial_eq(&expected));
+        assert!(
+            row_in(&local_scope, &entry, cx)
+                .open_action()
+                .partial_eq(&expected)
+        );
     }
 
     #[gpui::test]
@@ -2082,6 +2107,7 @@ mod tests {
     fn tree_guides_continue_while_a_level_has_more_siblings(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         // Visible tree after expanding `a` and `a/a1`:
         //   a
         //     a1
@@ -2135,8 +2161,8 @@ mod tests {
         );
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2173,10 +2199,11 @@ mod tests {
 
     #[gpui::test]
     fn delegate_rows_count_tracks_the_visible_tree(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2204,10 +2231,11 @@ mod tests {
 
     /// A delegate over an empty comparison, with a 16 px rem basis.
     fn test_delegate(cx: &mut TestAppContext) -> FolderTableDelegate {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -2265,10 +2293,11 @@ mod tests {
     fn content_widths_fit_the_worst_case_cell_and_the_header(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )

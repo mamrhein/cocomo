@@ -20,7 +20,7 @@
 
 use std::{cell::Cell, collections::HashSet};
 
-use cocomo_lib::{DirEntryStatus, Endpoint};
+use cocomo_lib::{DirEntryStatus, Endpoint, LocalEndpoints};
 #[cfg(not(target_os = "macos"))]
 use gpui::component::menu::AppMenuBar;
 use gpui::{
@@ -3044,6 +3044,7 @@ mod tests {
         Entity<GuiSessionManager>,
         tokio::runtime::Runtime,
     ) {
+        let local_scope = LocalEndpoints::new();
         let rt = init_tokio_handle();
         cx.update(|cx| {
             gpui::init(cx);
@@ -3071,8 +3072,8 @@ mod tests {
         cx.executor().allow_parking();
         manager.update(cx, |m, cx| {
             m.add_folder_tab(
-                Endpoint::local(left),
-                Endpoint::local(right),
+                local_scope.endpoint(left),
+                local_scope.endpoint(right),
                 false,
                 cx,
             );

@@ -42,7 +42,8 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use cocomo_lib::{
-    Endpoint, Metadata, NodeFileSystem, NullPrompter, Url, resolve_provider,
+    Endpoint, LocalEndpoints, Metadata, NodeFileSystem, NullPrompter, Url,
+    resolve_provider,
 };
 
 /// How long one startup side may take to resolve and answer its first
@@ -132,11 +133,12 @@ pub(crate) struct StartupSession {
 async fn resolve_startup_side(
     arg: &str,
     profile_id: Option<&str>,
+    local: &LocalEndpoints,
 ) -> Result<Endpoint> {
     let url = Url::parse(arg)?;
     if url.scheme == Url::LOCAL_SCHEME {
         let path = fs_err::tokio::canonicalize(&url.path).await?;
-        return Ok(Endpoint::local(path));
+        return Ok(local.endpoint(path));
     }
     let resolved = resolve_provider(&url, profile_id, &NullPrompter).await?;
     Ok(Endpoint::new(resolved.fs, url))
@@ -152,9 +154,10 @@ async fn resolve_startup_side_bounded(
     arg: &str,
     profile_id: Option<&str>,
     timeout: Duration,
+    local: &LocalEndpoints,
 ) -> Result<(Endpoint, Metadata)> {
     let resolve = async {
-        let endpoint = resolve_startup_side(arg, profile_id).await?;
+        let endpoint = resolve_startup_side(arg, profile_id, local).await?;
         let meta = endpoint.fs().metadata_path(endpoint.path()).await?;
         Ok((endpoint, meta))
     };
@@ -186,9 +189,10 @@ pub(crate) async fn resolve_startup(
         content,
     } = session;
     let profile = profile.as_deref();
+    let local = LocalEndpoints::new();
 
     let (left, left_meta) =
-        resolve_startup_side_bounded(&left, profile, timeout).await?;
+        resolve_startup_side_bounded(&left, profile, timeout, &local).await?;
 
     // One path: the view opens with only the left side set.
     let Some(right) = right.as_deref() else {
@@ -201,7 +205,7 @@ pub(crate) async fn resolve_startup(
     };
 
     let (right, right_meta) =
-        resolve_startup_side_bounded(right, profile, timeout).await?;
+        resolve_startup_side_bounded(right, profile, timeout, &local).await?;
 
     // Validate that both endpoints exist and are of the same type.
     let same_kind = (left_meta.is_dir && right_meta.is_dir)

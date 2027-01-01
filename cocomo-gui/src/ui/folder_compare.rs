@@ -9,7 +9,7 @@
 
 //! Folder comparison view, status helpers, and transfer confirmation.
 
-use cocomo_lib::{Endpoint, TransferAction, TransferItem};
+use cocomo_lib::{Endpoint, LocalEndpoints, TransferAction, TransferItem};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     FontWeight, Hsla, Render, Subscription, TestSupportExt as _, Window,
@@ -675,12 +675,17 @@ impl FolderCompareView {
                     _ => return,
                 };
                 let Some(path) = path else { return };
+                let ancestor = if left.is_local() {
+                    left.with_path(path)
+                } else {
+                    LocalEndpoints::new().endpoint(path)
+                };
                 cx.update(|cx| {
                     manager.update(cx, |mgr, cx| {
                         mgr.add_text_merge_tab(
                             left.clone(),
                             right.clone(),
-                            Some(Endpoint::local(path.clone())),
+                            Some(ancestor),
                             cx,
                         );
                     });
@@ -2539,6 +2544,7 @@ mod tests {
     /// "Size" header, and verifies the table reorders through `AppState`.
     #[gpui::test]
     fn clicking_a_column_header_sorts_the_table(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         use cocomo_lib::DirComparison;
         use gpui::test::TestWindowExt;
 
@@ -2550,8 +2556,8 @@ mod tests {
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2632,6 +2638,7 @@ mod tests {
     /// state. Regression test for issue #92.
     #[gpui::test]
     fn table_border_never_paints_the_focus_ring(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         use cocomo_lib::DirComparison;
         use gpui::test::TestWindowExt;
 
@@ -2644,8 +2651,8 @@ mod tests {
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2747,6 +2754,7 @@ mod tests {
     fn difference_walking_and_filtering_dispatch_through_the_view(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         use cocomo_lib::{DirComparison, DirEntryStatus};
         use gpui::test::TestWindowExt;
 
@@ -2768,8 +2776,8 @@ mod tests {
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2848,6 +2856,7 @@ mod tests {
     fn double_click_on_orphan_opens_diff_with_mirrored_missing_side(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         use cocomo_lib::{DirComparison, SessionType};
         use gpui::test::TestWindowExt;
 
@@ -2885,8 +2894,8 @@ mod tests {
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2990,6 +2999,7 @@ mod tests {
     /// collapsed), and the delete rows above all copy rows.
     #[gpui::test]
     fn sync_confirm_dialog_lists_the_planned_ops(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         use cocomo_lib::DirComparison;
         use gpui::test::TestWindowExt;
 
@@ -3004,8 +3014,8 @@ mod tests {
         // copies first; the delete group must still lead the summary.
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -3106,6 +3116,7 @@ mod tests {
     fn profiles_dialog_geometry_scales_with_the_rem_size(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         use gpui::{px, test::TestWindowExt};
 
         cx.update(|cx| {
@@ -3129,8 +3140,8 @@ mod tests {
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "profiles-rem".into(),
                 cx,
             );

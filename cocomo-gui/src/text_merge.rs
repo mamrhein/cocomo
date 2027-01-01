@@ -32,8 +32,8 @@ use std::{
 };
 
 use cocomo_lib::{
-    Endpoint, FsError, LineEnding, MergeKind, MergeSection, NodeFileSystem,
-    TextEncoding, merge_texts,
+    Endpoint, FsError, LineEnding, LocalEndpoints, MergeKind, MergeSection,
+    NodeFileSystem, TextEncoding, merge_texts,
 };
 use gpui::{
     Action, AnyElement, App, Context, ElementId, Entity, FocusHandle, Hsla,
@@ -295,10 +295,11 @@ impl MergeSession {
         title: SharedString,
         cx: &mut Context<Self>,
     ) -> Self {
+        let local_scope = LocalEndpoints::new();
         let mut session = Self::new(
-            Endpoint::local("/left.txt"),
-            Endpoint::local("/right.txt"),
-            ancestor.map(|_| Endpoint::local("/ancestor.txt")),
+            local_scope.endpoint("/left.txt"),
+            local_scope.endpoint("/right.txt"),
+            ancestor.map(|_| local_scope.endpoint("/ancestor.txt")),
             title,
             None,
             cx,
@@ -1551,6 +1552,7 @@ impl MergeView {
         cx: &mut Context<Self>,
     ) {
         let state = self.state.clone();
+        let left = state.read(cx).left.clone();
         let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -1565,7 +1567,11 @@ impl MergeView {
                     _ => None,
                 };
                 let Some(path) = path else { return };
-                let endpoint = Endpoint::local(path);
+                let endpoint = if left.is_local() {
+                    left.with_path(path)
+                } else {
+                    LocalEndpoints::new().endpoint(path)
+                };
                 cx.update(|cx| {
                     state.update(cx, |s, cx| s.set_ancestor(endpoint, cx));
                 });

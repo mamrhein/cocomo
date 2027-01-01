@@ -36,7 +36,9 @@ use std::{
 };
 
 use anyhow::anyhow;
-use cocomo_lib::{Endpoint, Prompter, ProviderError, ResolverError, Url};
+use cocomo_lib::{
+    Endpoint, LocalEndpoints, Prompter, ProviderError, ResolverError, Url,
+};
 use gpui::{
     App, AppContext as _,
     component::{
@@ -187,11 +189,12 @@ pub(crate) fn resolve_remote(
     provider: &str,
     profile: Option<&str>,
     path: PathBuf,
+    local: &LocalEndpoints,
     what: &str,
     retry: Rc<dyn Fn(&mut App)>,
     cx: &mut App,
 ) -> RemoteOpen {
-    let resolved = crate::runtime::handle().block_on(Endpoint::from_ref(
+    let resolved = crate::runtime::handle().block_on(local.from_ref(
         provider,
         profile,
         path,

@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use cocomo_lib::Endpoint;
+use cocomo_lib::LocalEndpoints;
 use gpui::{
     App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, TaskExt as _,
     WeakEntity, WindowBounds, WindowId, WindowOptions,
@@ -314,8 +314,17 @@ fn add_startup_session(
         return;
     }
     // An unset right side opens on an empty path: the view's path bar
-    // shows its placeholder and the user fills the side in.
-    let right = right.unwrap_or_else(|| Endpoint::local(""));
+    // shows its placeholder and the user fills the side in. The empty
+    // side joins the left side's local scope when the left side is
+    // local, so both sides share one cache; a remote left side opens on
+    // a fresh local scope.
+    let right = right.unwrap_or_else(|| {
+        if left.is_local() {
+            left.with_path("")
+        } else {
+            LocalEndpoints::new().endpoint("")
+        }
+    });
     manager.update(cx, |m, cx| {
         if is_dir {
             m.add_folder_tab(left, right, content, cx);

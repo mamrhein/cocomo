@@ -35,8 +35,9 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
-    Endpoint, ProviderRef, Session, SessionConfig, SessionSettings,
-    SessionType, default_session_dir, sanitize_session_file_name,
+    Endpoint, LocalEndpoints, ProviderRef, Session, SessionConfig,
+    SessionSettings, SessionType, Url, default_session_dir,
+    sanitize_session_file_name,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, Global, SharedString, Task,
@@ -708,33 +709,37 @@ impl SavedSessionStore {
         config: &SessionConfig,
     ) -> Result<Session> {
         let prompter = DialogPrompter;
-        let left = Endpoint::from_ref(
-            &config.left.provider,
-            config.left.profile.as_deref(),
-            config.left.path.clone(),
-            &prompter,
-        )
-        .await?;
-        let right = Endpoint::from_ref(
-            &config.right.provider,
-            config.right.profile.as_deref(),
-            config.right.path.clone(),
-            &prompter,
-        )
-        .await?;
+        let local = LocalEndpoints::new();
+        let left = local
+            .from_ref(
+                &config.left.provider,
+                config.left.profile.as_deref(),
+                config.left.path.clone(),
+                &prompter,
+            )
+            .await?;
+        let right = local
+            .from_ref(
+                &config.right.provider,
+                config.right.profile.as_deref(),
+                config.right.path.clone(),
+                &prompter,
+            )
+            .await?;
 
         let left_fs: Arc<AnyNodeFs> = left.fs_arc();
         let right_fs: Arc<AnyNodeFs> = right.fs_arc();
         let center_fs: Option<Arc<AnyNodeFs>> = match &config.center {
             Some(center) => Some(
-                Endpoint::from_ref(
-                    &center.provider,
-                    center.profile.as_deref(),
-                    center.path.clone(),
-                    &prompter,
-                )
-                .await?
-                .fs_arc(),
+                local
+                    .from_ref(
+                        &center.provider,
+                        center.profile.as_deref(),
+                        center.path.clone(),
+                        &prompter,
+                    )
+                    .await?
+                    .fs_arc(),
             ),
             None => None,
         };
@@ -915,8 +920,9 @@ impl GuiSessionManager {
         }
         let manager = cx.entity().clone();
         let view = cx.new(|cx| crate::home::HomeView::new(manager, cx));
-        let left = Endpoint::local("/");
-        let right = Endpoint::local("/");
+        let local = LocalEndpoints::new();
+        let left = local.endpoint("/");
+        let right = local.endpoint("/");
         let config = SessionConfig {
             name: "Home".to_string(),
             session_type: SessionType::Home,
@@ -938,8 +944,9 @@ impl GuiSessionManager {
 
     /// Add a new empty dir-compare tab and make it active.
     pub fn add_new_folder_tab(&mut self, cx: &mut Context<Self>) {
-        let left = Endpoint::local("/");
-        let right = Endpoint::local("/");
+        let local = LocalEndpoints::new();
+        let left = local.endpoint("/");
+        let right = local.endpoint("/");
         let config = SessionConfig {
             name: "untitled".to_string(),
             session_type: SessionType::DirCompare,
@@ -969,8 +976,18 @@ impl GuiSessionManager {
         // the same credential rule as the two main sides (the cache is
         // already warm when the sides came through the dialog).
         let center = config.center.as_ref().and_then(|center| {
+            if center.provider == Url::LOCAL_SCHEME
+                || center.provider == "local"
+            {
+                return Some(if left.is_local() {
+                    left.with_path(center.path.clone())
+                } else {
+                    LocalEndpoints::new().endpoint(center.path.clone())
+                });
+            }
+            let local = LocalEndpoints::new();
             crate::runtime::handle()
-                .block_on(Endpoint::from_ref(
+                .block_on(local.from_ref(
                     &center.provider,
                     center.profile.as_deref(),
                     center.path.clone(),
@@ -1381,12 +1398,16 @@ impl GuiSessionManager {
                 });
             })
         };
+        // One fresh local scope per open attempt, shared by the left,
+        // right, and center resolutions of the tab.
+        let local = LocalEndpoints::new();
         let resolve =
             |p: &ProviderRef, what: &str, cx: &mut App| -> RemoteOpen {
                 resolve_remote(
                     &p.provider,
                     p.profile.as_deref(),
                     p.path.clone(),
+                    &local,
                     what,
                     retry.clone(),
                     cx,
@@ -2176,10 +2197,11 @@ fn resolve_dropped_paths(
             return Err(format!("{} is not a file.", path.display()));
         }
     }
+    let local = LocalEndpoints::new();
     Ok((
-        Endpoint::local(left.clone()),
-        ancestor.map(|p| Endpoint::local(p.clone())),
-        Endpoint::local(right.clone()),
+        local.endpoint(left.clone()),
+        ancestor.map(|p| local.endpoint(p.clone())),
+        local.endpoint(right.clone()),
     ))
 }
 
@@ -2259,6 +2281,7 @@ mod tests {
     /// tab reports its pair for "View as ▸".
     #[gpui::test]
     fn add_file_pair_tab_opens_the_matching_view(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let _rt = init_tokio_handle();
         cx.update(|cx| cx.set_global(crate::log::LogBuffer::default()));
         let mgr = manager_in(cx, "cocomo-test-file-pair-kinds");
@@ -2284,8 +2307,8 @@ mod tests {
             mgr.update(cx, |m, cx| {
                 m.add_file_pair_tab(
                     kind,
-                    Endpoint::local("/pair-left"),
-                    Endpoint::local("/pair-right"),
+                    local_scope.endpoint("/pair-left"),
+                    local_scope.endpoint("/pair-right"),
                     None,
                     cx,
                 );
@@ -2303,8 +2326,56 @@ mod tests {
         }
     }
 
+    /// Independently opened tabs and managers must not share their local
+    /// provider cache, while the two sides of one tab still share one.
+    #[gpui::test]
+    fn independent_tabs_do_not_share_a_local_provider(
+        cx: &mut TestAppContext,
+    ) {
+        let _rt = init_tokio_handle();
+        cx.update(|cx| cx.set_global(crate::log::LogBuffer::default()));
+        let first = manager_in(cx, "cocomo-test-scope-first");
+        let second = manager_in(cx, "cocomo-test-scope-second");
+
+        let endpoints_of = |m: &GuiSessionManager, cx: &mut App| {
+            let state = m
+                .active_session()
+                .unwrap()
+                .tab_entity
+                .folder_state(cx)
+                .unwrap();
+            state.read_with(cx, |s, _| (s.left().clone(), s.right().clone()))
+        };
+        let first_tab = first.update(cx, |m, cx| {
+            m.open_session_config(config_named("a"), cx).unwrap();
+            endpoints_of(m, cx)
+        });
+        let first_other_tab = first.update(cx, |m, cx| {
+            m.open_session_config(config_named("b"), cx).unwrap();
+            endpoints_of(m, cx)
+        });
+        let second_tab = second.update(cx, |m, cx| {
+            m.open_session_config(config_named("c"), cx).unwrap();
+            endpoints_of(m, cx)
+        });
+
+        assert!(
+            first_tab.0.same_provider(&first_tab.1),
+            "the two sides of one tab share a local scope"
+        );
+        assert!(
+            !first_tab.0.same_provider(&first_other_tab.0),
+            "two tabs of one window must not share a local provider"
+        );
+        assert!(
+            !first_tab.0.same_provider(&second_tab.0),
+            "two windows must not share a local provider"
+        );
+    }
+
     #[gpui::test]
     fn activate_folder_tab_finds_the_owning_tab(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let _rt = init_tokio_handle();
         cx.update(|cx| cx.set_global(crate::log::LogBuffer::default()));
         let mgr = manager_in(cx, "cocomo-test-activate-parent");
@@ -2323,8 +2394,8 @@ mod tests {
         // A folder state that no tab owns activates nothing.
         let stray = cx.new(|cx| {
             crate::state::AppState::new(
-                Endpoint::local("/stray-left"),
-                Endpoint::local("/stray-right"),
+                local_scope.endpoint("/stray-left"),
+                local_scope.endpoint("/stray-right"),
                 "stray".into(),
                 cx,
             )

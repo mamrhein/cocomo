@@ -47,8 +47,8 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use cocomo_lib::{
-        CancellationToken, DirComparison, DirEntry, DirEntryStatus, Endpoint,
-        EntryInfo, ScanWarning, SessionType, TransferAction,
+        CancellationToken, DirComparison, DirEntry, DirEntryStatus, EntryInfo,
+        LocalEndpoints, ScanWarning, SessionType, TransferAction,
         filter::compile_name_filters,
     };
     use gpui::{AppContext as _, TestAppContext};
@@ -543,10 +543,11 @@ mod tests {
 
     #[gpui::test]
     fn set_sort_toggles_direction_on_the_active_key(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -572,10 +573,11 @@ mod tests {
 
     #[gpui::test]
     fn set_sort_preserves_selection_by_entry_name(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -600,10 +602,11 @@ mod tests {
     fn entry_at_and_side_paths_map_through_the_display_order(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -634,10 +637,11 @@ mod tests {
     fn side_paths_are_none_for_the_missing_side_of_an_orphan(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -672,10 +676,11 @@ mod tests {
     fn selected_merge_pair_requires_a_file_on_both_sides(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -701,10 +706,11 @@ mod tests {
     /// A directory pair is not a merge candidate.
     #[gpui::test]
     fn selected_merge_pair_rejects_directories(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -724,6 +730,7 @@ mod tests {
 
     #[test]
     fn entry_endpoints_join_side_paths_onto_the_comparison_root() {
+        let local_scope = LocalEndpoints::new();
         let entry = entry(
             "sub",
             DirEntryStatus::Same,
@@ -732,8 +739,8 @@ mod tests {
         );
         let (left, right) = entry_endpoints(
             &entry,
-            &Endpoint::local("/left"),
-            &Endpoint::local("/right"),
+            &local_scope.endpoint("/left"),
+            &local_scope.endpoint("/right"),
         );
         assert_eq!(left.display(), "/left/sub");
         assert_eq!(right.display(), "/right/other/sub");
@@ -767,10 +774,11 @@ mod tests {
     fn toggle_status_filter_hides_a_group_and_restores_selection(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -811,10 +819,11 @@ mod tests {
     fn set_filter_preset_applies_the_preset_and_keeps_selection(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -845,10 +854,11 @@ mod tests {
     fn next_difference_walks_visible_differences_and_wraps(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -881,11 +891,12 @@ mod tests {
     fn difference_walking_respects_filters_and_noops_without_differences(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         // Only identical entries: walking must not move the selection.
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -905,8 +916,8 @@ mod tests {
         // With differences hidden, walking skips the hidden rows.
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -929,10 +940,11 @@ mod tests {
     fn swap_sides_exchanges_endpoints_roots_and_step_sides(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -963,11 +975,12 @@ mod tests {
     fn swap_sides_mirrors_comparison_and_reapplies_filters(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1006,8 +1019,9 @@ mod tests {
 
     #[test]
     fn endpoints_at_depth_join_each_step_side() {
-        let root_left = Endpoint::local("/left");
-        let root_right = Endpoint::local("/right");
+        let local_scope = LocalEndpoints::new();
+        let root_left = local_scope.endpoint("/left");
+        let root_right = local_scope.endpoint("/right");
         let steps = vec![
             NavStep {
                 label: "sub".into(),
@@ -1229,10 +1243,11 @@ mod tests {
     fn transfer_plan_of_a_mismatched_direction_is_none(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1257,11 +1272,12 @@ mod tests {
     fn select_all_entries_highlights_every_visible_row(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1294,11 +1310,12 @@ mod tests {
     fn comparison_warnings_log_and_notice_without_error(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1346,11 +1363,12 @@ mod tests {
 
     #[gpui::test]
     fn stop_keeps_results_and_aborts_loading(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1376,14 +1394,15 @@ mod tests {
 
     #[gpui::test]
     fn history_records_navigation_and_steps_back(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         // Navigation restores go through the tokio bridge, so the test
         // installs a runtime handle for the duration.
         let _rt = init_tokio_handle();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1427,6 +1446,7 @@ mod tests {
     fn navigate_into_link_pair_round_trips_through_final_targets(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         // Resolution and comparison run over the tokio bridge.
         let _rt = init_tokio_handle();
         init_log_globals(cx);
@@ -1448,8 +1468,8 @@ mod tests {
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local(&left_root),
-                Endpoint::local(&right_root),
+                local_scope.endpoint(&left_root),
+                local_scope.endpoint(&right_root),
                 "nav-links".into(),
                 cx,
             );
@@ -1500,8 +1520,8 @@ mod tests {
         state.update(cx, |state, cx| state.navigate_up(cx));
         cx.run_until_parked();
         state.update(cx, |state, _cx| {
-            assert_eq!(*state.left(), Endpoint::local(&left_root));
-            assert_eq!(*state.right(), Endpoint::local(&right_root));
+            assert_eq!(*state.left(), local_scope.endpoint(&left_root));
+            assert_eq!(*state.right(), local_scope.endpoint(&right_root));
             assert!(state.nav_steps().is_empty());
         });
         let _ = std::fs::remove_dir_all(&base);
@@ -1511,6 +1531,7 @@ mod tests {
     /// the merge column silently empty.
     #[gpui::test]
     fn merge_scan_failure_surfaces_error(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         // The merge scan runs over the tokio bridge.
         let _rt = init_tokio_handle();
         init_log_globals(cx);
@@ -1531,13 +1552,13 @@ mod tests {
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local(&left_root),
-                Endpoint::local(&right_root),
+                local_scope.endpoint(&left_root),
+                local_scope.endpoint(&right_root),
                 "merge-fail".into(),
                 cx,
             );
             state.session.session_type = SessionType::DirMerge;
-            state.session.center = Some(Endpoint::local(&center_absent));
+            state.session.center = Some(local_scope.endpoint(&center_absent));
             // Isolate the merge scan; the content pass is out of scope.
             state.session.settings.compare_files = false;
             state
@@ -1576,14 +1597,15 @@ mod tests {
     fn content_pass_failure_shows_metadata_only_notice(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         let _rt = init_tokio_handle();
         init_log_globals(cx);
         cx.executor().allow_parking();
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "content-fail".into(),
                 cx,
             );
@@ -1636,12 +1658,13 @@ mod tests {
 
     #[gpui::test]
     fn set_base_folder_reroots_the_selected_sides(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let _rt = init_tokio_handle();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1699,10 +1722,11 @@ mod tests {
 
     #[gpui::test]
     fn visible_summary_counts_only_visible_entries(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1753,11 +1777,12 @@ mod tests {
     fn tree_rows_expand_and_collapse_a_directory_in_place(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1812,11 +1837,12 @@ mod tests {
     /// no-op.
     #[gpui::test]
     fn set_dir_expanded_sets_without_toggling(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1870,11 +1896,12 @@ mod tests {
     /// level, and Show all brings them back.
     #[gpui::test]
     fn hidden_toggle_hides_dot_prefixed_rows(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1912,11 +1939,12 @@ mod tests {
     /// readers track the toggles.
     #[gpui::test]
     fn show_all_resets_filter_toggles(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -1958,15 +1986,17 @@ mod tests {
     fn delete_both_items_require_the_entry_on_both_sides(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         fn differing(
             cx: &mut TestAppContext,
+            local: &LocalEndpoints,
             entries: Vec<DirEntry>,
         ) -> gpui::Entity<AppState> {
             cx.new(|cx| {
                 let mut state = AppState::new(
-                    Endpoint::local("/left"),
-                    Endpoint::local("/right"),
+                    local.endpoint("/left"),
+                    local.endpoint("/right"),
                     "test".into(),
                     cx,
                 );
@@ -1977,6 +2007,7 @@ mod tests {
 
         let both = differing(
             cx,
+            &local_scope,
             vec![entry(
                 "pair.txt",
                 DirEntryStatus::DIFFERENT,
@@ -1993,6 +2024,7 @@ mod tests {
         // A left-only orphan has no right side to delete from.
         let orphan = differing(
             cx,
+            &local_scope,
             vec![entry(
                 "only-left.txt",
                 DirEntryStatus::LeftOrphan,
@@ -2008,6 +2040,7 @@ mod tests {
         // do not reconcile it.
         let equal = differing(
             cx,
+            &local_scope,
             vec![entry(
                 "equal.txt",
                 DirEntryStatus::Same,
@@ -2024,8 +2057,8 @@ mod tests {
         // item: a second delete would fail on what the first removed.
         let shared = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/same"),
-                Endpoint::local("/same"),
+                local_scope.endpoint("/same"),
+                local_scope.endpoint("/same"),
                 "test".into(),
                 cx,
             );
@@ -2108,11 +2141,12 @@ mod tests {
     fn expand_all_and_collapse_all_walk_the_loaded_tree(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2139,11 +2173,12 @@ mod tests {
 
     #[gpui::test]
     fn invert_selection_flips_the_visible_rows(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2173,11 +2208,12 @@ mod tests {
 
     #[gpui::test]
     fn select_by_filter_selects_visible_files_only(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2214,11 +2250,12 @@ mod tests {
 
     #[gpui::test]
     fn set_filter_rules_applies_and_persists(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2244,11 +2281,12 @@ mod tests {
     fn tree_expansion_survives_a_sort_and_keeps_selection(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2302,11 +2340,12 @@ mod tests {
     fn size_sort_keeps_an_expanded_subtree_under_its_directory(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );
@@ -2496,11 +2535,12 @@ mod tests {
 
     #[gpui::test]
     fn visible_summary_counts_dirs_and_files(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         init_log_globals(cx);
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );

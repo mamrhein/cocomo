@@ -1025,7 +1025,7 @@ pub(crate) fn open_folder_info_dialog(
 #[cfg(test)]
 mod tests {
     use cocomo_lib::{
-        DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo,
+        DirComparison, DirEntry, DirEntryStatus, EntryInfo, LocalEndpoints,
     };
     use gpui::{
         Bounds, TestAppContext, WindowBounds, WindowOptions,
@@ -1084,6 +1084,7 @@ mod tests {
     fn toolbar_preset_toggle_applies_the_display_filter(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         cx.update(|cx| {
             gpui::init(cx);
             cx.set_global(crate::options::AppOptions::default());
@@ -1091,8 +1092,8 @@ mod tests {
         });
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1137,6 +1138,7 @@ mod tests {
     fn active_preset_button_is_not_painted_with_the_danger_color(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         cx.update(|cx| {
             gpui::init(cx);
             cx.set_global(crate::options::AppOptions::default());
@@ -1144,8 +1146,8 @@ mod tests {
         });
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1222,6 +1224,7 @@ mod tests {
     fn toolbar_move_buttons_are_disabled_without_selection(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         cx.update(|cx| {
             gpui::init(cx);
             cx.set_global(crate::options::AppOptions::default());
@@ -1229,8 +1232,8 @@ mod tests {
         });
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1281,6 +1284,7 @@ mod tests {
     /// when the rem size doubles.
     #[gpui::test]
     fn toolbar_custom_icons_scale_with_the_rem_size(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         cx.update(|cx| {
             gpui::init(cx);
             cx.set_global(crate::options::AppOptions::default());
@@ -1288,8 +1292,8 @@ mod tests {
         });
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             )
@@ -1415,6 +1419,7 @@ mod tests {
     fn report_dialog_fits_its_columns_before_the_first_frame(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         cx.update(|cx| {
             gpui::init(cx);
             cx.set_global(crate::options::AppOptions::default());
@@ -1422,8 +1427,8 @@ mod tests {
         });
         let state = cx.new(|cx| {
             let mut state = AppState::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "test".into(),
                 cx,
             );

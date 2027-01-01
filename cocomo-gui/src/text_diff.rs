@@ -32,7 +32,7 @@ use std::{
 use chrono::{DateTime, Local, Utc};
 use cocomo_lib::{
     CancellationToken, ColorOverrides, Endpoint, FsError, Grammar, Importance,
-    LineEnding, LineInfo, MergedRowStatus, NodeFileSystem,
+    LineEnding, LineInfo, LocalEndpoints, MergedRowStatus, NodeFileSystem,
     TextCompareSettings, TextDiff, TextEncoding, WhitespaceMode,
     compare_texts, format_size,
 };
@@ -1217,9 +1217,10 @@ impl TextDiffSession {
         manager: Option<Entity<GuiSessionManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let local_scope = LocalEndpoints::new();
         let mut session = Self::new(
-            Endpoint::local("selection"),
-            Endpoint::local("clipboard"),
+            local_scope.endpoint("selection"),
+            local_scope.endpoint("clipboard"),
             title,
             None,
             manager,
@@ -1240,9 +1241,10 @@ impl TextDiffSession {
         right_text: &str,
         cx: &mut Context<Self>,
     ) -> Self {
+        let local_scope = LocalEndpoints::new();
         let mut session = Self::new(
-            Endpoint::local("/left.txt"),
-            Endpoint::local("/right.txt"),
+            local_scope.endpoint("/left.txt"),
+            local_scope.endpoint("/right.txt"),
             "test".into(),
             None,
             None,

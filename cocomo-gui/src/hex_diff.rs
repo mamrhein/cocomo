@@ -30,7 +30,8 @@ use std::{
 };
 
 use cocomo_lib::{
-    ColorOverrides, Endpoint, FsError, NodeFileSystem, format_size,
+    ColorOverrides, Endpoint, FsError, LocalEndpoints, NodeFileSystem,
+    format_size,
 };
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, Hsla,
@@ -1422,10 +1423,11 @@ mod tests {
 
     #[gpui::test]
     fn session_derives_its_layout_from_the_bytes(cx: &mut App) {
+        let local_scope = LocalEndpoints::new();
         let session = cx.new(|cx| {
             HexDiffSession::new(
-                Endpoint::local("/left"),
-                Endpoint::local("/right"),
+                local_scope.endpoint("/left"),
+                local_scope.endpoint("/right"),
                 "left vs right".into(),
                 None,
                 cx,

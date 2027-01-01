@@ -266,7 +266,7 @@ pub(crate) fn open_folder_rules_dialog(
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::Endpoint;
+    use cocomo_lib::LocalEndpoints;
     use gpui::TestAppContext;
 
     use super::*;
@@ -281,6 +281,7 @@ mod tests {
     /// untouched one keeps inheriting the global defaults.
     #[gpui::test]
     fn rules_dialog_round_trips_the_copy_overrides(cx: &mut TestAppContext) {
+        let local_scope = LocalEndpoints::new();
         // Apply re-runs the comparison over the tokio bridge, whose
         // completion wake lands on a tokio worker thread.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -306,8 +307,8 @@ mod tests {
         std::fs::create_dir_all(&right).unwrap();
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local(left),
-                Endpoint::local(right),
+                local_scope.endpoint(left),
+                local_scope.endpoint(right),
                 "rules-copy".into(),
                 cx,
             )
@@ -387,6 +388,7 @@ mod tests {
     fn rules_dialog_round_trips_the_follow_links_override(
         cx: &mut TestAppContext,
     ) {
+        let local_scope = LocalEndpoints::new();
         // Apply re-runs the comparison over the tokio bridge, whose
         // completion wake lands on a tokio worker thread.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -412,8 +414,8 @@ mod tests {
         std::fs::create_dir_all(&right).unwrap();
         let state = cx.new(|cx| {
             AppState::new(
-                Endpoint::local(left),
-                Endpoint::local(right),
+                local_scope.endpoint(left),
+                local_scope.endpoint(right),
                 "rules-follow".into(),
                 cx,
             )
