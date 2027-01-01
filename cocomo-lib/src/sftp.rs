@@ -201,7 +201,7 @@ impl HostKeyHandler {
     /// Fails closed: a host that is not recorded, or whose recorded key no
     /// longer matches, is refused rather than accepted. Unparsable entries
     /// (unknown key types, corrupt lines) are skipped.
-    fn verify_key(
+    async fn verify_key(
         &self,
         key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, SshHandlerError> {
@@ -217,7 +217,7 @@ impl HostKeyHandler {
             )));
         }
         let pub_key = key.public_key();
-        match check_known_hosts(&self.host, self.port, &pub_key) {
+        match check_known_hosts(&self.host, self.port, &pub_key).await {
             Ok(true) => Ok(true),
             Ok(false) => Err(SshHandlerError(format!(
                 "host {}:{} is not in known_hosts; connect once with `ssh` \
@@ -240,8 +240,7 @@ impl SshHandler for HostKeyHandler {
         key: &PublicKeyOrCertificate,
     ) -> impl Future<Output = std::result::Result<bool, Self::Error>> + Send
     {
-        let result = self.verify_key(key);
-        async move { result }
+        self.verify_key(key)
     }
 }
 
@@ -256,30 +255,26 @@ impl SshHandler for HostKeyHandler {
 /// unknown key type (e.g. the OpenSSH 10.x post-quantum host key
 /// `ssh-mldsa44-ed25519`) or a corrupt blob is skipped instead of failing
 /// verification for every host in the file.
-fn check_known_hosts(
+async fn check_known_hosts(
     host: &str,
     port: u16,
     pub_key: &PublicKey,
 ) -> std::result::Result<bool, SshHandlerError> {
     match dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")) {
-        Some(path) => check_known_hosts_path(host, port, pub_key, &path),
+        Some(path) => check_known_hosts_path(host, port, pub_key, &path).await,
         None => Ok(false),
     }
 }
 
-/// Verify `pub_key` against the known hosts file at `path`.
-///
-/// Like OpenSSH (and unlike russh 0.65.1): any matching entry accepts the
-/// key, so a stale entry no longer masks a current one, and a changed-key
-/// error is only reported when no entry matches. `@revoked` entries win over
-/// any accepting entry, wherever they appear in the file.
-fn check_known_hosts_path(
+/// Load the known hosts file at `path` off the async workers and verify
+/// `pub_key` against it.
+async fn check_known_hosts_path(
     host: &str,
     port: u16,
     pub_key: &PublicKey,
     path: &Path,
 ) -> std::result::Result<bool, SshHandlerError> {
-    let contents = match fs_err::read_to_string(path) {
+    let contents = match fs_err::tokio::read_to_string(path).await {
         Ok(contents) => contents,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
@@ -289,6 +284,22 @@ fn check_known_hosts_path(
             )));
         }
     };
+    check_known_hosts_contents(host, port, pub_key, path, &contents)
+}
+
+/// Verify `pub_key` against already-loaded known hosts `contents`.
+///
+/// Like OpenSSH (and unlike russh 0.65.1): any matching entry accepts the
+/// key, so a stale entry no longer masks a current one, and a changed-key
+/// error is only reported when no entry matches. `@revoked` entries win over
+/// any accepting entry, wherever they appear in the file.
+fn check_known_hosts_contents(
+    host: &str,
+    port: u16,
+    pub_key: &PublicKey,
+    path: &Path,
+    contents: &str,
+) -> std::result::Result<bool, SshHandlerError> {
     // OpenSSH records the bare host for port 22 and `[host]:port` otherwise.
     let host_port = if port == 22 {
         Cow::Borrowed(host)
@@ -776,7 +787,8 @@ impl SftpFs {
         username: &str,
         key_file: &Path,
     ) -> Result<bool> {
-        let pem = fs_err::read_to_string(key_file)
+        let pem = fs_err::tokio::read_to_string(key_file)
+            .await
             .map_err(|e| self.conn_error(e.to_string()))?;
         let key = russh::keys::decode_secret_key(&pem, None)
             .map_err(|e| self.conn_error(e.to_string()))?;
@@ -1432,7 +1444,10 @@ impl NodeFileSystem for SftpFs {
         id: NodeId<Self::Nid>,
         hash: String,
     ) -> Result<()> {
-        if self.cache.modify(*id.get(), |node| node.set_cached_hash(hash)) {
+        if self
+            .cache
+            .modify(*id.get(), |node| node.set_cached_hash(hash))
+        {
             Ok(())
         } else {
             Err(FsError::not_found_with_message(
@@ -1780,6 +1795,8 @@ impl Clone for SftpFs {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn make_config() -> SftpConfig {
@@ -2328,6 +2345,17 @@ mod tests {
         dir
     }
 
+    /// Exercise the synchronous parser seam through a file-backed fixture.
+    fn check_known_hosts_file(
+        host: &str,
+        port: u16,
+        pub_key: &PublicKey,
+        path: &Path,
+    ) -> std::result::Result<bool, SshHandlerError> {
+        let contents = fs_err::read_to_string(path).unwrap();
+        check_known_hosts_contents(host, port, pub_key, path, &contents)
+    }
+
     fn key(base64: &str) -> PublicKey {
         russh::keys::parse_public_key_base64(base64).unwrap()
     }
@@ -2341,7 +2369,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2361,7 +2389,7 @@ mod tests {
         // The unparsable entry is skipped, so the host counts as unknown
         // rather than producing a parse error.
         assert!(
-            !check_known_hosts_path(
+            !check_known_hosts_file(
                 "example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2379,7 +2407,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2397,7 +2425,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2413,7 +2441,7 @@ mod tests {
             "example.com ssh-ed25519 {ED25519_KEY_2}\n"
         ));
         let path = dir.path().join("known_hosts");
-        let err = check_known_hosts_path(
+        let err = check_known_hosts_file(
             "example.com",
             22,
             &key(ED25519_KEY),
@@ -2440,7 +2468,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            check_known_hosts_path("example.com", 22, &hashed_key, &path)
+            check_known_hosts_file("example.com", 22, &hashed_key, &path)
                 .unwrap()
         );
     }
@@ -2452,7 +2480,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "example.com",
                 2222,
                 &key(ED25519_KEY),
@@ -2461,7 +2489,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !check_known_hosts_path(
+            !check_known_hosts_file(
                 "example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2471,8 +2499,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn known_hosts_lenient_missing_file_is_unknown_host() {
+    #[tokio::test]
+    async fn known_hosts_lenient_missing_file_is_unknown_host() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("no-such-known_hosts");
         assert!(
@@ -2482,6 +2510,7 @@ mod tests {
                 &key(ED25519_KEY),
                 &path
             )
+            .await
             .unwrap()
         );
     }
@@ -2493,7 +2522,7 @@ mod tests {
              ssh-ed25519 {ED25519_KEY}\n"
         ));
         let path = dir.path().join("known_hosts");
-        let err = check_known_hosts_path(
+        let err = check_known_hosts_file(
             "example.com",
             22,
             &key(ED25519_KEY),
@@ -2511,7 +2540,7 @@ mod tests {
              {ED25519_KEY}\n"
         ));
         let path = dir.path().join("known_hosts");
-        let err = check_known_hosts_path(
+        let err = check_known_hosts_file(
             "anywhere.example.org",
             22,
             &key(ED25519_KEY),
@@ -2529,7 +2558,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2547,7 +2576,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2564,7 +2593,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "db.example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2575,7 +2604,7 @@ mod tests {
         // A negated pattern excludes the host even though the wildcard
         // matches it.
         assert!(
-            !check_known_hosts_path(
+            !check_known_hosts_file(
                 "www.example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2592,7 +2621,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            check_known_hosts_path(
+            check_known_hosts_file(
                 "db.example.com",
                 2222,
                 &key(ED25519_KEY),
@@ -2601,7 +2630,7 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !check_known_hosts_path(
+            !check_known_hosts_file(
                 "db.example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2634,7 +2663,7 @@ mod tests {
         ));
         let path = dir.path().join("known_hosts");
         assert!(
-            !check_known_hosts_path(
+            !check_known_hosts_file(
                 "db.example.com",
                 22,
                 &key(ED25519_KEY),
@@ -2644,8 +2673,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn certificate_keys_are_refused() {
+    #[tokio::test]
+    async fn certificate_keys_are_refused() {
         // A certificate is only trusted through a `@cert-authority` line,
         // which we do not validate, so it must be refused rather than
         // matched against its inner public key.
@@ -2660,7 +2689,59 @@ mod tests {
         .unwrap();
         let err = handler
             .verify_key(&PublicKeyOrCertificate::Certificate(cert))
+            .await
             .unwrap_err();
         assert!(err.to_string().contains("certificate"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_key_verification_yields_while_reading_known_hosts() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        fs_err::create_dir_all(&ssh_dir).unwrap();
+        let mut contents = String::new();
+        for _ in 0..2048 {
+            contents.push_str(
+                "# padding padding padding padding padding padding\n",
+            );
+        }
+        contents.push_str(&format!("example.com ssh-ed25519 {ED25519_KEY}\n"));
+        fs_err::write(ssh_dir.join("known_hosts"), contents).unwrap();
+        let home_dir = home.path().display().to_string();
+
+        temp_env::async_with_vars(
+            [("HOME", Some(home_dir.as_str()))],
+            async {
+                let mut handler = HostKeyHandler {
+                    host: "example.com".to_string(),
+                    port: 22,
+                };
+                let presented = PublicKeyOrCertificate::from(key(ED25519_KEY));
+
+                // A tight task queued before verification must get polled
+                // while the known_hosts read awaits the blocking pool.
+                let ticks = Arc::new(AtomicUsize::new(0));
+                let ticks_task = Arc::clone(&ticks);
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        ticks_task.fetch_add(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                    }
+                });
+
+                assert!(
+                    SshHandler::check_server_key(&mut handler, &presented)
+                        .await
+                        .unwrap()
+                );
+                let observed = ticks.load(Ordering::SeqCst);
+                ticker.abort();
+                assert!(
+                    observed > 0,
+                    "other task made no progress while verifying host key"
+                );
+            },
+        )
+        .await;
     }
 }
