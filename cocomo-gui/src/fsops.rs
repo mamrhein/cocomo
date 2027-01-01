@@ -9,38 +9,23 @@
 
 //! Filesystem operations backing the folder view's context menu.
 //!
-//! The comparison and transfer engines live in `cocomo-lib`; the row
-//! commands of spec section 4.4 (Touch, Rename, Exchange, New Folder,
-//! Copy/Move to Folder) are plain filesystem edits. They run on the
-//! shared tokio runtime so errors carry the path that failed: local
-//! sides go through `fs_err`, remote sides through the `cocomo-lib`
-//! provider traits. An operation a provider cannot support (setting a
-//! modification time, exchanging across providers) is rejected with a
-//! clear message rather than silently doing nothing.
+//! The comparison, transfer, and folder-row mutation engines live in
+//! `cocomo-lib`; this module keeps the GUI-only operations of spec
+//! section 4.4: Copy/Move to Folder, opening and revealing entries, and
+//! the timestamp helpers used when copying a tree. They run on the shared
+//! tokio runtime so errors carry the path that failed: local sides go
+//! through `fs_err`, remote sides through the `cocomo-lib` provider
+//! traits.
 
-use std::{
-    ffi::{OsStr, OsString},
-    fs::Metadata,
-    path::Path,
-    time::SystemTime,
-};
+use std::{ffi::OsString, fs::Metadata, path::Path, time::SystemTime};
 
 use cocomo_lib::{
-    CopyOptions, DirId, Endpoint, FsError, NodeFileSystem, NodeId, NodeKind,
-    Provider, WritableFileSystem,
+    CopyOptions, DirId, Endpoint, NodeFileSystem, NodeId, NodeKind, Provider,
+    WritableFileSystem,
 };
 
 /// Human-readable error for the status bar and the log.
 pub(crate) type FsResult = Result<(), String>;
-
-/// Reject operations no provider implements for remote sides.
-fn require_local(endpoint: &Endpoint, what: &str) -> Result<(), String> {
-    if endpoint.is_local() {
-        Ok(())
-    } else {
-        Err(format!("{what} is only supported for local folders"))
-    }
-}
 
 /// Open `path` according to its kind and set its modification time.
 ///
@@ -61,164 +46,6 @@ fn open_and_set_modified(
     options
         .open(path)
         .and_then(|file| file.set_modified(modified))
-}
-
-/// Update the modification time of `path` on the blocking pool.
-async fn set_modified(
-    path: &Path,
-    is_dir: bool,
-    modified: SystemTime,
-) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        open_and_set_modified(&path, is_dir, modified)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
-/// Set the modification time of `endpoint` to now.
-///
-/// The provider traits expose no set-modification-time operation, so a
-/// remote side reports a clear error instead of a silent no-op.
-pub(crate) async fn touch(endpoint: Endpoint) -> FsResult {
-    require_local(&endpoint, "Touch")?;
-    let path = endpoint.path();
-    let is_dir = fs_err::tokio::metadata(path)
-        .await
-        .map(|m| m.is_dir())
-        .map_err(|e| format!("Touch failed: {e}"))?;
-    set_modified(path, is_dir, SystemTime::now())
-        .await
-        .map_err(|e| format!("Touch failed: {e}"))
-}
-
-/// Rename the entry at `endpoint` to `new_name` (same parent).
-///
-/// Local sides rename through the OS; a remote side resolves its path to
-/// a node and renames the node in place, which every writable provider
-/// (`FTP`, `SFTP`) implements.
-pub(crate) async fn rename(endpoint: Endpoint, new_name: String) -> FsResult {
-    if !endpoint.is_local() {
-        let fs = endpoint.fs();
-        let id = fs
-            .resolve_path(endpoint.path())
-            .await
-            .map_err(|e| rename_err(&endpoint, &e))?;
-        return fs
-            .rename_node(id, OsStr::new(&new_name))
-            .await
-            .map_err(|e| rename_err(&endpoint, &e));
-    }
-    let from = endpoint.path().to_path_buf();
-    let Some(parent) = from.parent() else {
-        return Err("Rename failed: the entry has no parent folder".into());
-    };
-    let to = parent.join(&new_name);
-    fs_err::tokio::rename(&from, &to)
-        .await
-        .map_err(|e| format!("Rename of {} failed: {e}", from.display()))
-}
-
-/// Rename failure carrying the endpoint's display path.
-fn rename_err(endpoint: &Endpoint, e: &FsError) -> String {
-    format!("Rename of {} failed: {e}", endpoint.display())
-}
-
-/// Swap the contents of the two endpoints (left ↔ right).
-///
-/// A three-step rename through a temporary name in the left parent.
-/// Renaming across two different providers has no atomic equivalent, so
-/// both sides must be local and both entries must exist.
-pub(crate) async fn exchange(left: Endpoint, right: Endpoint) -> FsResult {
-    require_local(&left, "Exchange")?;
-    require_local(&right, "Exchange")?;
-    let a = left.path().to_path_buf();
-    let b = right.path().to_path_buf();
-    let tmp = a.with_extension("cocomo-exchange-tmp");
-    let steps = async {
-        fs_err::tokio::rename(&a, &tmp).await?;
-        match fs_err::tokio::rename(&b, &a).await {
-            Ok(()) => {}
-            Err(e) => {
-                // Put the first rename back so neither side loses data.
-                let _ = fs_err::tokio::rename(&tmp, &a).await;
-                return Err(e);
-            }
-        }
-        fs_err::tokio::rename(&tmp, &b).await
-    };
-    steps.await.map_err(|e| format!("Exchange failed: {e}"))
-}
-
-/// Create a uniquely named new folder inside `endpoint`.
-///
-/// Returns the created name; the caller reloads the comparison.
-pub(crate) async fn create_folder(
-    endpoint: Endpoint,
-) -> Result<String, String> {
-    let mut name = "New Folder".to_string();
-    let mut n = 1;
-    while child_exists(&endpoint, &name).await? {
-        name = format!("New Folder ({n})");
-        n += 1;
-    }
-    create_folder_named(endpoint, &name).await?;
-    Ok(name)
-}
-
-/// Create a folder with exactly `name` inside `endpoint`, failing when
-/// the name is taken. Backs the both-sides command, which must not
-/// silently create a second, differently named folder.
-pub(crate) async fn create_folder_named(
-    endpoint: Endpoint,
-    name: &str,
-) -> FsResult {
-    if child_exists(&endpoint, name).await? {
-        return Err(format!(
-            "New Folder failed: {} already exists",
-            endpoint.join(name).display()
-        ));
-    }
-    if endpoint.is_local() {
-        return fs_err::tokio::create_dir_all(endpoint.path().join(name))
-            .await
-            .map_err(|e| format!("New Folder failed: {e}"));
-    }
-    let fs = endpoint.fs();
-    let parent = fs
-        .resolve_path(endpoint.path())
-        .await
-        .map_err(|e| format!("New Folder failed: {e}"))?;
-    fs.create_dir_node(DirId::new(*parent.get()), OsStr::new(name))
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("New Folder failed: {e}"))
-}
-
-/// Whether `name` already addresses an entry inside `endpoint`.
-///
-/// The local probe is a `symlink_metadata` (it must not follow a
-/// dangling link); the remote probe resolves the child through the
-/// provider and treats `NotFound` as free.
-async fn child_exists(
-    endpoint: &Endpoint,
-    name: &str,
-) -> Result<bool, String> {
-    if endpoint.is_local() {
-        let path = endpoint.path().join(name);
-        return match fs_err::tokio::symlink_metadata(&path).await {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("New Folder failed: {e}")),
-        };
-    }
-    let child = endpoint.join(name);
-    match endpoint.fs().metadata_path(child.path()).await {
-        Ok(_) => Ok(true),
-        Err(FsError::NotFound { .. }) => Ok(false),
-        Err(e) => Err(format!("New Folder failed: {e}")),
-    }
 }
 
 /// Copy or move the entry at `source` into the local folder `dest_dir`.
@@ -339,7 +166,7 @@ async fn pull_node(
 /// Best-effort restore of a provider node's modification time onto the
 /// local `path`, running the blocking timestamp update off the async
 /// workers. Directories are opened read-only (a write open fails on
-/// macOS), the same trick as [`touch`].
+/// macOS), as in [`open_and_set_modified`].
 async fn preserve_modified(
     path: &Path,
     modified: chrono::DateTime<chrono::Utc>,
@@ -542,7 +369,9 @@ fn open_via_os(
 /// selects the item. Remote sides have no local path to reveal and
 /// report that clearly.
 pub(crate) fn reveal_in_explorer(endpoint: &Endpoint) -> FsResult {
-    require_local(endpoint, "Reveal")?;
+    if !endpoint.is_local() {
+        return Err("Reveal is only supported for local folders".into());
+    }
     let path = endpoint.path();
     let mut command = {
         #[cfg(target_os = "macos")]
@@ -662,6 +491,20 @@ mod tests {
         options.open(path).unwrap().set_modified(time).unwrap();
     }
 
+    /// Update the modification time of `path` on the blocking pool.
+    async fn set_modified(
+        path: &Path,
+        is_dir: bool,
+        modified: SystemTime,
+    ) -> std::io::Result<()> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            open_and_set_modified(&path, is_dir, modified)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     /// Run `operation` on a runtime whose sole blocking thread is held
     /// until another task has been polled, proving the operation yields
     /// while its blocking work runs.
@@ -698,36 +541,6 @@ mod tests {
         blocker.await.unwrap();
         assert!(observed > 0, "other task made no progress while {what}");
         result
-    }
-
-    #[test]
-    fn create_folder_picks_a_name_the_side_does_not_carry_yet() {
-        let dir = TempDir::new("unique");
-        let rt = runtime();
-        let endpoint = Endpoint::local(dir.0.clone());
-        assert_eq!(
-            rt.block_on(create_folder(endpoint.clone())).unwrap(),
-            "New Folder"
-        );
-        assert_eq!(
-            rt.block_on(create_folder(endpoint)).unwrap(),
-            "New Folder (1)"
-        );
-        assert!(dir.0.join("New Folder").is_dir());
-        assert!(dir.0.join("New Folder (1)").is_dir());
-    }
-
-    #[test]
-    fn create_folder_named_refuses_a_taken_name() {
-        let dir = TempDir::new("named");
-        let rt = runtime();
-        let endpoint = Endpoint::local(dir.0.clone());
-        rt.block_on(create_folder_named(endpoint.clone(), "docs"))
-            .unwrap();
-        let err = rt
-            .block_on(create_folder_named(endpoint, "docs"))
-            .unwrap_err();
-        assert!(err.contains("already exists"), "unexpected error: {err}");
     }
 
     #[test]
@@ -858,36 +671,6 @@ mod tests {
             0o750,
             "preserve_mode must carry the source mode bits"
         );
-    }
-
-    #[test]
-    fn touch_updates_file_and_directory_timestamps() {
-        let dir = TempDir::new("touch");
-        let rt = runtime();
-        let old = std::time::UNIX_EPOCH
-            + std::time::Duration::from_secs(1_700_000_000);
-        let file = dir.0.join("file.txt");
-        let sub = dir.0.join("sub");
-        std::fs::write(&file, b"x").unwrap();
-        std::fs::create_dir(&sub).unwrap();
-
-        for (path, is_dir) in [(&file, false), (&sub, true)] {
-            set_timestamp(path, is_dir, old);
-            let before = SystemTime::now();
-            rt.block_on(touch(Endpoint::local(path.to_path_buf())))
-                .unwrap();
-            let after = SystemTime::now();
-            let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
-            assert!(
-                mtime >= before && mtime <= after,
-                "touch did not update the timestamp of {}",
-                path.display()
-            );
-        }
-
-        let missing = Endpoint::local(dir.0.join("missing"));
-        let err = rt.block_on(touch(missing)).unwrap_err();
-        assert!(err.starts_with("Touch failed:"), "unexpected error: {err}");
     }
 
     #[test]

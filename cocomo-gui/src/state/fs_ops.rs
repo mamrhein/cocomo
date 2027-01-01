@@ -10,6 +10,8 @@
 //! Filesystem operations: touch, rename, exchange, folders, copy, exclude,
 //! and ignored names.
 
+use std::{ffi::OsStr, future::Future};
+
 use gpui::Context;
 
 use super::{
@@ -23,16 +25,51 @@ use crate::{
 };
 
 impl AppState {
-    /// Run a filesystem operation on the tokio runtime, then re-compare
-    /// so the panes reflect the change. Failures land in the notice and
-    /// the log, mirroring [`Self::run_transfer`].
+    /// Run a `cocomo-lib` filesystem operation on the tokio runtime, then
+    /// re-compare so the panes reflect the change.
+    ///
+    /// The completion handler maps the library's [`cocomo_lib::FsError`]
+    /// to the status notice and log message, mirroring
+    /// [`Self::run_transfer`].
     fn run_fs_op(
         &mut self,
         busy: &'static str,
         done: &'static str,
-        op: impl std::future::Future<Output = crate::fsops::FsResult>
-        + Send
-        + 'static,
+        op: impl Future<Output = cocomo_lib::Result<()>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_fs_task(
+            busy,
+            done,
+            async move { op.await.map_err(anyhow::Error::new) },
+            cx,
+        );
+    }
+
+    /// Run a GUI-local filesystem operation whose error is already the
+    /// status notice and log message.
+    fn run_gui_fs_op(
+        &mut self,
+        busy: &'static str,
+        done: &'static str,
+        op: impl Future<Output = crate::fsops::FsResult> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_fs_task(
+            busy,
+            done,
+            async move { op.await.map_err(anyhow::Error::msg) },
+            cx,
+        );
+    }
+
+    /// Spawn `op` on the tokio runtime, then re-compare so the panes
+    /// reflect the change. Failures land in the notice and the log.
+    fn run_fs_task(
+        &mut self,
+        busy: &'static str,
+        done: &'static str,
+        op: impl Future<Output = anyhow::Result<()>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         if self.load.loading {
@@ -43,9 +80,7 @@ impl AppState {
         self.load.notice = None;
         cx.notify();
 
-        let join_handle = crate::runtime::spawn_on_tokio(async move {
-            op.await.map_err(|e| anyhow::anyhow!(e))
-        });
+        let join_handle = crate::runtime::spawn_on_tokio(op);
         let weak = cx.entity().downgrade();
         cx.spawn(move |_, cx: &mut gpui::AsyncApp| {
             let async_app = cx.clone();
@@ -81,9 +116,10 @@ impl AppState {
     /// Set the modification time of the selected entry to now, on every
     /// side that has it.
     ///
-    /// No provider can set a modification time, so a remote side fails
-    /// the whole command up front: touching the local side first would
-    /// leave the pair half-updated with only an error to show for it.
+    /// Only the local provider can set a modification time, so a remote
+    /// side fails the whole command up front: touching the local side
+    /// first would leave the pair half-updated with only an error to
+    /// show for it.
     pub fn touch_selected(&mut self, cx: &mut Context<Self>) {
         let Some((left, right)) = self.selected_endpoints() else {
             return;
@@ -103,10 +139,10 @@ impl AppState {
             "Touched the selected entry",
             async move {
                 if has_left {
-                    crate::fsops::touch(left).await?;
+                    cocomo_lib::touch(&left).await?;
                 }
                 if has_right {
-                    crate::fsops::touch(right).await?;
+                    cocomo_lib::touch(&right).await?;
                 }
                 Ok(())
             },
@@ -133,10 +169,10 @@ impl AppState {
             "Renamed the selected entry",
             async move {
                 if has_left {
-                    crate::fsops::rename(left, new_name.clone()).await?;
+                    cocomo_lib::rename(&left, OsStr::new(&new_name)).await?;
                 }
                 if has_right {
-                    crate::fsops::rename(right, new_name).await?;
+                    cocomo_lib::rename(&right, OsStr::new(&new_name)).await?;
                 }
                 Ok(())
             },
@@ -152,7 +188,7 @@ impl AppState {
         self.run_fs_op(
             "Exchanging…",
             "Exchanged the selected entry",
-            async move { crate::fsops::exchange(left, right).await },
+            async move { cocomo_lib::exchange(&left, &right).await },
             cx,
         );
     }
@@ -178,7 +214,7 @@ impl AppState {
             "Creating folder…",
             "Created a new folder",
             async move {
-                crate::fsops::create_folder(endpoint).await.map(|_| ())
+                cocomo_lib::create_folder(&endpoint).await.map(|_| ())
             },
             cx,
         );
@@ -197,8 +233,8 @@ impl AppState {
             "Creating folder…",
             "Created a new folder on both sides",
             async move {
-                let name = crate::fsops::create_folder(left).await?;
-                crate::fsops::create_folder_named(right, &name).await
+                let name = cocomo_lib::create_folder(&left).await?;
+                cocomo_lib::create_folder_named(&right, &name).await
             },
             cx,
         );
@@ -231,7 +267,7 @@ impl AppState {
             "Copied the selected entry"
         };
         let copy_options = self.resolved_copy_options();
-        self.run_fs_op(
+        self.run_gui_fs_op(
             busy,
             done,
             async move {
