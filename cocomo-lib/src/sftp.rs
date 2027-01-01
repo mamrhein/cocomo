@@ -278,10 +278,10 @@ pub(crate) const TEST_TRUST_ANCHOR_HOME_ENV: &str =
 /// `dirs::home_dir` so existing overrides of `HOME` still work there.
 fn trust_anchor_home() -> Option<PathBuf> {
     #[cfg(test)]
-    if let Some(home) = std::env::var_os(TEST_TRUST_ANCHOR_HOME_ENV) {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home));
-        }
+    if let Some(home) = std::env::var_os(TEST_TRUST_ANCHOR_HOME_ENV)
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home));
     }
     #[cfg(unix)]
     {

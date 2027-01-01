@@ -30,8 +30,7 @@ use std::{
 };
 
 use cocomo_lib::{
-    ColorOverrides, Endpoint, FsError, LocalEndpoints, NodeFileSystem,
-    format_size,
+    ColorOverrides, Endpoint, FsError, NodeFileSystem, format_size,
 };
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, Hsla,
@@ -1208,6 +1207,8 @@ pub(crate) fn new_hex_diff_view(
 
 #[cfg(test)]
 mod tests {
+    use cocomo_lib::LocalEndpoints;
+
     use super::*;
 
     /// `len` copies of `byte`.

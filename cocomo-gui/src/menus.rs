@@ -20,7 +20,7 @@
 
 use std::{cell::Cell, collections::HashSet};
 
-use cocomo_lib::{DirEntryStatus, Endpoint, LocalEndpoints};
+use cocomo_lib::{DirEntryStatus, Endpoint};
 #[cfg(not(target_os = "macos"))]
 use gpui::component::menu::AppMenuBar;
 use gpui::{
@@ -2365,6 +2365,8 @@ formats** controls which view opens each file type.
 
 #[cfg(test)]
 mod tests {
+    use cocomo_lib::LocalEndpoints;
+
     use super::*;
 
     /// Building every menu for every tab kind must not panic. The

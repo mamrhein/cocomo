@@ -872,9 +872,7 @@ where
                 // still streaming the rest of the file.
                 return None;
             }
-            let Some(mut transfer) = state.transfer.take() else {
-                return None;
-            };
+            let mut transfer = state.transfer.take()?;
             let want = usize::try_from(state.remaining)
                 .unwrap_or(usize::MAX)
                 .min(STREAM_CHUNK_SIZE);

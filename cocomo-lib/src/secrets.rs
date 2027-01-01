@@ -197,7 +197,7 @@ fn keychain_write_plan(
         "add-generic-password -U -a {} -s {} -X {}\n",
         quote_security_arg(account),
         quote_security_arg(service),
-        &*hex_secret
+        *hex_secret
     ));
     KeychainWritePlan {
         args: vec!["-i".to_string()],
