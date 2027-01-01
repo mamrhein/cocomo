@@ -662,6 +662,44 @@ mod tests {
         options.open(path).unwrap().set_modified(time).unwrap();
     }
 
+    /// Run `operation` on a runtime whose sole blocking thread is held
+    /// until another task has been polled, proving the operation yields
+    /// while its blocking work runs.
+    async fn assert_progress<T, Fut, F>(operation: F, what: &str) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ =
+                release_rx.recv_timeout(std::time::Duration::from_millis(500));
+        });
+        started_rx.await.unwrap();
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_task = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            let mut release = Some(release_tx);
+            loop {
+                ticks_task.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = release.take() {
+                    let _ = tx.send(());
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let result = operation().await;
+        let observed = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+        blocker.await.unwrap();
+        assert!(observed > 0, "other task made no progress while {what}");
+        result
+    }
+
     #[test]
     fn create_folder_picks_a_name_the_side_does_not_carry_yet() {
         let dir = TempDir::new("unique");
@@ -904,33 +942,25 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         let old = std::time::UNIX_EPOCH
             + std::time::Duration::from_secs(1_700_000_000);
-        let rt = runtime();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("tokio runtime");
         rt.block_on(async {
-            let ticks = Arc::new(AtomicUsize::new(0));
-            let ticks_task = Arc::clone(&ticks);
-            let ticker = tokio::spawn(async move {
-                loop {
-                    ticks_task.fetch_add(1, Ordering::SeqCst);
-                    tokio::task::yield_now().await;
-                }
-            });
-
-            let before = ticks.load(Ordering::SeqCst);
-            set_modified(&file, false, old).await.unwrap();
-            let after_set = ticks.load(Ordering::SeqCst);
-            assert!(
-                after_set > before,
-                "other task made no progress while setting a timestamp"
-            );
+            assert_progress(
+                || set_modified(&file, false, old),
+                "setting a timestamp",
+            )
+            .await
+            .unwrap();
 
             let modified = chrono::DateTime::<chrono::Utc>::from(old);
-            preserve_modified(&sub, modified).await;
-            let observed = ticks.load(Ordering::SeqCst);
-            ticker.abort();
-            assert!(
-                observed > after_set,
-                "other task made no progress while restoring a timestamp"
-            );
+            assert_progress(
+                || preserve_modified(&sub, modified),
+                "restoring a timestamp",
+            )
+            .await;
         });
     }
 }
