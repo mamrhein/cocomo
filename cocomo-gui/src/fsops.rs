@@ -42,12 +42,42 @@ fn require_local(endpoint: &Endpoint, what: &str) -> Result<(), String> {
     }
 }
 
-/// Set the modification time of `endpoint` to now.
+/// Open `path` according to its kind and set its modification time.
 ///
 /// Directories are opened read-only (a write open fails on macOS);
 /// `futimens` on the resulting descriptor updates the timestamp for both
-/// files and directories. The open+set pair is a short blocking call,
-/// acceptable on the tokio runtime that already serves the comparison.
+/// files and directories.
+fn open_and_set_modified(
+    path: &Path,
+    is_dir: bool,
+    modified: SystemTime,
+) -> std::io::Result<()> {
+    let mut options = std::fs::File::options();
+    if is_dir {
+        options.read(true);
+    } else {
+        options.write(true);
+    }
+    options
+        .open(path)
+        .and_then(|file| file.set_modified(modified))
+}
+
+/// Update the modification time of `path` on the blocking pool.
+async fn set_modified(
+    path: &Path,
+    is_dir: bool,
+    modified: SystemTime,
+) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        open_and_set_modified(&path, is_dir, modified)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Set the modification time of `endpoint` to now.
 ///
 /// The provider traits expose no set-modification-time operation, so a
 /// remote side reports a clear error instead of a silent no-op.
@@ -58,15 +88,8 @@ pub(crate) async fn touch(endpoint: Endpoint) -> FsResult {
         .await
         .map(|m| m.is_dir())
         .map_err(|e| format!("Touch failed: {e}"))?;
-    let mut options = std::fs::File::options();
-    if is_dir {
-        options.read(true);
-    } else {
-        options.write(true);
-    }
-    options
-        .open(path)
-        .and_then(|file| file.set_modified(SystemTime::now()))
+    set_modified(path, is_dir, SystemTime::now())
+        .await
         .map_err(|e| format!("Touch failed: {e}"))
 }
 
@@ -281,7 +304,7 @@ async fn pull_node(
             .await
             .map_err(|e| e.to_string())?;
         if options.preserve_timestamps {
-            preserve_modified(to, node.metadata().modified);
+            preserve_modified(to, node.metadata().modified).await;
         }
         return Ok(());
     }
@@ -308,25 +331,26 @@ async fn pull_node(
     // The directory's own time goes last: writing the children above
     // bumped it.
     if options.preserve_timestamps {
-        preserve_modified(to, node.metadata().modified);
+        preserve_modified(to, node.metadata().modified).await;
     }
     Ok(())
 }
 
 /// Best-effort restore of a provider node's modification time onto the
-/// local `path`. Directories are opened read-only (a write open fails on
+/// local `path`, running the blocking timestamp update off the async
+/// workers. Directories are opened read-only (a write open fails on
 /// macOS), the same trick as [`touch`].
-fn preserve_modified(path: &Path, modified: chrono::DateTime<chrono::Utc>) {
-    let is_dir = fs_err::metadata(path).is_ok_and(|m| m.is_dir());
-    let mut options = std::fs::File::options();
-    if is_dir {
-        options.read(true);
-    } else {
-        options.write(true);
-    }
-    if let Ok(file) = options.open(path) {
-        let _ = file.set_modified(modified.into());
-    }
+async fn preserve_modified(
+    path: &Path,
+    modified: chrono::DateTime<chrono::Utc>,
+) {
+    let path = path.to_path_buf();
+    let modified: SystemTime = modified.into();
+    let _ = tokio::task::spawn_blocking(move || {
+        let is_dir = fs_err::metadata(&path).is_ok_and(|m| m.is_dir());
+        let _ = open_and_set_modified(&path, is_dir, modified);
+    })
+    .await;
 }
 
 /// Copy a file, symlink, or directory tree to `to`, honoring `options`.
@@ -357,7 +381,7 @@ async fn copy_tree_at(
             let target = fs_err::tokio::read_link(from).await?;
             create_local_symlink(&target, to).await?;
             if options.preserve_timestamps {
-                preserve_timestamps(to, meta);
+                preserve_timestamps(to, meta).await;
             }
             return Ok(());
         }
@@ -388,7 +412,7 @@ async fn copy_tree_at(
     // own mtime, and a restrictive source mode applied first would block
     // the child copies.
     if options.preserve_timestamps {
-        preserve_timestamps(to, meta);
+        preserve_timestamps(to, meta).await;
     }
     if options.preserve_mode {
         preserve_mode(to, meta);
@@ -423,28 +447,35 @@ async fn create_local_symlink(
 /// `meta` must describe `dst`'s source itself (from `symlink_metadata`)
 /// so a symlink is timed without touching its target. Timestamps the
 /// source does not expose are skipped; the creation time has no portable
-/// setter and is not restored.
-fn preserve_timestamps(dst: &Path, meta: &Metadata) {
+/// setter and is not restored. The blocking timestamp update runs off the
+/// async workers.
+async fn preserve_timestamps(dst: &Path, meta: &Metadata) {
     let atime = meta.accessed().ok();
     let mtime = meta.modified().ok();
-    let mut times = std::fs::FileTimes::new();
-    if let Some(a) = atime {
-        times = times.set_accessed(a);
-    }
-    if let Some(m) = mtime {
-        times = times.set_modified(m);
-    }
-    let set = match (atime, mtime) {
-        (None, None) => Ok(()),
-        (Some(_), Some(_)) if meta.is_symlink() => {
-            std::fs::set_times_nofollow(dst, times)
+    let is_symlink = meta.is_symlink();
+    let dst = dst.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut times = std::fs::FileTimes::new();
+        if let Some(a) = atime {
+            times = times.set_accessed(a);
         }
-        // A filesystem that hides one timestamp must still not block
-        // restoring the other; symlinks only expose both times together.
-        _ if !meta.is_symlink() => std::fs::set_times(dst, times),
-        _ => Ok(()),
-    };
-    let _ = set;
+        if let Some(m) = mtime {
+            times = times.set_modified(m);
+        }
+        let set = match (atime, mtime) {
+            (None, None) => Ok(()),
+            (Some(_), Some(_)) if is_symlink => {
+                std::fs::set_times_nofollow(&dst, times)
+            }
+            // A filesystem that hides one timestamp must still not block
+            // restoring the other; symlinks only expose both times
+            // together.
+            _ if !is_symlink => std::fs::set_times(&dst, times),
+            _ => Ok(()),
+        };
+        let _ = set;
+    })
+    .await;
 }
 
 /// Best-effort copy of the source mode bits onto `dst`.
@@ -583,7 +614,13 @@ pub(crate) fn open_with_associated_app(endpoint: &Endpoint) -> FsResult {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use tokio::runtime::Runtime;
 
@@ -613,6 +650,16 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime")
+    }
+
+    fn set_timestamp(path: &Path, is_dir: bool, time: SystemTime) {
+        let mut options = std::fs::File::options();
+        if is_dir {
+            options.read(true);
+        } else {
+            options.write(true);
+        }
+        options.open(path).unwrap().set_modified(time).unwrap();
     }
 
     #[test]
@@ -773,5 +820,117 @@ mod tests {
             0o750,
             "preserve_mode must carry the source mode bits"
         );
+    }
+
+    #[test]
+    fn touch_updates_file_and_directory_timestamps() {
+        let dir = TempDir::new("touch");
+        let rt = runtime();
+        let old = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000);
+        let file = dir.0.join("file.txt");
+        let sub = dir.0.join("sub");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        for (path, is_dir) in [(&file, false), (&sub, true)] {
+            set_timestamp(path, is_dir, old);
+            let before = SystemTime::now();
+            rt.block_on(touch(Endpoint::local(path.to_path_buf())))
+                .unwrap();
+            let after = SystemTime::now();
+            let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+            assert!(
+                mtime >= before && mtime <= after,
+                "touch did not update the timestamp of {}",
+                path.display()
+            );
+        }
+
+        let missing = Endpoint::local(dir.0.join("missing"));
+        let err = rt.block_on(touch(missing)).unwrap_err();
+        assert!(err.starts_with("Touch failed:"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn preserve_modified_restores_file_and_directory_timestamps() {
+        let dir = TempDir::new("preserve-modified");
+        let rt = runtime();
+        let old = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000);
+        let file = dir.0.join("file.txt");
+        let sub = dir.0.join("sub");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        for path in [&file, &sub] {
+            let modified = chrono::DateTime::<chrono::Utc>::from(old);
+            rt.block_on(preserve_modified(path, modified));
+            assert_eq!(
+                std::fs::metadata(path).unwrap().modified().unwrap(),
+                old,
+                "preserve_modified did not restore the timestamp of {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn copy_tree_restores_directory_timestamps_after_writing_children() {
+        let dir = TempDir::new("dir-times");
+        let rt = runtime();
+        let src = dir.0.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("child.txt"), b"x").unwrap();
+        let old = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000);
+        set_timestamp(&src, true, old);
+        let dst = dir.0.join("dst");
+        rt.block_on(copy_tree(&src, &dst, &CopyOptions::default()))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().modified().unwrap(),
+            old,
+            "the directory timestamp must survive writing its children"
+        );
+    }
+
+    #[test]
+    fn timestamp_updates_yield_on_single_thread_runtime() {
+        let dir = TempDir::new("yield-times");
+        let file = dir.0.join("file.txt");
+        let sub = dir.0.join("sub");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        let old = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(1_700_000_000);
+        let rt = runtime();
+        rt.block_on(async {
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let ticks_task = Arc::clone(&ticks);
+            let ticker = tokio::spawn(async move {
+                loop {
+                    ticks_task.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            let before = ticks.load(Ordering::SeqCst);
+            set_modified(&file, false, old).await.unwrap();
+            let after_set = ticks.load(Ordering::SeqCst);
+            assert!(
+                after_set > before,
+                "other task made no progress while setting a timestamp"
+            );
+
+            let modified = chrono::DateTime::<chrono::Utc>::from(old);
+            preserve_modified(&sub, modified).await;
+            let observed = ticks.load(Ordering::SeqCst);
+            ticker.abort();
+            assert!(
+                observed > after_set,
+                "other task made no progress while restoring a timestamp"
+            );
+        });
     }
 }
