@@ -2451,6 +2451,13 @@ mod tests {
         rel
     }
 
+    /// Move `dir` aside and replace its path with a symlink to `evil_dir`.
+    #[cfg(unix)]
+    fn swap_dir_for_symlink(dir: &Path, original_dir: &Path, evil_dir: &Path) {
+        fs_err::rename(dir, original_dir).unwrap();
+        std::os::unix::fs::symlink(evil_dir, dir).unwrap();
+    }
+
     #[tokio::test]
     async fn create_and_list_dir() {
         let base = temp_dir().join("create_list");
@@ -3733,6 +3740,266 @@ mod tests {
             fs_err::read_to_string(evil_dir.join("data.txt")).unwrap(),
             "attacker",
             "writing a resolved node must not touch the symlink target"
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_read_dir_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_read_dir_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("original.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("attacker.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let dir_id = fs.resolve_path(&dir).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        fs.read_dir_node(DirId::new(*dir_id.get())).await.unwrap();
+        let node = fs.get_node(dir_id).unwrap();
+        let children = node.kind().children().unwrap();
+        assert_eq!(children, &[OsString::from("original.txt")]);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_symlink_resolve_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_symlink_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("target.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("target.txt"), "attacker").unwrap();
+        std::os::unix::fs::symlink("target.txt", dir.join("link.txt"))
+            .unwrap();
+
+        let fs = LocalFs::new("test");
+        let link_id = fs.resolve_path(&dir.join("link.txt")).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        let target_id = fs.resolve_symlink(link_id).await.unwrap();
+        let content = fs
+            .read_node(FileId::new(*target_id.get()), None)
+            .await
+            .unwrap();
+        assert_eq!(content, Bytes::from_static(b"original"));
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_open_write_commits_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_open_write_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("data.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("data.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let file_id = fs.resolve_path(&dir.join("data.txt")).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        let mut handle = fs
+            .open_node(FileId::new(*file_id.get()), OpenMode::Write)
+            .await
+            .unwrap();
+        handle.write_all(b"updated").await.unwrap();
+        handle.flush().await.unwrap();
+        drop(handle);
+
+        assert_eq!(
+            fs_err::read_to_string(original_dir.join("data.txt")).unwrap(),
+            "updated"
+        );
+        assert_eq!(
+            fs_err::read_to_string(evil_dir.join("data.txt")).unwrap(),
+            "attacker"
+        );
+        assert_eq!(
+            fs_err::read_dir(&original_dir).unwrap().count(),
+            1,
+            "temp file must be committed without leftovers"
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_write_stream_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_write_stream_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("data.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("data.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let file_id = fs.resolve_path(&dir.join("data.txt")).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        let chunks = Box::pin(futures::stream::iter([Ok::<_, FsError>(
+            Bytes::from_static(b"streamed"),
+        )]));
+        fs.write_stream_node(FileId::new(*file_id.get()), chunks)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs_err::read_to_string(original_dir.join("data.txt")).unwrap(),
+            "streamed"
+        );
+        assert_eq!(
+            fs_err::read_to_string(evil_dir.join("data.txt")).unwrap(),
+            "attacker"
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_create_file_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_create_file_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+
+        let fs = LocalFs::new("test");
+        let dir_id = fs.resolve_path(&dir).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        fs.create_file(DirId::new(*dir_id.get()), OsStr::new("new.txt"))
+            .await
+            .unwrap();
+
+        assert!(original_dir.join("new.txt").exists());
+        assert!(!evil_dir.join("new.txt").exists());
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_rename_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_rename_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("old.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("old.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let file_id = fs.resolve_path(&dir.join("old.txt")).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        fs.rename_node(file_id, OsStr::new("new.txt"))
+            .await
+            .unwrap();
+
+        assert!(!original_dir.join("old.txt").exists());
+        assert_eq!(
+            fs_err::read_to_string(original_dir.join("new.txt")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            fs_err::read_to_string(evil_dir.join("old.txt")).unwrap(),
+            "attacker"
+        );
+        assert!(!evil_dir.join("new.txt").exists());
+        let node = fs.get_node(file_id).unwrap();
+        assert_eq!(node.name(), "new.txt");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_remove_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_remove_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("victim.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("victim.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let victim_id =
+            fs.resolve_path(&dir.join("victim.txt")).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        fs.remove_node(victim_id).await.unwrap();
+
+        assert!(!original_dir.join("victim.txt").exists());
+        assert_eq!(
+            fs_err::read_to_string(evil_dir.join("victim.txt")).unwrap(),
+            "attacker"
+        );
+        assert!(matches!(fs.get_node(victim_id), Err(FsError::StaleNode)));
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_remove_all_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_remove_all_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(dir.join("sub")).unwrap();
+        fs_err::create_dir_all(evil_dir.join("sub")).unwrap();
+        fs_err::write(dir.join("sub/victim.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("sub/victim.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let sub_id = fs.resolve_path(&dir.join("sub")).await.unwrap();
+        swap_dir_for_symlink(&dir, &original_dir, &evil_dir);
+
+        fs.remove_all_node(sub_id).await.unwrap();
+
+        assert!(!original_dir.join("sub").exists());
+        assert_eq!(
+            fs_err::read_to_string(evil_dir.join("sub/victim.txt")).unwrap(),
+            "attacker"
         );
 
         fs_err::remove_dir_all(&base).ok();
