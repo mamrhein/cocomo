@@ -48,6 +48,8 @@ use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(test)]
+use tokio_rustls::rustls::Certificate;
 use tokio_rustls::rustls::{
     ClientConfig, OwnedTrustAnchor, RootCertStore, ServerName,
 };
@@ -142,11 +144,16 @@ fn io_error_to_fs(
     crate::error::wrap(err, operation, path)
 }
 
-/// Build the rustls client configuration used for FTPS connections.
-///
-/// Certificates are validated against the bundled webpki root store, so a
-/// server presenting an unknown or mismatched certificate is refused.
-fn ftps_client_config() -> ClientConfig {
+/// Build the rustls client configuration from an explicit root store.
+fn ftps_client_config_with_roots(root_store: RootCertStore) -> ClientConfig {
+    ClientConfig::builder()
+        .with_safe_defaults()
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
+}
+
+/// Build the root store from the bundled webpki roots.
+fn ftps_webpki_root_store() -> RootCertStore {
     let mut root_store = RootCertStore::empty();
     root_store.add_server_trust_anchors(
         webpki_roots::TLS_SERVER_ROOTS.0.iter().map(|ta| {
@@ -157,10 +164,15 @@ fn ftps_client_config() -> ClientConfig {
             )
         }),
     );
-    ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(root_store)
-        .with_no_client_auth()
+    root_store
+}
+
+/// Build the rustls client configuration used for FTPS connections.
+///
+/// Certificates are validated against the bundled webpki root store, so a
+/// server presenting an unknown or mismatched certificate is refused.
+fn ftps_client_config() -> ClientConfig {
+    ftps_client_config_with_roots(ftps_webpki_root_store())
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +421,10 @@ pub struct FtpFs {
     pub(crate) connection: tokio::sync::Mutex<Option<Box<FtpStream>>>,
     /// Node ID cache keyed by path and ID.
     cache: NodeCache,
+    /// DER-encoded root certificate trusted instead of the bundled webpki
+    /// roots when set by tests.
+    #[cfg(test)]
+    test_root_cert: Option<Vec<u8>>,
 }
 
 impl FtpFs {
@@ -438,7 +454,35 @@ impl FtpFs {
             config,
             connection: tokio::sync::Mutex::new(None),
             cache: NodeCache::new(),
+            #[cfg(test)]
+            test_root_cert: None,
         }
+    }
+
+    /// Trust a single custom root certificate for FTPS connections.
+    ///
+    /// Test-only hook so tests can trust the locally generated CA instead
+    /// of the bundled webpki roots.
+    #[cfg(test)]
+    pub(crate) fn with_test_root_certificate(
+        mut self,
+        cert_der: Vec<u8>,
+    ) -> Self {
+        self.test_root_cert = Some(cert_der);
+        self
+    }
+
+    /// Build the client TLS configuration for this instance.
+    fn client_config(&self) -> ClientConfig {
+        #[cfg(test)]
+        if let Some(der) = &self.test_root_cert {
+            let mut root_store = RootCertStore::empty();
+            root_store
+                .add(&Certificate(der.clone()))
+                .expect("invalid test root certificate");
+            return ftps_client_config_with_roots(root_store);
+        }
+        ftps_client_config()
     }
 
     /// Return the FTP configuration.
@@ -497,7 +541,7 @@ impl FtpFs {
                     ),
                 })?;
             stream
-                .into_secure(ftps_client_config(), domain)
+                .into_secure(self.client_config(), domain)
                 .await
                 .map_err(|e| {
                     ftp_error_to_fs(e, FsOperation::Open, host_path.clone())
@@ -1512,6 +1556,8 @@ impl Clone for FtpFs {
             config: self.config.clone(),
             connection: tokio::sync::Mutex::new(None),
             cache: self.cache.clone(),
+            #[cfg(test)]
+            test_root_cert: self.test_root_cert.clone(),
         }
     }
 }
@@ -1521,8 +1567,14 @@ impl Clone for FtpFs {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod test_server;
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        test_server::{LocalFtpsServer, ServerMode},
+        *,
+    };
 
     fn make_config() -> FtpConfig {
         FtpConfig {
@@ -2292,6 +2344,196 @@ mod tests {
                 }
             ),
             "expected read fetch error, got: {err:?}"
+        );
+    }
+
+    // -- FTPS data-channel protection against a local explicit-FTPS server --
+
+    fn ftps_fs(server: &LocalFtpsServer) -> FtpFs {
+        FtpFs::new("test", server.config())
+            .with_test_root_certificate(server.ca_der().to_vec())
+    }
+
+    #[tokio::test]
+    async fn ftps_data_channel_uses_pbsz_and_prot_p() {
+        let server = LocalFtpsServer::start(ServerMode::Strict).await;
+        let fs = ftps_fs(&server);
+        let path = Path::new("/sentinel.bin");
+        let sentinel = b"strict data channel sentinel payload".to_vec();
+
+        tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.write(path, Bytes::from(sentinel.clone())),
+        )
+        .await
+        .expect("write blocked")
+        .expect("write over strict FTPS server must succeed");
+
+        let read_back =
+            tokio::time::timeout(FTP_TEST_TIMEOUT, fs.read(path, None))
+                .await
+                .expect("read blocked")
+                .expect("read over strict FTPS server must succeed");
+        assert_eq!(read_back.as_ref(), sentinel.as_slice());
+
+        let commands = server.commands();
+        let position = |needle: &str| {
+            commands
+                .iter()
+                .position(|cmd| cmd == needle)
+                .unwrap_or_else(|| {
+                    panic!("missing command `{needle}` in {commands:?}")
+                })
+        };
+        let auth = position("AUTH TLS");
+        let pbsz = position("PBSZ 0");
+        let prot = position("PROT P");
+        let first_data = commands
+            .iter()
+            .position(|cmd| {
+                matches!(
+                    cmd.split(' ').next().unwrap_or_default(),
+                    "PASV" | "RETR" | "STOR"
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!("no data command recorded in {commands:?}")
+            });
+        assert!(auth < pbsz, "PBSZ must follow AUTH TLS: {commands:?}");
+        assert!(pbsz < prot, "PROT P must follow PBSZ 0: {commands:?}");
+        assert!(
+            prot < first_data,
+            "PROT P must precede the first data command: {commands:?}"
+        );
+
+        let handshakes = server.data_handshakes();
+        assert!(
+            !handshakes.is_empty(),
+            "expected at least one data connection"
+        );
+        assert!(
+            handshakes.iter().all(|handshake| handshake.tls),
+            "every data connection must complete TLS: {handshakes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ftps_rejects_plaintext_data_channel() {
+        let sentinel = b"PBSZ-PROT-TRAP-SENTINEL-CONTENT";
+        let server = LocalFtpsServer::start(ServerMode::PlaintextTrap).await;
+        server.seed_file("/trap-read.bin", sentinel.to_vec());
+        let fs = ftps_fs(&server);
+
+        // The client must refuse the plaintext data the trap server sends.
+        let read_result = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.read(Path::new("/trap-read.bin"), None),
+        )
+        .await
+        .expect("read blocked");
+        assert!(
+            read_result.is_err(),
+            "plaintext data channel must make reads fail"
+        );
+
+        let write_result = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.write(
+                Path::new("/trap-write.bin"),
+                Bytes::from_static(sentinel),
+            ),
+        )
+        .await
+        .expect("write blocked");
+        assert!(
+            write_result.is_err(),
+            "plaintext data channel must make writes fail"
+        );
+
+        let received = server.plaintext_payload();
+        assert!(
+            !received.is_empty(),
+            "trap server saw no data-connection bytes; the client failed \
+             before opening the data channel"
+        );
+        assert!(
+            !received
+                .windows(sentinel.len())
+                .any(|window| window == sentinel),
+            "trap server received plaintext sentinel bytes: {received:?}"
+        );
+        let handshakes = server.data_handshakes();
+        assert!(
+            !handshakes.is_empty()
+                && handshakes.iter().all(|handshake| !handshake.tls),
+            "trap data connections must not complete TLS: {handshakes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ftps_rejects_untrusted_server_certificate() {
+        let server = LocalFtpsServer::start(ServerMode::Strict).await;
+        let other = LocalFtpsServer::start(ServerMode::Strict).await;
+        // Configure roots from another CA: the server's certificate is
+        // validly signed but not in the configured root store.
+        let fs = FtpFs::new("test", server.config())
+            .with_test_root_certificate(other.ca_der().to_vec());
+
+        let result = tokio::time::timeout(
+            FTP_TEST_TIMEOUT,
+            fs.metadata(Path::new("/")),
+        )
+        .await;
+        match result {
+            Ok(Err(_)) => {}
+            Ok(Ok(_)) => {
+                panic!("untrusted server certificate must be rejected")
+            }
+            Err(_) => {
+                panic!("FTPS handshake hung instead of rejecting the cert")
+            }
+        }
+    }
+
+    #[test]
+    fn ftps_tls_stack_has_no_superseded_rustls() {
+        let lock_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock");
+        let text = std::fs::read_to_string(&lock_path).unwrap_or_else(|e| {
+            panic!("failed to read {}: {e}", lock_path.display())
+        });
+        let lock: toml::Value =
+            toml::from_str(&text).expect("Cargo.lock must be valid TOML");
+        let packages = lock
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .expect("Cargo.lock must contain [[package]] entries");
+        let mut superseded = Vec::new();
+        for package in packages {
+            let name = package
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let version = package
+                .get("version")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let banned = match name {
+                "async_ftp" | "webpki" => true,
+                "rustls" => version.starts_with("0.20."),
+                "tokio-rustls" => version.starts_with("0.23."),
+                "webpki-roots" => version.starts_with("0.22."),
+                "ring" => version.starts_with("0.16."),
+                _ => false,
+            };
+            if banned {
+                superseded.push(format!("{name} {version}"));
+            }
+        }
+        assert!(
+            superseded.is_empty(),
+            "Cargo.lock still contains superseded TLS dependencies: {}",
+            superseded.join(", "),
         );
     }
 }

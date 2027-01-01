@@ -58,6 +58,8 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 # `Ed25519` host keys for the in-process SFTP test server.
 rand = "0.10"
+# Test certificates for the in-process explicit-FTPS test server.
+rcgen = "0.14"
 temp-env = { version = "0.3", features = ["async_closure"] }
 tempfile.workspace = true
 # `net`, `io-util` and `time` are needed by the in-process test servers.
