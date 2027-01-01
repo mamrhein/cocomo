@@ -37,7 +37,9 @@
 //! behaviour of `ssh`. Entries whose key blob cannot be parsed (e.g. OpenSSH
 //! post-quantum host keys such as `ssh-mldsa44-ed25519`, which `ssh-key`
 //! does not model yet) are skipped rather than failing the whole check, like
-//! OpenSSH does.
+//! OpenSSH does. Verification uses the compatibility layer below instead of
+//! `russh::keys::check_known_hosts_path`, which lacks OpenSSH wildcard,
+//! negation, marker, and changed-key semantics.
 //!
 //! # Authentication
 //!
@@ -309,11 +311,17 @@ fn known_hosts_host_port(host: &str, port: u16) -> Cow<'_, str> {
 
 /// Verify `pub_key` against the user's known hosts files.
 ///
-/// Drop-in replacement for `russh::keys::check_known_hosts` (up to 0.65.1)
-/// which tolerates entries whose key blob cannot be parsed: a line with an
-/// unknown key type (e.g. the OpenSSH 10.x post-quantum host key
-/// `ssh-mldsa44-ed25519`) or a corrupt blob is skipped instead of failing
-/// verification for every host in the file.
+/// This is an intentional compatibility layer rather than a call to
+/// `russh::keys::check_known_hosts_path`. The `russh` implementation (in
+/// 0.65.3 and 0.67.1) only matches exact or hashed host names, has no
+/// wildcard or negation handling, ignores `@revoked` and `@cert-authority`
+/// markers, and aborts on the first changed-key entry so a stale entry masks
+/// a valid one. It also fails the whole file when a key blob cannot be
+/// parsed: a line with an unknown key type (e.g. the OpenSSH 10.x
+/// post-quantum host key `ssh-mldsa44-ed25519`) or a corrupt blob would
+/// fail verification for every host in the file. OpenSSH semantics are
+/// required here, so this module parses and matches entries itself and only
+/// uses `russh` to decode key blobs.
 async fn check_known_hosts(
     host: &str,
     port: u16,
@@ -499,21 +507,23 @@ fn evaluate_known_hosts_contents(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut fields = trimmed.split_whitespace();
-        let Some(first_field) = fields.next() else {
+        // OpenSSH recognizes markers only when the lowercase keyword is
+        // followed by a literal space, not by a tab or end of line.
+        let (marker, rest) = if let Some(rest) =
+            trimmed.strip_prefix("@revoked ")
+        {
+            (Some(Marker::Revoked), rest)
+        } else if let Some(rest) = trimmed.strip_prefix("@cert-authority ") {
+            (Some(Marker::CertAuthority), rest)
+        } else if trimmed.starts_with('@') {
+            // An unknown marker is not a host key entry; OpenSSH rejects
+            // such a line, so we do not treat it as an accepting one.
             continue;
+        } else {
+            (None, trimmed)
         };
-        let (marker, hosts_field) = match first_field {
-            "@revoked" => (Some(Marker::Revoked), fields.next()),
-            "@cert-authority" => (Some(Marker::CertAuthority), fields.next()),
-            field if field.starts_with('@') => {
-                // An unknown marker is not a host key entry; OpenSSH rejects
-                // such a line, so we do not treat it as an accepting one.
-                continue;
-            }
-            field => (None, Some(field)),
-        };
-        let Some(hosts_field) = hosts_field else {
+        let mut fields = rest.split_whitespace();
+        let Some(hosts_field) = fields.next() else {
             continue;
         };
         let (Some(_key_type), Some(key_b64)) = (fields.next(), fields.next())
@@ -599,13 +609,23 @@ fn host_matches(patterns: &str, host_port: &str) -> bool {
 }
 
 /// Check a single host pattern, hashed entry or wildcard alike.
+///
+/// An entry starting with `|1|` is only checked by the hashed HMAC path and
+/// never falls back to wildcard matching, so a malformed hashed entry cannot
+/// match any host.
 fn pattern_matches(pattern: &str, host_port: &str) -> bool {
-    matches_hashed_entry(pattern, host_port)
-        || match_pattern(pattern, host_port)
+    if pattern.starts_with("|1|") {
+        matches_hashed_entry(pattern, host_port)
+    } else {
+        match_pattern(pattern, host_port)
+    }
 }
 
-/// Match `text` against a shell-style pattern with `*` and `?` wildcards and
-/// `\` escaping, as OpenSSH's `match_pattern` does.
+/// Match `text` against a shell-style pattern with `*` and `?` wildcards, as
+/// OpenSSH's `match_pattern` does.
+///
+/// Matching is ASCII case-insensitive, and `\` is an ordinary literal
+/// character rather than an escape (OpenSSH applies no escaping here).
 fn match_pattern(pattern: &str, text: &str) -> bool {
     let pat = pattern.as_bytes();
     let txt = text.as_bytes();
@@ -631,14 +651,9 @@ fn match_pattern(pattern: &str, text: &str) -> bool {
                     t += 1;
                     advanced = true;
                 }
-                b'\\' if p + 1 < pat.len() && t < txt.len() => {
-                    if pat[p + 1] == txt[t] {
-                        p += 2;
-                        t += 1;
-                        advanced = true;
-                    }
-                }
-                byte if t < txt.len() && txt[t] == byte => {
+                byte if t < txt.len()
+                    && byte.eq_ignore_ascii_case(&txt[t]) =>
+                {
                     p += 1;
                     t += 1;
                     advanced = true;
@@ -2824,14 +2839,18 @@ mod tests {
     }
 
     #[test]
-    fn match_pattern_wildcards_and_escapes() {
+    fn match_pattern_wildcards_and_literal_backslash() {
         assert!(match_pattern("*", "example.com"));
         assert!(match_pattern("ex*.com", "example.com"));
         assert!(match_pattern("example.c?m", "example.com"));
         assert!(match_pattern("a*b*c", "axxbxxc"));
-        // A backslash escapes a wildcard, matching it literally.
-        assert!(match_pattern("example\\.com", "example.com"));
-        assert!(!match_pattern("example\\.com", "exampleXcom"));
+        // Host patterns are matched ASCII case-insensitively.
+        assert!(match_pattern("EXAMPLE.CoM", "example.com"));
+        assert!(match_pattern("example.com", "EXAMPLE.COM"));
+        // A backslash is a literal character, not an escape.
+        assert!(match_pattern("lit\\*.example", "lit\\abc.example"));
+        assert!(match_pattern("lit\\*.example", "lit\\*.example"));
+        assert!(!match_pattern("lit\\*.example", "lit*.example"));
         assert!(!match_pattern("*.com", "example.org"));
         assert!(!match_pattern("example.com", "example.com.au"));
         assert!(!match_pattern("a*b", "abx"));
