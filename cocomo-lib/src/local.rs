@@ -2852,6 +2852,83 @@ mod tests {
         fs_err::remove_dir_all(&base).ok();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_read_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_read_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("data.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("data.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let file_id = fs.resolve_path(&dir.join("data.txt")).await.unwrap();
+
+        // Move the pinned directory aside and replace its path with a
+        // symlink to a separate directory holding the same file name.
+        fs_err::rename(&dir, &original_dir).unwrap();
+        std::os::unix::fs::symlink(&evil_dir, &dir).unwrap();
+
+        let content = fs
+            .read_node(FileId::new(*file_id.get()), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            content,
+            Bytes::from_static(b"original"),
+            "reading a resolved node must not follow a swapped ancestor"
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_write_stays_on_pinned_tree_after_ancestor_swap() {
+        let base = temp_dir().join("node_write_pinned");
+        let _ = fs_err::remove_dir_all(&base);
+        let tree = base.join("tree");
+        let dir = tree.join("dir");
+        let original_dir = tree.join("dir_orig");
+        let evil_dir = base.join("evil");
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&evil_dir).unwrap();
+        fs_err::write(dir.join("data.txt"), "original").unwrap();
+        fs_err::write(evil_dir.join("data.txt"), "attacker").unwrap();
+
+        let fs = LocalFs::new("test");
+        let file_id = fs.resolve_path(&dir.join("data.txt")).await.unwrap();
+
+        // Move the pinned directory aside and replace its path with a
+        // symlink to a separate directory holding the same file name.
+        fs_err::rename(&dir, &original_dir).unwrap();
+        std::os::unix::fs::symlink(&evil_dir, &dir).unwrap();
+
+        fs.write_node(
+            FileId::new(*file_id.get()),
+            Bytes::from_static(b"updated"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs_err::read_to_string(original_dir.join("data.txt")).unwrap(),
+            "updated",
+            "writing a resolved node must land in the pinned directory tree"
+        );
+        assert_eq!(
+            fs_err::read_to_string(evil_dir.join("data.txt")).unwrap(),
+            "attacker",
+            "writing a resolved node must not touch the symlink target"
+        );
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
     #[tokio::test]
     async fn node_remove_all_recursive() {
         let base = temp_dir().join("node_rmall");
