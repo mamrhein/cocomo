@@ -12,10 +12,22 @@
 //! # Node-based API
 //!
 //! The [`NodeFileSystem`] trait operates on opaque [`NodeId`] identifiers.
-//! Paths are resolved exactly once at entry time via
-//! [`NodeFileSystem::resolve_path`], and all subsequent I/O uses node
-//! identifiers to avoid TOCTOU races. Backends may keep path-based helpers as
-//! private inherent methods; they are no longer part of the public API.
+//! Paths are resolved at entry time via [`NodeFileSystem::resolve_path`],
+//! and subsequent operations address node identifiers rather than re-sending
+//! the original path. Providers guarantee that a resolved node keeps
+//! addressing the entry it resolved to within their own boundary:
+//!
+//! - Remote providers cache the resolved path and re-issue it to their server
+//!   or archive.
+//! - The local provider pins every resolved directory node to a
+//!   capability-based `cap-std` directory handle and performs file reads,
+//!   writes, directory listings, symlink resolution, entry creation, removal,
+//!   and renaming relative to the pinned parent or owning handle, opening
+//!   final components without following symlinks. Recursive copy and the
+//!   cross-filesystem move fallback still traverse paths.
+//!
+//! Backends may keep path-based helpers as private inherent methods; they
+//! are no longer part of the public API.
 //!
 //! # Read / write split
 //!

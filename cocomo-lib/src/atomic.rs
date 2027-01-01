@@ -333,7 +333,7 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
 /// The name stays hidden (leading dot) and keeps the target's name for
 /// debugging, but the random suffix is what keeps a shared directory safe:
 /// an attacker cannot pre-create the path we are about to open.
-fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
+pub(crate) fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
     let mut random = [0u8; 16];
     SysRng
         .try_fill_bytes(&mut random)
@@ -359,13 +359,6 @@ fn temp_file_name(base_name: &OsStr) -> io::Result<OsString> {
 /// atomic write into an error.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const O_NOFOLLOW: i32 = 0o400000;
-/// Whether the platform offers a usable `O_NOFOLLOW` open flag.
-///
-/// Where it is absent the kernel cannot refuse a symlink at open time, so
-/// callers protecting a destination path must pre-check it with
-/// `symlink_metadata` and accept the remaining check-to-open race window.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) const HAS_O_NOFOLLOW: bool = true;
 
 #[cfg(any(
     target_os = "macos",
@@ -378,17 +371,6 @@ pub(crate) const HAS_O_NOFOLLOW: bool = true;
     target_os = "dragonfly"
 ))]
 pub(crate) const O_NOFOLLOW: i32 = 0o400;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-pub(crate) const HAS_O_NOFOLLOW: bool = true;
 
 #[cfg(all(
     unix,
@@ -406,25 +388,6 @@ pub(crate) const HAS_O_NOFOLLOW: bool = true;
     ))
 ))]
 pub(crate) const O_NOFOLLOW: i32 = 0;
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))
-))]
-pub(crate) const HAS_O_NOFOLLOW: bool = false;
-
-#[cfg(windows)]
-pub(crate) const HAS_O_NOFOLLOW: bool = false;
 
 /// Verify that a private file ended up owner-read/write only.
 #[cfg(unix)]

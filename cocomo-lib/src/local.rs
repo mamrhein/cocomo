@@ -9,6 +9,19 @@
 
 //! Local filesystem provider using `fs_err::tokio` for rich error context
 //! and `tokio` for async I/O.
+//!
+//! # Pinned directory handles
+//!
+//! Resolved directory nodes own capability-based `cap-std` directory handles
+//! (`Dir`), kept in a per-node table and dropped when a node is tombstoned or
+//! removed. Path resolution walks from a root handle with no-follow
+//! directory opens, pinning each directory inode along the way. Reads,
+//! writes, directory listings, symlink resolution, entry creation, removal,
+//! and renaming then operate relative to the pinned parent or owning handle,
+//! with final components opened without following symlinks, so a directory
+//! component swapped for a symlink after resolution cannot redirect them
+//! outside the pinned tree. Recursive copy and the cross-filesystem move
+//! fallback still use path-based traversal.
 
 use std::{
     collections::HashMap,
@@ -36,7 +49,7 @@ use parking_lot::RwLock;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::{
-    atomic::{self, FilePermissions, TempTarget},
+    atomic::{FilePermissions, temp_file_name},
     error::{FsError, FsOperation, Result, wrap},
     file::FsFile,
     fs::{
@@ -56,7 +69,7 @@ pub struct LocalFile {
     inner: tokio::fs::File,
     meta: Metadata,
     /// If writing via a temp file, the temp file to rename on Drop.
-    temp: Option<TempTarget>,
+    temp: Option<PinnedTempTarget>,
 }
 
 #[async_trait]
@@ -126,6 +139,197 @@ impl AsyncWrite for LocalFile {
     }
 }
 
+/// An atomic write in progress inside a pinned directory handle.
+///
+/// The temporary file is created, synced, and renamed over its target
+/// relative to the pinned parent directory, so a swapped ancestor path
+/// cannot redirect the write.
+struct PinnedTempTarget {
+    parent: Arc<Dir>,
+    temp_name: OsString,
+    target_name: OsString,
+    target_path: PathBuf,
+    source: Option<cap_std::fs::Metadata>,
+    perms: FilePermissions,
+}
+
+impl PinnedTempTarget {
+    /// Create a fresh temporary file for an atomic write of `target_name`
+    /// in `parent`.
+    fn create(
+        parent: &Arc<Dir>,
+        target_name: &OsStr,
+        target_path: &Path,
+        perms: FilePermissions,
+    ) -> io::Result<(Self, cap_std::fs::File)> {
+        // A symlink is described by its own metadata: the rename replaces
+        // the link, it never writes through it.
+        let source = match parent.symlink_metadata(target_name) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let mut last_err = None;
+        for _ in 0..4 {
+            let temp_name = temp_file_name(target_name)?;
+            let mut opts = CapOpenOptions::new();
+            opts.write(true).create_new(true).follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match parent.open_with(&temp_name, &opts) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            parent: Arc::clone(parent),
+                            temp_name,
+                            target_name: target_name.to_os_string(),
+                            target_path: target_path.to_path_buf(),
+                            source,
+                            perms,
+                        },
+                        file,
+                    ));
+                }
+                Err(e) => {
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "temporary file name collision",
+            )
+        }))
+    }
+
+    /// Rename the temporary file over the target, the atomic publication
+    /// point of the write.
+    fn commit(&self) -> io::Result<()> {
+        self.apply_permissions();
+        match self.parent.rename(
+            &self.temp_name,
+            &self.parent,
+            &self.target_name,
+        ) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if self.perms == FilePermissions::Private {
+                    self.verify_owner_only()?;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // A rename that cannot happen (the target is a directory,
+                // say) must not leave the temp file behind.
+                self.cleanup();
+                Err(e)
+            }
+        }
+    }
+
+    /// Discard the temporary file after a failed write.
+    fn cleanup(&self) {
+        let _ = self.parent.remove_file_or_symlink(&self.temp_name);
+    }
+
+    /// Give the temp file the access attributes the target must end up
+    /// with.
+    fn apply_permissions(&self) {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
+            let preserved = match self.perms {
+                FilePermissions::Preserve => {
+                    self.source.as_ref().map(|m| m.mode() & 0o7777)
+                }
+                FilePermissions::Private => None,
+            };
+            let mode = preserved.unwrap_or(0o600);
+            let _ = self.parent.set_permissions(
+                &self.temp_name,
+                Permissions::from_mode(mode),
+            );
+            if preserved.is_some()
+                && self.source.as_ref().is_some_and(|m| m.is_file())
+            {
+                self.copy_xattrs();
+            }
+        }
+        #[cfg(not(unix))]
+        match (self.perms, &self.source) {
+            // Only the read-only flag is representable on this platform.
+            (FilePermissions::Preserve, Some(meta)) => {
+                let _ = self
+                    .parent
+                    .set_permissions(&self.temp_name, meta.permissions());
+            }
+            _ => {}
+        }
+    }
+
+    /// Best-effort copy of the replaced file's xattrs and ACLs to the temp
+    /// file using open descriptors relative to the pinned directory.
+    #[cfg(unix)]
+    fn copy_xattrs(&self) {
+        let mut opts = CapOpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No);
+        let Ok(src) = self.parent.open_with(&self.target_name, &opts) else {
+            return;
+        };
+        let Ok(dst) = self.parent.open_with(&self.temp_name, &opts) else {
+            return;
+        };
+        copy_xattrs_fd(&src.into_std(), &dst.into_std());
+    }
+
+    /// Verify that a private file ended up owner-read/write only.
+    #[cfg(unix)]
+    fn verify_owner_only(&self) -> io::Result<()> {
+        use cap_std::fs::MetadataExt;
+        let mode =
+            self.parent.symlink_metadata(&self.target_name)?.mode() & 0o777;
+        if mode != 0o600 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is {:04o}, not owner-read/write only (0600); its \
+                     filesystem does not support POSIX permissions",
+                    self.target_path.display(),
+                    mode
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Copy user extended attributes and POSIX ACLs between open files.
+#[cfg(unix)]
+fn copy_xattrs_fd(src: &fs::File, dst: &fs::File) {
+    use xattr::FileExt;
+    const ACL_XATTRS: [&str; 2] =
+        ["system.posix_acl_access", "system.posix_acl_default"];
+    let Ok(names) = src.list_xattr() else { return };
+    for name in names {
+        let name_str = name.to_string_lossy();
+        let copyable = name_str.starts_with("user.")
+            || ACL_XATTRS.contains(&name_str.as_ref());
+        if !copyable {
+            continue;
+        }
+        if let Ok(Some(value)) = src.get_xattr(&name) {
+            let _ = dst.set_xattr(&name, &value);
+        }
+    }
+}
+
 /// Concrete node ID type for the local filesystem provider.
 pub type LocalNodeId = NodeId<u64>;
 
@@ -192,23 +396,6 @@ impl LocalFs {
         &self.key
     }
 
-    /// Build crate [`Metadata`] from OS metadata.
-    fn os_metadata(meta: &fs::Metadata) -> Metadata {
-        let (ino, dev) = platform_ids(meta);
-        let perms = platform_permissions(meta);
-        let created = meta.created().ok().map(DateTime::<Utc>::from);
-        Metadata {
-            size: meta.len(),
-            created,
-            modified: to_utc(meta.modified().ok()),
-            is_dir: meta.is_dir(),
-            is_symlink: meta.file_type().is_symlink(),
-            inode: Some(ino),
-            device_id: Some(dev),
-            permissions: perms,
-        }
-    }
-
     /// Build crate [`Metadata`] from capability-based OS metadata.
     fn cap_os_metadata(meta: &cap_std::fs::Metadata) -> Metadata {
         let (ino, dev) = platform_ids_cap(meta);
@@ -229,14 +416,13 @@ impl LocalFs {
         }
     }
 
-    /// Refresh the cached metadata of a node from a fresh stat of its
-    /// path.
-    ///
-    /// [`Self::cache_node`] never replaces a cached node, so a mutating
-    /// operation that does not update the cache leaves scans reading the
-    /// pre-write metadata (e.g. a copied file reported as 0 bytes).
-    fn refresh_cached_metadata(&self, id: u64, meta: &fs::Metadata) {
-        let metadata = Self::os_metadata(meta);
+    /// Refresh cached metadata from capability-based OS metadata.
+    fn refresh_cached_metadata_cap(
+        &self,
+        id: u64,
+        meta: &cap_std::fs::Metadata,
+    ) {
+        let metadata = Self::cap_os_metadata(meta);
         self.cache.modify(id, |node| node.set_metadata(metadata));
     }
 
@@ -261,31 +447,6 @@ impl LocalFs {
         } else {
             Node::file(name, path, metadata).with_parent(parent_id)
         }
-    }
-
-    /// Build a [`Node`] from OS metadata.
-    fn build_node(
-        path: &Path,
-        meta: &fs::Metadata,
-        parent_id: Option<u64>,
-    ) -> Node {
-        let name = path.file_name().map(OsString::from).unwrap_or_default();
-        let metadata = Self::os_metadata(meta);
-        let symlink_target = if meta.file_type().is_symlink() {
-            Some(fs::read_link(path).unwrap_or_else(|_| {
-                // If we can't read the link target, store an empty path.
-                PathBuf::new()
-            }))
-        } else {
-            None
-        };
-        Self::build_node_from_parts(
-            name,
-            path.to_path_buf(),
-            metadata,
-            symlink_target,
-            parent_id,
-        )
     }
 
     /// Build a [`Node`] from metadata obtained relative to a pinned
@@ -709,112 +870,88 @@ impl LocalFs {
         Ok(lex_normalize(&abs))
     }
 
-    /// Create a temp file in the target's directory for an atomic write,
-    /// and return it together with an async handle for its content.
+    /// Create a temp file in the pinned parent directory for an atomic
+    /// write and return it together with an async handle for its content.
     ///
-    /// The temp file is guaranteed to be on the same filesystem as the
-    /// target, so the later `rename` is atomic.
-    async fn create_temp_file(
-        target: &Path,
-    ) -> Result<(TempTarget, tokio::fs::File)> {
-        let (temp, file) =
-            TempTarget::create(target, FilePermissions::Preserve).map_err(
-                |e| wrap(e, FsOperation::Write, target.to_path_buf()),
-            )?;
-        Ok((temp, tokio::fs::File::from_std(file.into_file())))
+    /// The temp file is created relative to the pinned directory, so a
+    /// swapped ancestor path cannot redirect it.
+    fn create_temp_file(
+        parent: &Arc<Dir>,
+        target_name: &OsStr,
+        target_path: &Path,
+    ) -> Result<(PinnedTempTarget, tokio::fs::File)> {
+        let (temp, file) = PinnedTempTarget::create(
+            parent,
+            target_name,
+            target_path,
+            FilePermissions::Preserve,
+        )
+        .map_err(|e| wrap(e, FsOperation::Write, target_path.to_path_buf()))?;
+        Ok((temp, tokio::fs::File::from_std(file.into_std())))
     }
 
-    /// Refuse `path` when its final component is a symlink.
-    ///
-    /// Only a pre-check: without `O_NOFOLLOW` the open itself cannot
-    /// reject the link, so this narrows but cannot close the race window.
-    async fn reject_symlink(path: &Path, op: FsOperation) -> Result<()> {
-        let is_symlink = tokio::fs::symlink_metadata(path)
-            .await
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_symlink {
-            return Err(FsError::SymlinkNotAllowed {
-                operation: op,
-                path: path.to_path_buf(),
-            });
+    /// Atomically replace `target_name` in the pinned `parent` directory
+    /// with `data`.
+    fn write_pinned_atomic(
+        parent: &Arc<Dir>,
+        target_name: &OsStr,
+        target_path: &Path,
+        data: &[u8],
+    ) -> Result<()> {
+        let (temp, mut file) = PinnedTempTarget::create(
+            parent,
+            target_name,
+            target_path,
+            FilePermissions::Preserve,
+        )
+        .map_err(|e| wrap(e, FsOperation::Write, target_path.to_path_buf()))?;
+        let written = (|| -> io::Result<()> {
+            use std::io::Write;
+            file.write_all(data)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(e) = written {
+            temp.cleanup();
+            return Err(wrap(
+                e,
+                FsOperation::Write,
+                target_path.to_path_buf(),
+            ));
         }
-        Ok(())
+        temp.commit().map_err(|e| {
+            wrap(e, FsOperation::Write, target_path.to_path_buf())
+        })
     }
 
-    /// Map a failed destination `open` to a structured error, reporting a
-    /// symlink at the destination name as [`FsError::SymlinkNotAllowed`]
-    /// instead of a generic I/O error.
-    ///
-    /// `create_new` (`O_EXCL`) fails with `AlreadyExists` and an
-    /// `O_NOFOLLOW` open with `ELOOP` when the final component is a
-    /// symlink; the collision kind has to be re-statted to tell a planted
-    /// link from an ordinary existing entry.
-    async fn destination_open_error(
-        e: io::Error,
+    /// Open the parent directory of a path-based operation and return it
+    /// together with the final entry name.
+    fn ambient_parent_dir(
         path: &Path,
         op: FsOperation,
-    ) -> FsError {
-        let is_symlink = match e.kind() {
-            io::ErrorKind::AlreadyExists => tokio::fs::symlink_metadata(path)
-                .await
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false),
-            _ => is_eloop(&e),
+    ) -> Result<(Arc<Dir>, OsString)> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
         };
-        if is_symlink {
-            FsError::SymlinkNotAllowed {
-                operation: op,
-                path: path.to_path_buf(),
-            }
-        } else {
-            wrap(e, op, path.to_path_buf())
-        }
-    }
-
-    /// Create an empty destination file, failing when anything already
-    /// sits at the name.
-    ///
-    /// `create_new` (`O_EXCL`) never truncates or follows an existing
-    /// entry, symlink included, so a planted link cannot redirect the
-    /// creation to its target.
-    async fn create_new_dest(path: &Path, op: FsOperation) -> Result<()> {
-        if !atomic::HAS_O_NOFOLLOW {
-            Self::reject_symlink(path, op).await?;
-        }
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            opts.custom_flags(atomic::O_NOFOLLOW);
-        }
-        match opts.open(path).await {
-            Ok(_) => Ok(()),
-            Err(e) => Err(Self::destination_open_error(e, path, op).await),
-        }
-    }
-
-    /// Open `path` for appending without following a symlink that may sit
-    /// at that name.
-    ///
-    /// `O_NOFOLLOW` makes the kernel refuse the open when the final
-    /// component is a link; on platforms without the flag a
-    /// `symlink_metadata` pre-check rejects the planted-link case.
-    async fn open_append_dest(path: &Path) -> Result<tokio::fs::File> {
-        const OP: FsOperation = FsOperation::Write;
-        if !atomic::HAS_O_NOFOLLOW {
-            Self::reject_symlink(path, OP).await?;
-        }
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.append(true).create(true);
-        #[cfg(unix)]
-        {
-            opts.custom_flags(atomic::O_NOFOLLOW);
-        }
-        match opts.open(path).await {
-            Ok(file) => Ok(file),
-            Err(e) => Err(Self::destination_open_error(e, path, OP).await),
-        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| {
+                wrap(
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path has no file name",
+                    ),
+                    op,
+                    path.to_path_buf(),
+                )
+            })?
+            .to_os_string();
+        let dir = Dir::open_ambient_dir(parent, ambient_authority())
+            .map_err(|e| wrap(e, op, path.to_path_buf()))?;
+        Ok((Arc::new(dir), name))
     }
 
     /// Build metadata from a `fs_err::DirEntry`.
@@ -1027,6 +1164,7 @@ impl LocalFs {
         Ok(s)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn open(
         &self,
         path: &Path,
@@ -1045,12 +1183,31 @@ impl LocalFs {
             }
             OpenMode::Write => {
                 // Write to a temp file so that the final rename is atomic.
-                let (temp, file) = Self::create_temp_file(path).await?;
+                let (parent, name) =
+                    Self::ambient_parent_dir(path, FsOperation::Write)?;
+                let (temp, file) =
+                    Self::create_temp_file(&parent, &name, path)?;
                 (file, Some(temp))
             }
             OpenMode::Append => {
-                let file = Self::open_append_dest(path).await?;
-                (file, None)
+                let (parent, name) =
+                    Self::ambient_parent_dir(path, FsOperation::Write)?;
+                let mut opts = CapOpenOptions::new();
+                opts.append(true).create(true).follow(FollowSymlinks::No);
+                match parent.open_with(&name, &opts) {
+                    Ok(file) => {
+                        (tokio::fs::File::from_std(file.into_std()), None)
+                    }
+                    Err(e) => {
+                        return Err(Self::pinned_destination_error(
+                            &parent,
+                            &name,
+                            e,
+                            path,
+                            FsOperation::Write,
+                        ));
+                    }
+                }
             }
         };
 
@@ -1208,42 +1365,38 @@ impl LocalFs {
         )))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
-        // Write to an exclusive, unguessable temp file first, then
-        // atomically rename it over the target.
-        atomic::write_atomic(path, &data, FilePermissions::Preserve)
-            .map_err(|e| wrap(e, FsOperation::Write, path.to_path_buf()))
+        let (parent, name) =
+            Self::ambient_parent_dir(path, FsOperation::Write)?;
+        Self::write_pinned_atomic(&parent, &name, path, &data)
     }
 
     #[allow(dead_code)]
     pub(crate) async fn create_dir(&self, path: &Path) -> Result<()> {
-        fs_err::tokio::create_dir_all(path).await.map_err(|e| {
-            wrap(e, crate::error::FsOperation::CreateDir, path.to_path_buf())
+        let (parent, name) =
+            Self::ambient_parent_dir(path, FsOperation::CreateDir)?;
+        parent.create_dir_all(&name).map_err(|e| {
+            wrap(e, FsOperation::CreateDir, path.to_path_buf())
         })?;
         Ok(())
     }
 
     #[allow(dead_code)]
     pub(crate) async fn remove(&self, path: &Path) -> Result<()> {
+        let (parent, name) =
+            Self::ambient_parent_dir(path, FsOperation::Remove)?;
         // Try removing as a file first, then as a directory.
-        match fs_err::tokio::remove_file(path).await {
+        match parent.remove_file_or_symlink(&name) {
             Ok(()) => Ok(()),
             Err(e) => {
                 if e.kind() == io::ErrorKind::IsADirectory {
-                    fs_err::tokio::remove_dir(path).await.map_err(|e| {
-                        wrap(
-                            e,
-                            crate::error::FsOperation::Remove,
-                            path.to_path_buf(),
-                        )
+                    parent.remove_dir(&name).map_err(|e| {
+                        wrap(e, FsOperation::Remove, path.to_path_buf())
                     })?;
                     Ok(())
                 } else {
-                    Err(wrap(
-                        e,
-                        crate::error::FsOperation::Remove,
-                        path.to_path_buf(),
-                    ))
+                    Err(wrap(e, FsOperation::Remove, path.to_path_buf()))
                 }
             }
         }
@@ -1251,16 +1404,18 @@ impl LocalFs {
 
     #[allow(dead_code)]
     pub(crate) async fn remove_all(&self, path: &Path) -> Result<()> {
-        let meta = fs_err::symlink_metadata(path).map_err(|e| {
-            wrap(e, crate::error::FsOperation::Remove, path.to_path_buf())
-        })?;
+        let (parent, name) =
+            Self::ambient_parent_dir(path, FsOperation::Remove)?;
+        let meta = parent
+            .symlink_metadata(&name)
+            .map_err(|e| wrap(e, FsOperation::Remove, path.to_path_buf()))?;
         if meta.is_dir() {
-            fs_err::tokio::remove_dir_all(path).await.map_err(|e| {
-                wrap(e, crate::error::FsOperation::Remove, path.to_path_buf())
+            parent.remove_dir_all(&name).map_err(|e| {
+                wrap(e, FsOperation::Remove, path.to_path_buf())
             })?;
         } else {
-            fs_err::tokio::remove_file(path).await.map_err(|e| {
-                wrap(e, crate::error::FsOperation::Remove, path.to_path_buf())
+            parent.remove_file_or_symlink(&name).map_err(|e| {
+                wrap(e, FsOperation::Remove, path.to_path_buf())
             })?;
         }
         Ok(())
@@ -1268,9 +1423,13 @@ impl LocalFs {
 
     #[allow(dead_code)]
     pub(crate) async fn rename(&self, src: &Path, dst: &Path) -> Result<()> {
-        fs_err::tokio::rename(src, dst).await.map_err(|e| {
-            wrap(e, crate::error::FsOperation::Rename, src.to_path_buf())
-        })?;
+        let (src_parent, src_name) =
+            Self::ambient_parent_dir(src, FsOperation::Rename)?;
+        let (dst_parent, dst_name) =
+            Self::ambient_parent_dir(dst, FsOperation::Rename)?;
+        src_parent
+            .rename(&src_name, &dst_parent, &dst_name)
+            .map_err(|e| wrap(e, FsOperation::Rename, src.to_path_buf()))?;
         Ok(())
     }
 }
@@ -1456,14 +1615,14 @@ impl NodeFileSystem for LocalFs {
         let node = self.get_node(id.as_node_id())?;
         let path = node.path();
 
-        // Delegate to the pinned open helpers, but capture metadata from
-        // cache for read and append; write still uses the legacy path-based
-        // temp target until the write path is converted to handle-relative
-        // operations.
+        // Open through the pinned parent directory and capture metadata
+        // from the cache.
         let (file, temp) = match mode {
             OpenMode::Read => (self.open_pinned_read(&node)?, None),
             OpenMode::Write => {
-                let (temp, file) = Self::create_temp_file(path).await?;
+                let (parent, name) = self.pinned_parent(&node)?;
+                let (temp, file) =
+                    Self::create_temp_file(&parent, &name, path)?;
                 (file, Some(temp))
             }
             OpenMode::Append => (self.open_pinned_append(&node)?, None),
@@ -1598,17 +1757,37 @@ impl WritableFileSystem for LocalFs {
         name: &std::ffi::OsStr,
     ) -> Result<FileId<Self::Nid>> {
         let parent_node = self.get_node(parent.as_node_id())?;
+        let parent_handle =
+            self.dir_handle_for_node(*parent.get(), &parent_node)?;
         let file_path = parent_node.path().join(name);
 
-        // Create the file on disk. `create_new` never follows a symlink
-        // planted at the destination name, and an existing entry fails
-        // with a distinct error instead of being truncated.
-        Self::create_new_dest(&file_path, FsOperation::CreateFile).await?;
+        // Create the file relative to the pinned parent. `create_new`
+        // never follows a symlink planted at the destination name, and an
+        // existing entry fails with a distinct error instead of being
+        // truncated.
+        let mut opts = CapOpenOptions::new();
+        opts.write(true).create_new(true).follow(FollowSymlinks::No);
+        if let Err(e) = parent_handle.open_with(name, &opts) {
+            return Err(Self::pinned_destination_error(
+                &parent_handle,
+                name,
+                e,
+                &file_path,
+                FsOperation::CreateFile,
+            ));
+        }
 
-        // Stat the new file and cache it.
-        let meta = fs_err::symlink_metadata(&file_path)
+        // Stat the new file relative to the parent and cache it.
+        let meta = parent_handle
+            .symlink_metadata(name)
             .map_err(|e| wrap(e, FsOperation::Resolve, file_path.clone()))?;
-        let node = Self::build_node(&file_path, &meta, Some(*parent.get()));
+        let node = Self::build_node_pinned(
+            &parent_handle,
+            name,
+            &file_path,
+            &meta,
+            Some(*parent.get()),
+        );
         let id = self.register_node(node)?;
 
         Ok(FileId::new(id))
@@ -1624,10 +1803,16 @@ impl WritableFileSystem for LocalFs {
             self.dir_handle_for_node(*parent.get(), &parent_node)?;
         let dir_path = parent_node.path().join(name);
 
-        // Create the directory on disk.
-        fs_err::tokio::create_dir(&dir_path)
-            .await
-            .map_err(|e| wrap(e, FsOperation::CreateDir, dir_path.clone()))?;
+        // Create the directory relative to the pinned parent.
+        if let Err(e) = parent_handle.create_dir(name) {
+            return Err(Self::pinned_destination_error(
+                &parent_handle,
+                name,
+                e,
+                &dir_path,
+                FsOperation::CreateDir,
+            ));
+        }
 
         // Pin and cache the new directory.
         let dir_handle =
@@ -1657,16 +1842,57 @@ impl WritableFileSystem for LocalFs {
         target: &Path,
     ) -> Result<NodeId<Self::Nid>> {
         let parent_node = self.get_node(parent.as_node_id())?;
+        let parent_handle =
+            self.dir_handle_for_node(*parent.get(), &parent_node)?;
         let link_path = parent_node.path().join(name);
 
-        // Create the symlink on disk.
-        create_symlink_at(target, &link_path, FsOperation::CreateSymlink)
-            .await?;
+        // Create the symlink relative to the pinned parent.
+        #[cfg(unix)]
+        {
+            parent_handle.symlink_contents(target, name).map_err(|e| {
+                wrap(e, FsOperation::CreateSymlink, link_path.clone())
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            let created = if target.is_absolute() {
+                if target.is_dir() {
+                    tokio::fs::symlink_dir(target, &link_path).await
+                } else {
+                    tokio::fs::symlink_file(target, &link_path).await
+                }
+            } else if target.is_dir() {
+                parent_handle.symlink_dir(target, name)
+            } else {
+                parent_handle.symlink_file(target, name)
+            };
+            created.map_err(|e| {
+                wrap(e, FsOperation::CreateSymlink, link_path.clone())
+            })?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return Err(wrap(
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "symlinks are not supported on this platform",
+                ),
+                FsOperation::CreateSymlink,
+                link_path,
+            ));
+        }
 
         // Stat and cache.
-        let meta = fs_err::symlink_metadata(&link_path)
+        let meta = parent_handle
+            .symlink_metadata(name)
             .map_err(|e| wrap(e, FsOperation::Resolve, link_path.clone()))?;
-        let node = Self::build_node(&link_path, &meta, Some(*parent.get()));
+        let node = Self::build_node_pinned(
+            &parent_handle,
+            name,
+            &link_path,
+            &meta,
+            Some(*parent.get()),
+        );
         let id = self.register_node(node)?;
 
         Ok(NodeId::new(id))
@@ -1678,14 +1904,15 @@ impl WritableFileSystem for LocalFs {
         data: Bytes,
     ) -> Result<()> {
         let node = self.get_node(id.as_node_id())?;
-        // Delegate to path-based write.
-        self.write(node.path(), data).await?;
+        let (parent, name) = self.pinned_parent(&node)?;
+        let path = node.path().to_path_buf();
+        Self::write_pinned_atomic(&parent, &name, &path, &data)?;
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time.
-        let meta = fs_err::symlink_metadata(node.path()).map_err(|e| {
-            wrap(e, FsOperation::Resolve, node.path().to_path_buf())
-        })?;
-        self.refresh_cached_metadata(*id.get(), &meta);
+        let meta = parent
+            .symlink_metadata(&name)
+            .map_err(|e| wrap(e, FsOperation::Resolve, path))?;
+        self.refresh_cached_metadata_cap(*id.get(), &meta);
         Ok(())
     }
 
@@ -1695,28 +1922,29 @@ impl WritableFileSystem for LocalFs {
         mut chunks: Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>,
     ) -> Result<()> {
         let node = self.get_node(id.as_node_id())?;
-        let path = node.path();
+        let path = node.path().to_path_buf();
+        let (parent, name) = self.pinned_parent(&node)?;
 
         // Stream into the same temp-file target `write_node` uses and
         // publish it with an atomic rename once the stream ended, so a
         // reader never observes a partially written file and a failed
         // stream leaves the target untouched.
-        let (temp, mut file) = Self::create_temp_file(path).await?;
+        let (temp, mut file) = Self::create_temp_file(&parent, &name, &path)?;
         let written = async {
             while let Some(chunk) = chunks.next().await {
                 let chunk = chunk?;
-                file.write_all(&chunk).await.map_err(|e| {
-                    wrap(e, FsOperation::Write, path.to_path_buf())
-                })?;
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| wrap(e, FsOperation::Write, path.clone()))?;
             }
-            file.flush().await.map_err(|e| {
-                wrap(e, FsOperation::Flush, path.to_path_buf())
-            })?;
+            file.flush()
+                .await
+                .map_err(|e| wrap(e, FsOperation::Flush, path.clone()))?;
             // The content must be on stable storage before the rename
-            // publishes it as the target (mirrors `write_atomic`).
-            file.sync_all().await.map_err(|e| {
-                wrap(e, FsOperation::Write, path.to_path_buf())
-            })?;
+            // publishes it as the target (mirrors `write_pinned_atomic`).
+            file.sync_all()
+                .await
+                .map_err(|e| wrap(e, FsOperation::Write, path.clone()))?;
             Ok::<_, FsError>(())
         }
         .await;
@@ -1728,19 +1956,20 @@ impl WritableFileSystem for LocalFs {
             return Err(e);
         }
         temp.commit()
-            .map_err(|e| wrap(e, FsOperation::Write, path.to_path_buf()))?;
+            .map_err(|e| wrap(e, FsOperation::Write, path.clone()))?;
 
         // Re-stat and refresh the cached node so subsequent scans observe
         // the written size and modification time.
-        let meta = fs_err::symlink_metadata(path)
-            .map_err(|e| wrap(e, FsOperation::Resolve, path.to_path_buf()))?;
-        self.refresh_cached_metadata(*id.get(), &meta);
+        let meta = parent
+            .symlink_metadata(&name)
+            .map_err(|e| wrap(e, FsOperation::Resolve, path))?;
+        self.refresh_cached_metadata_cap(*id.get(), &meta);
         Ok(())
     }
 
     async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
         let node = self.get_node(id.as_node_id())?;
-        let mut file = self.open(node.path(), OpenMode::Read).await?;
+        let mut file = self.open_pinned_read(&node)?;
         file.flush().await.map_err(|e| {
             wrap(e, FsOperation::Flush, node.path().to_path_buf())
         })
@@ -1749,19 +1978,20 @@ impl WritableFileSystem for LocalFs {
     async fn remove_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
         let node = self.get_node(id)?;
         let path = node.path().to_path_buf();
+        let (parent, name) = self.pinned_parent(&node)?;
 
         // Tombstone the node.
         self.cache.tombstone(*id.get());
         self.remove_dir_handle(*id.get());
 
-        // Remove from filesystem.
+        // Remove from filesystem relative to the pinned parent.
         if node.kind().is_directory() {
-            fs_err::tokio::remove_dir(&path)
-                .await
+            parent
+                .remove_dir(&name)
                 .map_err(|e| wrap(e, FsOperation::Remove, path.clone()))?;
         } else {
-            fs_err::tokio::remove_file(&path)
-                .await
+            parent
+                .remove_file_or_symlink(&name)
                 .map_err(|e| wrap(e, FsOperation::Remove, path.clone()))?;
         }
         self.cache.remove_path(&path);
@@ -1771,19 +2001,20 @@ impl WritableFileSystem for LocalFs {
     async fn remove_all_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
         let node = self.get_node(id)?;
         let path = node.path().to_path_buf();
+        let (parent, name) = self.pinned_parent(&node)?;
 
         // Tombstone the node.
         self.cache.tombstone(*id.get());
         self.remove_dir_handle(*id.get());
 
-        // Remove recursively from filesystem.
+        // Remove recursively from filesystem relative to the pinned parent.
         if node.kind().is_directory() {
-            fs_err::tokio::remove_dir_all(&path)
-                .await
+            parent
+                .remove_dir_all(&name)
                 .map_err(|e| wrap(e, FsOperation::Remove, path.clone()))?;
         } else {
-            fs_err::tokio::remove_file(&path)
-                .await
+            parent
+                .remove_file_or_symlink(&name)
                 .map_err(|e| wrap(e, FsOperation::Remove, path.clone()))?;
         }
 
@@ -1805,12 +2036,13 @@ impl WritableFileSystem for LocalFs {
     ) -> Result<()> {
         let node = self.get_node(id)?;
         let old_path = node.path().to_path_buf();
-        let parent = old_path.parent().unwrap_or(Path::new("/"));
-        let new_path = parent.join(new_name);
+        let new_path =
+            old_path.parent().unwrap_or(Path::new("/")).join(new_name);
+        let (parent, old_name) = self.pinned_parent(&node)?;
 
-        // Rename on filesystem.
-        fs_err::tokio::rename(&old_path, &new_path)
-            .await
+        // Rename relative to the pinned parent.
+        parent
+            .rename(&old_name, &parent, new_name)
             .map_err(|e| wrap(e, FsOperation::Rename, old_path.clone()))?;
 
         // Update cache: remove old entries, insert new node.
@@ -1859,11 +2091,15 @@ impl WritableFileSystem for LocalFs {
         let src_node = self.get_node(src)?;
         let dst_node = self.get_node(dst.as_node_id())?;
         let src_path = src_node.path().to_path_buf();
-        let dst_path = dst_node.path().join(src_node.name());
+        let dst_name = src_node.name().clone();
+        let dst_path = dst_node.path().join(&dst_name);
+        let (src_parent, src_name) = self.pinned_parent(&src_node)?;
+        let dst_handle = self.dir_handle_for_node(*dst.get(), &dst_node)?;
 
-        // Try atomic rename first; fall back to copy+delete for
-        // cross-filesystem moves.
-        let moved = match fs_err::tokio::rename(&src_path, &dst_path).await {
+        // Try atomic rename first relative to the pinned parent handles;
+        // fall back to copy+delete for cross-filesystem moves.
+        let moved = match src_parent.rename(&src_name, &dst_handle, &dst_name)
+        {
             Ok(()) => true,
             Err(rename_err) => {
                 // Cross-filesystem fallback. `symlink_metadata` does not
@@ -2147,29 +2383,6 @@ fn preserve_timestamps(dst: &Path, meta: &fs::Metadata) {
     let _ = set;
 }
 
-/// Whether an `open` failed with `ELOOP`, which `O_NOFOLLOW` reports in
-/// place of following a symlink at the final path component.
-///
-/// `io::ErrorKind::FilesystemLoop` is not stable, so the raw code is
-/// matched: 40 on Linux and Android (`asm-generic/errno.h`), 62 on the
-/// BSDs and Apple platforms (`errno.h`).
-fn is_eloop(e: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        let eloop = if cfg!(any(target_os = "linux", target_os = "android")) {
-            40
-        } else {
-            62
-        };
-        e.raw_os_error() == Some(eloop)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = e;
-        false
-    }
-}
-
 /// Create a symlink at `link` pointing at `target`, verbatim.
 ///
 /// On Windows the link flavor is picked from what the target currently is;
@@ -2209,6 +2422,7 @@ mod tests {
     use std::{env, ffi::OsStr, process};
 
     use super::*;
+    use crate::atomic::TempTarget;
 
     fn temp_dir() -> PathBuf {
         env::temp_dir().join(format!("cocomo_test_{}", process::id()))
