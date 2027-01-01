@@ -248,7 +248,15 @@ impl SshHandler for HostKeyHandler {
 // Lenient known_hosts verification
 // ---------------------------------------------------------------------------
 
-/// Verify `pub_key` against the user's `~/.ssh/known_hosts` file.
+/// Resolve the home directory holding the SSH trust-anchor files.
+///
+/// Kept separate from default identity discovery so trust-anchor resolution
+/// can be hardened independently of the identity-file fallback.
+fn trust_anchor_home() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+/// Verify `pub_key` against the user's known hosts files.
 ///
 /// Drop-in replacement for `russh::keys::check_known_hosts` (up to 0.65.1)
 /// which tolerates entries whose key blob cannot be parsed: a line with an
@@ -260,10 +268,22 @@ async fn check_known_hosts(
     port: u16,
     pub_key: &PublicKey,
 ) -> std::result::Result<bool, SshHandlerError> {
-    match dirs::home_dir().map(|home| home.join(".ssh").join("known_hosts")) {
-        Some(path) => check_known_hosts_path(host, port, pub_key, &path).await,
-        None => Ok(false),
-    }
+    let Some(ssh_dir) = trust_anchor_home().map(|home| home.join(".ssh"))
+    else {
+        return Ok(false);
+    };
+    check_known_hosts_dir(host, port, pub_key, &ssh_dir).await
+}
+
+/// Verify `pub_key` against the known hosts files in `ssh_dir`.
+async fn check_known_hosts_dir(
+    host: &str,
+    port: u16,
+    pub_key: &PublicKey,
+    ssh_dir: &Path,
+) -> std::result::Result<bool, SshHandlerError> {
+    check_known_hosts_path(host, port, pub_key, &ssh_dir.join("known_hosts"))
+        .await
 }
 
 /// Load the known hosts file at `path` off the async workers and verify
@@ -1795,7 +1815,12 @@ impl Clone for SftpFs {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    use std::{
+        process::{Command, Stdio},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
 
@@ -2743,5 +2768,318 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// Outcome of verifying a presented key against a known hosts fixture.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FixtureOutcome {
+        Accept,
+        Unknown,
+        Revoked,
+        Changed,
+    }
+
+    impl FixtureOutcome {
+        fn from_result(
+            result: std::result::Result<bool, SshHandlerError>,
+        ) -> Self {
+            match result {
+                Ok(true) => Self::Accept,
+                Ok(false) => Self::Unknown,
+                Err(err) => {
+                    let message = err.to_string();
+                    if message.contains("revoked") {
+                        Self::Revoked
+                    } else if message.contains("key changed") {
+                        Self::Changed
+                    } else {
+                        panic!("unexpected known_hosts error: {message}")
+                    }
+                }
+            }
+        }
+
+        fn parse(field: &str) -> Self {
+            match field {
+                "accept" => Self::Accept,
+                "unknown" => Self::Unknown,
+                "revoked" => Self::Revoked,
+                "changed" => Self::Changed,
+                other => panic!("unknown fixture outcome `{other}`"),
+            }
+        }
+
+        /// Whether `ssh-keygen -F` reports the host as found.
+        fn ssh_keygen_found(self) -> bool {
+            !matches!(self, Self::Unknown)
+        }
+    }
+
+    struct FixtureCase {
+        fixture: String,
+        host: String,
+        port: u16,
+        expected: FixtureOutcome,
+    }
+
+    fn fixture_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("known_hosts")
+    }
+
+    fn load_fixture_cases() -> Vec<FixtureCase> {
+        let manifest =
+            fs_err::read_to_string(fixture_dir().join("cases.tsv")).unwrap();
+        manifest
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                assert_eq!(fields.len(), 4, "malformed fixture case: {line}");
+                FixtureCase {
+                    fixture: fields[0].into(),
+                    host: fields[1].into(),
+                    port: fields[2].parse().unwrap(),
+                    expected: FixtureOutcome::parse(fields[3]),
+                }
+            })
+            .collect()
+    }
+
+    fn ssh_keygen_available() -> bool {
+        Command::new("ssh-keygen")
+            .arg("-?")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+    }
+
+    #[test]
+    fn known_hosts_malformed_hashed_entry_with_wildcard_never_matches() {
+        let dir = write_known_hosts(&format!(
+            "|1|bad|hash* ssh-ed25519 {ED25519_KEY}\n"
+        ));
+        let path = dir.path().join("known_hosts");
+        for host in ["example.com", "anything.example.org", "|1|bad|hashX"] {
+            assert!(
+                !check_known_hosts_file(host, 22, &key(ED25519_KEY), &path)
+                    .unwrap(),
+                "malformed hashed entry matched host `{host}`"
+            );
+        }
+    }
+
+    #[test]
+    fn known_hosts_fixtures_match_recorded_expectations() {
+        let presented = key(ED25519_KEY);
+        let dir = fixture_dir();
+        let mut mismatches = Vec::new();
+        for case in load_fixture_cases() {
+            let path = dir.join(&case.fixture);
+            let contents = fs_err::read_to_string(&path).unwrap();
+            let outcome =
+                FixtureOutcome::from_result(check_known_hosts_contents(
+                    &case.host, case.port, &presented, &path, &contents,
+                ));
+            if outcome != case.expected {
+                mismatches.push(format!(
+                    "{} host {}:{}: expected {:?}, got {:?}",
+                    case.fixture, case.host, case.port, case.expected, outcome
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "known_hosts fixture mismatches:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn known_hosts_fixtures_match_live_ssh_keygen() {
+        if !ssh_keygen_available() {
+            return;
+        }
+        let dir = fixture_dir();
+        for case in load_fixture_cases() {
+            let lookup = if case.port == 22 {
+                case.host.clone()
+            } else {
+                format!("[{}]:{}", case.host, case.port)
+            };
+            let output = Command::new("ssh-keygen")
+                .arg("-F")
+                .arg(&lookup)
+                .arg("-f")
+                .arg(dir.join(&case.fixture))
+                .output()
+                .unwrap();
+            let code = output.status.code();
+            assert!(
+                matches!(code, Some(0) | Some(1)),
+                "ssh-keygen failed for {} host {lookup}: {}{}",
+                case.fixture,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert_eq!(
+                code == Some(0),
+                case.expected.ssh_keygen_found(),
+                "ssh-keygen -F {lookup} -f {}",
+                case.fixture
+            );
+            if case.expected == FixtureOutcome::Revoked {
+                assert!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .contains("REVOKED"),
+                    "ssh-keygen did not report REVOKED for {} host {lookup}",
+                    case.fixture,
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn passwd_home_for_current_uid() -> Option<PathBuf> {
+        let uid = fs_err::metadata(".").ok()?.uid().to_string();
+        let passwd = fs_err::read_to_string("/etc/passwd").ok()?;
+        passwd.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.len() >= 7 && fields[2] == uid)
+                .then(|| PathBuf::from(fields[5]))
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_anchor_home_ignores_home_env() {
+        let Some(expected) = passwd_home_for_current_uid() else {
+            // Without a passwd entry (e.g. macOS directory services), the
+            // passwd lookup cannot be cross-checked here.
+            return;
+        };
+        let fake_home = tempfile::tempdir().unwrap();
+        temp_env::with_var("HOME", Some(fake_home.path()), || {
+            assert_eq!(trust_anchor_home(), Some(expected));
+        });
+    }
+
+    fn write_known_hosts_pair(
+        known_hosts: Option<&str>,
+        known_hosts2: Option<&str>,
+    ) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = known_hosts {
+            fs_err::write(dir.path().join("known_hosts"), contents).unwrap();
+        }
+        if let Some(contents) = known_hosts2 {
+            fs_err::write(dir.path().join("known_hosts2"), contents).unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn known_hosts_dir_merges_known_hosts_and_known_hosts2() {
+        let presented = key(ED25519_KEY);
+        let accept = format!("example.com ssh-ed25519 {ED25519_KEY}\n");
+
+        // An accepting entry only in known_hosts2 is still found.
+        let dir = write_known_hosts_pair(None, Some(accept.as_str()));
+        assert!(
+            check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap()
+        );
+
+        // An accepting entry in either file accepts.
+        let dir = write_known_hosts_pair(
+            Some(accept.as_str()),
+            Some(accept.as_str()),
+        );
+        assert!(
+            check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap()
+        );
+
+        // Missing files are treated as unknown hosts.
+        let dir = write_known_hosts_pair(None, None);
+        assert!(
+            !check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn known_hosts_dir_revocation_in_either_file_wins() {
+        let presented = key(ED25519_KEY);
+        let accept = format!("example.com ssh-ed25519 {ED25519_KEY}\n");
+        let revoked =
+            format!("@revoked example.com ssh-ed25519 {ED25519_KEY}\n");
+
+        // Revoked in known_hosts2 overrides an accepting entry in known_hosts.
+        let dir = write_known_hosts_pair(
+            Some(accept.as_str()),
+            Some(revoked.as_str()),
+        );
+        let err =
+            check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("revoked"));
+
+        // Revoked in known_hosts overrides an accepting entry in known_hosts2.
+        let dir = write_known_hosts_pair(
+            Some(revoked.as_str()),
+            Some(accept.as_str()),
+        );
+        let err =
+            check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("revoked"));
+    }
+
+    #[tokio::test]
+    async fn known_hosts_dir_global_precedence() {
+        let presented = key(ED25519_KEY);
+        let accept = format!("example.com ssh-ed25519 {ED25519_KEY}\n");
+        let changed = format!("example.com ssh-ed25519 {ED25519_KEY_2}\n");
+
+        // An accepting entry beats a changed-key entry in the other file.
+        let dir = write_known_hosts_pair(
+            Some(changed.as_str()),
+            Some(accept.as_str()),
+        );
+        assert!(
+            check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap()
+        );
+        let dir = write_known_hosts_pair(
+            Some(accept.as_str()),
+            Some(changed.as_str()),
+        );
+        assert!(
+            check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap()
+        );
+
+        // A changed key in known_hosts2 is reported when no file accepts.
+        let dir = write_known_hosts_pair(
+            Some("# no entry for this host\n"),
+            Some(changed.as_str()),
+        );
+        let err =
+            check_known_hosts_dir("example.com", 22, &presented, dir.path())
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("key changed"));
     }
 }
