@@ -17,7 +17,9 @@
 //!
 //! Secrets (passwords, access keys, etc.) are encrypted at rest using
 //! ChaCha20-Poly1305. A per-profile key is derived from a master key using
-//! HMAC-SHA256, so compromising one profile does not expose others.
+//! HKDF-SHA256 (salt `cocomo-profile-v1`, info = profile ID), so compromising
+//! one profile does not expose others. Legacy v1 ciphertexts encrypted with
+//! the former HMAC-SHA256 derivation remain readable but are never written.
 //!
 //! Plaintext and ciphertext secrets are distinct types ([`PlainSecrets`] and
 //! [`EncryptedSecrets`]) and so are the profiles carrying them
@@ -50,6 +52,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use getrandom::{SysRng, rand_core::TryRng};
+use hkdf::Hkdf;
 use hmac::{Mac, SimpleHmac};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de::Error as _,
@@ -185,6 +188,12 @@ const NONCE_LEN: usize = 12;
 /// Length of the authentication tag ChaCha20-Poly1305 appends.
 const TAG_LEN: usize = 16;
 
+/// Prefix marking ciphertext produced with the v2 HKDF key derivation.
+const V2_PREFIX: &str = "v2:";
+
+/// Salt used for the HKDF-SHA256 profile key derivation.
+const KEY_DERIVATION_SALT: &[u8] = b"cocomo-profile-v1";
+
 /// The state of the secrets a [`Profile`] carries.
 ///
 /// Sealed: [`PlainSecrets`] and [`EncryptedSecrets`] are the only states, so
@@ -268,8 +277,9 @@ impl fmt::Debug for PlainSecrets {
 
 /// Secrets that are ciphertext, proven so by construction.
 ///
-/// Every value in here is the base64 of a nonce followed by a
-/// ChaCha20-Poly1305 ciphertext. The only ways in are
+/// Every value in here is either a v2 envelope (`v2:` followed by the base64
+/// of a nonce and a ChaCha20-Poly1305 ciphertext) or a legacy v1 value
+/// (bare base64 using the former HMAC key derivation). The only ways in are
 /// `PlainSecrets::encrypt`, an empty map, or deserialization, which rejects
 /// values that cannot be ciphertext, so serializing this map again can never
 /// emit a plaintext value.
@@ -300,7 +310,8 @@ impl EncryptedSecrets {
     /// an authentication tag, or not base64 at all, is certainly not
     /// ciphertext produced by this crate.
     fn is_ciphertext(value: &str) -> bool {
-        B64.decode(value)
+        let encoded = value.strip_prefix(V2_PREFIX).unwrap_or(value);
+        B64.decode(encoded)
             .is_ok_and(|packed| packed.len() >= NONCE_LEN + TAG_LEN)
     }
 
@@ -323,7 +334,8 @@ impl EncryptedSecrets {
     pub(crate) fn decrypt(
         &self,
         profile_id: &str,
-        cipher: &ChaCha20Poly1305,
+        cipher_v2: &ChaCha20Poly1305,
+        cipher_v1: &ChaCha20Poly1305,
     ) -> ProfileResult<PlainSecrets> {
         if self.is_empty() {
             return Ok(PlainSecrets::new());
@@ -331,11 +343,16 @@ impl EncryptedSecrets {
 
         let mut decrypted = BTreeMap::new();
         for (k, v) in self.0.iter() {
-            let packed =
-                B64.decode(v).map_err(|e| ProfileError::DecryptionFailed {
+            let (encoded, cipher) = match v.strip_prefix(V2_PREFIX) {
+                Some(encoded) => (encoded, cipher_v2),
+                None => (v.as_str(), cipher_v1),
+            };
+            let packed = B64.decode(encoded).map_err(|e| {
+                ProfileError::DecryptionFailed {
                     profile_id: profile_id.to_string(),
                     reason: format!("base64 decode failed: {e}"),
-                })?;
+                }
+            })?;
 
             if packed.len() < NONCE_LEN {
                 return Err(ProfileError::DecryptionFailed {
@@ -359,10 +376,13 @@ impl EncryptedSecrets {
                 }
             })?;
 
-            decrypted.insert(
-                k.clone(),
-                String::from_utf8_lossy(&plaintext).to_string(),
-            );
+            let value = String::from_utf8(plaintext).map_err(|_| {
+                ProfileError::DecryptionFailed {
+                    profile_id: profile_id.to_string(),
+                    reason: "decrypted secret is not valid UTF-8".into(),
+                }
+            })?;
+            decrypted.insert(k.clone(), value);
         }
 
         Ok(PlainSecrets::from_map(decrypted))
@@ -442,11 +462,14 @@ impl PlainSecrets {
                 }
             })?;
 
-            // Pack nonce + ciphertext into base64.
+            // Pack nonce + ciphertext into the v2 base64 envelope.
             let mut packed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
             packed.extend_from_slice(&nonce);
             packed.extend_from_slice(&ciphertext);
-            encrypted.insert(k.clone(), B64.encode(&packed));
+            encrypted.insert(
+                k.clone(),
+                format!("{V2_PREFIX}{}", B64.encode(&packed)),
+            );
         }
 
         Ok(EncryptedSecrets::from_map(encrypted))
@@ -774,13 +797,28 @@ impl ProfileStore {
 
     // ── Encryption helpers ──
 
-    /// Derive a per-profile encryption key from the master key.
+    /// Derive a per-profile encryption key using HKDF-SHA256.
     fn derive_key(&self, profile_id: &str) -> Key {
+        let hkdf = Hkdf::<Sha256>::new(
+            Some(KEY_DERIVATION_SALT),
+            &self.master_key,
+        );
+        let mut key = [0u8; 32];
+        hkdf.expand(profile_id.as_bytes(), &mut key)
+            .expect("32 bytes is a valid HKDF output length");
+        key.into()
+    }
+
+    /// Derive a per-profile key with the legacy HMAC-SHA256 scheme.
+    ///
+    /// Only used to read v1 ciphertexts; new encryptions always use
+    /// [`Self::derive_key`].
+    fn legacy_derive_key(&self, profile_id: &str) -> Key {
         let mut mac: HmacSha256 = KeyInit::new_from_slice(&self.master_key)
             .expect("HMAC can accept keys of any size");
         mac.update(profile_id.as_bytes());
         let result = mac.finalize().into_bytes();
-        // Truncate to 32 bytes for ChaCha20 key.
+        // Truncate to 32 bytes for the ChaCha20 key.
         let mut key = [0u8; 32];
         key.copy_from_slice(&result[..32]);
         key.into()
@@ -789,6 +827,11 @@ impl ProfileStore {
     /// Cipher for one profile, derived from the master key.
     fn cipher(&self, profile_id: &str) -> ChaCha20Poly1305 {
         ChaCha20Poly1305::new(&self.derive_key(profile_id))
+    }
+
+    /// Cipher for decrypting legacy v1 ciphertext of one profile.
+    fn legacy_cipher(&self, profile_id: &str) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new(&self.legacy_derive_key(profile_id))
     }
 
     /// Turn a profile with plaintext secrets into one that can be stored.
@@ -807,9 +850,11 @@ impl ProfileStore {
         &self,
         profile: &StoredProfile,
     ) -> ProfileResult<PlainProfile> {
-        let secrets = profile
-            .secrets
-            .decrypt(&profile.id, &self.cipher(&profile.id))?;
+        let secrets = profile.secrets.decrypt(
+            &profile.id,
+            &self.cipher(&profile.id),
+            &self.legacy_cipher(&profile.id),
+        )?;
         Ok(profile.clone().with_secrets(secrets))
     }
 
@@ -2515,6 +2560,121 @@ mod tests {
             "plaintext leaked into the serialized profile: {content}"
         );
         assert!(content.contains("password"));
+
+        cleanup(&dir);
+    }
+
+    fn encrypt_raw(
+        cipher: &ChaCha20Poly1305,
+        aad: &str,
+        plaintext: &[u8],
+    ) -> String {
+        let nonce_bytes = [0x11u8; NONCE_LEN];
+        let nonce = Nonce::try_from(&nonce_bytes[..]).unwrap();
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .unwrap();
+        let mut packed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        packed.extend_from_slice(&nonce_bytes);
+        packed.extend_from_slice(&ciphertext);
+        B64.encode(packed)
+    }
+
+    #[test]
+    fn decrypt_rejects_non_utf8_plaintext() {
+        let (store, dir) = make_test_store();
+        let cipher = store.cipher("non-utf8");
+        let legacy = store.legacy_cipher("non-utf8");
+        let raw = encrypt_raw(&cipher, "password", &[0xFF, 0xFE]);
+        let secrets = EncryptedSecrets::from_map(BTreeMap::from([(
+            "password".to_string(),
+            format!("{V2_PREFIX}{raw}"),
+        )]));
+
+        let err = secrets
+            .decrypt("non-utf8", &cipher, &legacy)
+            .unwrap_err();
+        assert!(
+            matches!(err, ProfileError::DecryptionFailed { .. }),
+            "non-UTF-8 plaintext must fail decryption, got {err:?}"
+        );
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn derive_key_uses_hkdf_sha256() {
+        let (store, dir) = make_test_store();
+        let hkdf = Hkdf::<Sha256>::new(
+            Some(b"cocomo-profile-v1"),
+            &store.master_key,
+        );
+        let mut expected = [0u8; 32];
+        hkdf.expand(b"my-profile", &mut expected).unwrap();
+        assert_eq!(store.derive_key("my-profile"), Key::from(expected));
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn new_encryptions_use_v2_envelope() {
+        let (store, dir) = make_test_store();
+        let mut profile = Profile::new("v2-profile", ProviderType::Ftp);
+        profile.secrets.set("password".into(), "hunter2".into());
+        let stored = store.add(profile).unwrap();
+
+        let ciphertext = stored.secrets.0.get("password").unwrap();
+        assert!(
+            ciphertext.starts_with(V2_PREFIX),
+            "new ciphertext must carry the v2 prefix, got: {ciphertext}"
+        );
+        assert_eq!(
+            store
+                .get_decrypted("v2-profile")
+                .unwrap()
+                .unwrap()
+                .secrets
+                .get("password"),
+            Some("hunter2")
+        );
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn legacy_v1_ciphertext_remains_readable() {
+        let (store, dir) = make_test_store();
+        let profile = Profile::new("legacy-profile", ProviderType::Ftp);
+        let legacy = store.legacy_cipher(&profile.id);
+        let legacy_value =
+            encrypt_raw(&legacy, "password", b"old-secret");
+        assert!(!legacy_value.starts_with(V2_PREFIX));
+
+        let stored = StoredProfile {
+            id: profile.id.clone(),
+            provider_type: profile.provider_type,
+            settings: profile.settings.clone(),
+            secrets: EncryptedSecrets::from_map(BTreeMap::from([(
+                "password".to_string(),
+                legacy_value,
+            )])),
+        };
+        let collection = ProfileCollection::new(vec![stored]);
+        let content = toml::to_string_pretty(&collection).unwrap();
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::write(&store.store_path, content).unwrap();
+
+        let decrypted = store
+            .get_decrypted("legacy-profile")
+            .unwrap()
+            .expect("legacy profile should exist");
+        assert_eq!(decrypted.secrets.get("password"), Some("old-secret"));
 
         cleanup(&dir);
     }

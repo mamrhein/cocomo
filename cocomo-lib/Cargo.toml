@@ -33,6 +33,7 @@ futures = "0.3"
 getrandom = "0.4"
 globset.workspace = true
 hex = "0.4"
+hkdf = "0.13"
 hmac = "0.13"
 parking_lot = "0.13"
 regex.workspace = true
