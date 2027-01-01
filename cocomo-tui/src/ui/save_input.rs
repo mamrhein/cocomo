@@ -102,7 +102,7 @@ pub(super) fn SaveInput(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::Endpoint;
+    use cocomo_lib::LocalEndpoints;
     use ratatui_kit::{ratatui::buffer::Buffer, test_util::render_frames};
 
     use super::*;
@@ -113,9 +113,10 @@ mod tests {
 
     /// A dir session whose only content is the given open save prompt.
     fn app_with_name(name: &str) -> AppState {
+        let local = LocalEndpoints::new();
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         );
         session.ui.mode = SessionMode::SaveSession {

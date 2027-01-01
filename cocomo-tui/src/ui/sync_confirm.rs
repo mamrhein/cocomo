@@ -214,7 +214,9 @@ pub(super) fn SyncConfirmModal(
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::{Endpoint, SyncResult, TransferAction, TransferItem};
+    use cocomo_lib::{
+        LocalEndpoints, SyncResult, TransferAction, TransferItem,
+    };
     use ratatui_kit::test_util::render_frames;
 
     use super::*;
@@ -226,9 +228,10 @@ mod tests {
     /// A dir session whose active plan awaits approval, with one copy
     /// item per `count`.
     fn app_with_plan(count: usize) -> AppState {
+        let local = LocalEndpoints::new();
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         );
         let plan = SyncResult {

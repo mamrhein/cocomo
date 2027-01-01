@@ -3527,16 +3527,17 @@ mod tests {
     use std::sync::Arc;
 
     use cocomo_lib::{
-        DirComparison, DirEntry, DirEntryStatus, EntryInfo, ScanWarning,
-        TextCompareSettings, compare_texts,
+        DirComparison, DirEntry, DirEntryStatus, EntryInfo, LocalEndpoints,
+        ScanWarning, TextCompareSettings, compare_texts,
     };
 
     use super::*;
 
     fn dir_session() -> SessionView {
+        let local = LocalEndpoints::new();
         SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         )
     }
@@ -3773,6 +3774,7 @@ mod tests {
 
     #[test]
     fn content_guards_separate_dir_and_text_sessions() {
+        let local = LocalEndpoints::new();
         // The `SessionContent` variant is the sole source of truth for the
         // session type: the accessors and `set_comparison` respect it, so
         // no dir-only state exists on a text session (and vice versa).
@@ -3782,8 +3784,8 @@ mod tests {
         assert!(dir.content.is_dir());
 
         let mut text = SessionView::new_text_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             TextDiff::default(),
             Grammar::plain_text(),
             TextSource::default(),
@@ -4621,9 +4623,10 @@ mod tests {
 
     #[test]
     fn tab_title_uses_file_names() {
+        let local = LocalEndpoints::new();
         let session = SessionView::new_dir_compare(
-            Endpoint::local("/a/b"),
-            Endpoint::local("/x/y"),
+            local.endpoint("/a/b"),
+            local.endpoint("/x/y"),
             false,
         );
         assert_eq!(session.tab_title(), "b vs y");
@@ -4631,9 +4634,10 @@ mod tests {
 
     #[test]
     fn tab_title_shortens_when_names_are_equal() {
+        let local = LocalEndpoints::new();
         let session = SessionView::new_dir_compare(
-            Endpoint::local("/a/b"),
-            Endpoint::local("/x/b"),
+            local.endpoint("/a/b"),
+            local.endpoint("/x/b"),
             false,
         );
         assert_eq!(session.tab_title(), "b");
@@ -4720,14 +4724,15 @@ mod tests {
 
     #[test]
     fn find_row_matching_searches_both_sides_of_a_text_diff() {
+        let local = LocalEndpoints::new();
         let diff = compare_texts(
             "fn one()\nfn two()\n",
             "fn one()\nlet THREE = 3;\n",
             &TextCompareSettings::new(),
         );
         let session = SessionView::new_text_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             diff,
             Grammar::plain_text(),
             TextSource {
@@ -4748,11 +4753,12 @@ mod tests {
 
     #[test]
     fn set_text_diff_and_recompare_bump_the_revision() {
+        let local = LocalEndpoints::new();
         let left = "alpha\nbeta\n";
         let right = "alpha\nBETA\n";
         let mut session = SessionView::new_text_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             compare_texts(left, right, &TextCompareSettings::new()),
             Grammar::plain_text(),
             TextSource {
@@ -5216,9 +5222,10 @@ mod tests {
 
     #[test]
     fn transfer_target_detects_a_shared_root() {
+        let local = LocalEndpoints::new();
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local("/same"),
-            Endpoint::local("/same"),
+            local.endpoint("/same"),
+            local.endpoint("/same"),
             false,
         );
         session.set_comparison(Some(DirComparison {
@@ -5361,12 +5368,13 @@ mod tests {
 
     #[test]
     fn text_session_resolves_no_transfer_targets() {
+        let local = LocalEndpoints::new();
         // The folder-view transfers act on a selected entry; a text session
         // compares two whole files, so it never offers a target - not even
         // when the two sides share a file name.
         let text = SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/a.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/a.txt"),
             TextDiff::default(),
             Grammar::plain_text(),
             TextSource::default(),
@@ -5375,8 +5383,8 @@ mod tests {
         assert!(text.transfer_targets().is_empty());
 
         let mismatched = SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/b.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/b.txt"),
             TextDiff::default(),
             Grammar::plain_text(),
             TextSource::default(),
@@ -5386,11 +5394,12 @@ mod tests {
     }
 
     fn text_session() -> SessionView {
+        let local = LocalEndpoints::new();
         let left = "alpha\nbeta\ngamma\ndelta\n";
         let right = "alpha\nBETA\ngamma\n\n";
         SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/a.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/a.txt"),
             compare_texts(left, right, &TextCompareSettings::new()),
             Grammar::plain_text(),
             TextSource {

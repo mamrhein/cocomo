@@ -133,7 +133,9 @@ pub fn rows_memo_key(session: &SessionView) -> Option<(usize, u64, u8)> {
 mod tests {
     use std::path::PathBuf;
 
-    use cocomo_lib::{Endpoint, Grammar, TextCompareSettings, compare_texts};
+    use cocomo_lib::{
+        Grammar, LocalEndpoints, TextCompareSettings, compare_texts,
+    };
 
     use super::*;
     use crate::state::{ChunkFilter, ChunkStatus, TextRules, TextSource};
@@ -142,12 +144,13 @@ mod tests {
     /// were added on the right, line 7 (left) differs against line 9
     /// (right).
     fn session() -> SessionView {
+        let local = LocalEndpoints::new();
         let left = "l1\nl2\nA\nl4\nl5\nl6\nB\nl8\nl9\nl10\n";
         let right = "l1\nl2\nB\nX\nY\nl4\nl5\nl6\nA\nl8\nl9\nl10\n";
         let diff = compare_texts(left, right, &TextCompareSettings::new());
         SessionView::new_text_compare(
-            Endpoint::local(PathBuf::from("/left")),
-            Endpoint::local(PathBuf::from("/right")),
+            local.endpoint(PathBuf::from("/left")),
+            local.endpoint(PathBuf::from("/right")),
             diff,
             Grammar::plain_text(),
             TextSource {

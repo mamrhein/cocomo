@@ -18,9 +18,9 @@
 use std::sync::Arc;
 
 use cocomo_lib::{
-    CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo,
-    Grammar, SyncOperation, SyncResult, TextCompareSettings, compare_texts,
-    filter::FileTypeFilter, session::SessionConfig,
+    CopyOptions, DirComparison, DirEntry, DirEntryStatus, EntryInfo, Grammar,
+    LocalEndpoints, SyncOperation, SyncResult, TextCompareSettings,
+    compare_texts, filter::FileTypeFilter, session::SessionConfig,
 };
 use cocomo_tui::{
     keys::{Cmd, KeyScope, handle_session_key, lookup, run_menu_command},
@@ -46,9 +46,10 @@ fn press(session: &mut SessionView, code: KeyCode) -> Option<SessionAction> {
 /// Entry `path`s are relative to the comparison root, exactly as the scanner
 /// produces them, so opening an entry must join them onto the endpoint path.
 fn dir_session() -> SessionView {
+    let local = LocalEndpoints::new();
     let mut session = SessionView::new_dir_compare(
-        Endpoint::local("/base/left"),
-        Endpoint::local("/base/right"),
+        local.endpoint("/base/left"),
+        local.endpoint("/base/right"),
         false,
     );
     session.set_comparison(Some(DirComparison {
@@ -95,9 +96,10 @@ fn dir_session() -> SessionView {
 /// Dir session whose `sub` directory carries nested children, mirroring
 /// what a full-depth scan materializes in `sub_entries`.
 fn tree_session() -> SessionView {
+    let local = LocalEndpoints::new();
     let mut session = SessionView::new_dir_compare(
-        Endpoint::local("/base/left"),
-        Endpoint::local("/base/right"),
+        local.endpoint("/base/left"),
+        local.endpoint("/base/right"),
         false,
     );
     let file = |name: &str, path: &str| DirEntry {
@@ -150,12 +152,13 @@ fn tree_session() -> SessionView {
 
 /// Text session with a one-line diff, for the text-scope keybindings.
 fn text_session() -> SessionView {
+    let local = LocalEndpoints::new();
     let left = "a\nb\nc\n";
     let right = "a\nB\nc\n";
     let diff = compare_texts(left, right, &TextCompareSettings::new());
     SessionView::new_text_compare(
-        Endpoint::local("/base/left"),
-        Endpoint::local("/base/right"),
+        local.endpoint("/base/left"),
+        local.endpoint("/base/right"),
         diff,
         Grammar::plain_text(),
         TextSource {
@@ -169,28 +172,26 @@ fn text_session() -> SessionView {
 #[test]
 fn enter_on_directory_entry_requests_open_dir() {
     let mut session = dir_session();
+    let left = session.core.left.with_path("/base/left/sub");
+    let right = session.core.right.with_path("/base/right/sub");
     session.ui.table_state.select(Some(0));
     assert_eq!(
         press(&mut session, KeyCode::Enter),
-        Some(SessionAction::OpenDir {
-            left: Endpoint::local("/base/left/sub"),
-            right: Endpoint::local("/base/right/sub"),
-        })
+        Some(SessionAction::OpenDir { left, right })
     );
 }
 
 #[test]
 fn enter_on_file_entry_requests_open_file() {
     let mut session = dir_session();
+    let left = session.core.left.with_path("/base/left/file.txt");
+    // The entry is absent on the right; the handler falls back to the
+    // joined right path.
+    let right = session.core.right.with_path("/base/right/file.txt");
     session.ui.table_state.select(Some(1));
     assert_eq!(
         press(&mut session, KeyCode::Enter),
-        Some(SessionAction::OpenFile {
-            left: Endpoint::local("/base/left/file.txt"),
-            // The entry is absent on the right; the handler falls back to
-            // the joined right path.
-            right: Endpoint::local("/base/right/file.txt"),
-        })
+        Some(SessionAction::OpenFile { left, right })
     );
 }
 
@@ -554,6 +555,8 @@ fn the_new_session_prompt_state_flows_through_app_state() {
 #[test]
 fn tree_expands_navigates_and_collapses_in_place() {
     let mut session = tree_session();
+    let left = session.core.left.with_path("/base/left/sub/a.txt");
+    let right = session.core.right.with_path("/base/right/sub/a.txt");
     // Collapsed by default: only the top-level rows are visible.
     assert_eq!(session.visible_rows().len(), 2);
 
@@ -570,10 +573,7 @@ fn tree_expands_navigates_and_collapses_in_place() {
     press(&mut session, KeyCode::Char('j'));
     assert_eq!(
         press(&mut session, KeyCode::Enter),
-        Some(SessionAction::OpenFile {
-            left: Endpoint::local("/base/left/sub/a.txt"),
-            right: Endpoint::local("/base/right/sub/a.txt"),
-        })
+        Some(SessionAction::OpenFile { left, right })
     );
 
     // Backspace collapses the containing directory and selects its row

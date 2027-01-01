@@ -2984,9 +2984,9 @@ mod tests {
     };
 
     use cocomo_lib::{
-        DirComparison, DirEntry, DirEntryStatus, Endpoint, EntryInfo, Grammar,
-        SyncResult, TextCompareSettings, TransferAction, compare_texts,
-        filter::FileTypeFilter,
+        DirComparison, DirEntry, DirEntryStatus, EntryInfo, Grammar,
+        LocalEndpoints, SyncResult, TextCompareSettings, TransferAction,
+        compare_texts, filter::FileTypeFilter,
     };
     use ratatui_kit::crossterm::event::KeyEvent;
 
@@ -2999,12 +2999,13 @@ mod tests {
 
     /// Text session with 10 merged rows and diff groups at rows 2 and 6.
     fn text_session() -> SessionView {
+        let local = LocalEndpoints::new();
         let left = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
         let right = "a\nb\nC\nd\ne\nf\nG\nh\ni\nj\n";
         let diff = compare_texts(left, right, &TextCompareSettings::new());
         SessionView::new_text_compare(
-            Endpoint::local(PathBuf::from("/left")),
-            Endpoint::local(PathBuf::from("/right")),
+            local.endpoint(PathBuf::from("/left")),
+            local.endpoint(PathBuf::from("/right")),
             diff,
             Grammar::plain_text(),
             TextSource {
@@ -3017,6 +3018,7 @@ mod tests {
 
     /// Dir session with three entries.
     fn dir_session() -> SessionView {
+        let local = LocalEndpoints::new();
         let entries = (0..3)
             .map(|i| DirEntry {
                 name: format!("entry{i}"),
@@ -3029,8 +3031,8 @@ mod tests {
             })
             .collect();
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local(PathBuf::from("/left")),
-            Endpoint::local(PathBuf::from("/right")),
+            local.endpoint(PathBuf::from("/left")),
+            local.endpoint(PathBuf::from("/right")),
             false,
         );
         session.set_comparison(Some(DirComparison {
@@ -3050,6 +3052,7 @@ mod tests {
     /// Dir session with one left-only, one right-only, and one differing
     /// entry, each present on exactly the sides its status implies.
     fn dir_session_with_sides() -> SessionView {
+        let local = LocalEndpoints::new();
         let info = |name: &str| EntryInfo {
             name: name.into(),
             path: name.into(),
@@ -3066,8 +3069,8 @@ mod tests {
             name_conflict: false,
         };
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local(std::path::PathBuf::from("/left")),
-            Endpoint::local(std::path::PathBuf::from("/right")),
+            local.endpoint(std::path::PathBuf::from("/left")),
+            local.endpoint(std::path::PathBuf::from("/right")),
             false,
         );
         session.set_comparison(Some(DirComparison {
@@ -3094,6 +3097,7 @@ mod tests {
     /// Dir session with one expandable directory (`sub/` with two files)
     /// and one top-level file.
     fn dir_session_with_tree() -> SessionView {
+        let local = LocalEndpoints::new();
         let file = |name: &str, path: &str| DirEntry {
             name: name.into(),
             status: DirEntryStatus::LeftNewer,
@@ -3124,8 +3128,8 @@ mod tests {
             ..Default::default()
         }));
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local(PathBuf::from("/left")),
-            Endpoint::local(PathBuf::from("/right")),
+            local.endpoint(PathBuf::from("/left")),
+            local.endpoint(PathBuf::from("/right")),
             false,
         );
         session.set_comparison(Some(DirComparison {
@@ -3143,12 +3147,13 @@ mod tests {
 
     #[test]
     fn enter_joins_relative_entry_path_onto_root() {
+        let local = LocalEndpoints::new();
         // Regression: an entry's `path` is relative to the comparison root,
         // so opening it must join onto the endpoint path, not replace it
         // (replacing dropped the root and produced a "not found" error).
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local(PathBuf::from("/left")),
-            Endpoint::local(PathBuf::from("/right")),
+            local.endpoint(PathBuf::from("/left")),
+            local.endpoint(PathBuf::from("/right")),
             false,
         );
         session.set_comparison(Some(DirComparison {
@@ -3449,12 +3454,13 @@ mod tests {
     /// Text session whose diff carries one row of every chunk group:
     /// identical, changed, left-only and right-only.
     fn text_session_with_every_chunk() -> SessionView {
+        let local = LocalEndpoints::new();
         let left = "a\nb\nc\nd\ne\n";
         let right = "a\nB\nX\nd\ne\n";
         let diff = compare_texts(left, right, &TextCompareSettings::new());
         SessionView::new_text_compare(
-            Endpoint::local(PathBuf::from("/left")),
-            Endpoint::local(PathBuf::from("/right")),
+            local.endpoint(PathBuf::from("/left")),
+            local.endpoint(PathBuf::from("/right")),
             diff,
             Grammar::plain_text(),
             TextSource {
@@ -5218,11 +5224,12 @@ mod tests {
 
     #[test]
     fn swap_sides_is_a_noop_while_the_comparison_is_loading() {
+        let local = LocalEndpoints::new();
         // A session without a loaded comparison must not swap: the
         // in-flight result would arrive built for the old orientation.
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local(PathBuf::from("/left")),
-            Endpoint::local(PathBuf::from("/right")),
+            local.endpoint(PathBuf::from("/left")),
+            local.endpoint(PathBuf::from("/right")),
             false,
         );
         assert_eq!(

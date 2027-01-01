@@ -861,8 +861,8 @@ mod error_dialog_size_tests {
 #[cfg(test)]
 mod render_tests {
     use cocomo_lib::{
-        CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint,
-        EntryInfo, Grammar, ScanWarning, SyncResult, TransferAction,
+        CopyOptions, DirComparison, DirEntry, DirEntryStatus, EntryInfo,
+        Grammar, LocalEndpoints, ScanWarning, SyncResult, TransferAction,
         TransferItem, compare_texts, filter::FileTypeFilter,
     };
     use ratatui_kit::{ratatui::buffer::Buffer, test_util::render_frames};
@@ -914,10 +914,11 @@ mod render_tests {
     }
 
     fn dir_session_state() -> AppState {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         ));
         app
@@ -1021,16 +1022,20 @@ mod render_tests {
     #[test]
     fn scan_warnings_lead_the_status_bar_without_a_modal() {
         let mut app = dir_session_state();
-        app.active_mut().unwrap().dir_mut().unwrap().add_warnings(vec![
-            ScanWarning {
-                provider: "zip `a.zip`".to_string(),
-                entry: "../evil.txt".to_string(),
-            },
-            ScanWarning {
-                provider: "zip `a.zip`".to_string(),
-                entry: "/etc/passwd".to_string(),
-            },
-        ]);
+        app.active_mut()
+            .unwrap()
+            .dir_mut()
+            .unwrap()
+            .add_warnings(vec![
+                ScanWarning {
+                    provider: "zip `a.zip`".to_string(),
+                    entry: "../evil.txt".to_string(),
+                },
+                ScanWarning {
+                    provider: "zip `a.zip`".to_string(),
+                    entry: "/etc/passwd".to_string(),
+                },
+            ]);
         let text = render(app);
         assert!(
             text.contains(
@@ -1167,6 +1172,7 @@ mod render_tests {
     /// Dir session whose single entry exists on both sides, so the transfer
     /// dialog has a target and every option key applies to it.
     fn sides_state(op: TransferOp) -> AppState {
+        let local = LocalEndpoints::new();
         let info = |name: &str| EntryInfo {
             name: name.into(),
             path: name.into(),
@@ -1174,8 +1180,8 @@ mod render_tests {
             ..Default::default()
         };
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         );
         session.set_comparison(Some(DirComparison {
@@ -1210,6 +1216,7 @@ mod render_tests {
     /// showing. Also returns the flyout's screen rect, computed exactly
     /// like the App shell computes it for the directory view bar.
     fn orphan_file_menu_state(parent: &str) -> (AppState, Rect) {
+        let local = LocalEndpoints::new();
         let info = |name: &str| EntryInfo {
             name: name.into(),
             path: name.into(),
@@ -1217,8 +1224,8 @@ mod render_tests {
             ..Default::default()
         };
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         );
         session.set_comparison(Some(DirComparison {
@@ -1757,6 +1764,7 @@ mod render_tests {
     /// Text session over a diff with one changed and one inserted line,
     /// surrounded by identical context lines.
     fn text_session_state() -> AppState {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         let left = "alpha\nbeta\ngamma\ndelta".to_string();
         let right = "alpha\nBETA\ngamma\ndelta\nepsilon".to_string();
@@ -1767,8 +1775,8 @@ mod render_tests {
             &rules.compare_settings(&Grammar::plain_text()),
         );
         app.add_session(SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/b.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/b.txt"),
             diff,
             Grammar::plain_text(),
             TextSource { left, right, rules },

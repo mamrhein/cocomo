@@ -117,28 +117,30 @@ pub fn session_to_config(session: &SessionView) -> SessionConfig {
 mod tests {
     use chrono::{DateTime, Utc};
     use cocomo_lib::{
-        Endpoint, Grammar, compare_texts, filter::FileTypeFilter,
+        Grammar, LocalEndpoints, compare_texts, filter::FileTypeFilter,
     };
 
     use super::*;
     use crate::state::{TextRules, TextSource};
 
     fn dir_session() -> SessionView {
+        let local = LocalEndpoints::new();
         SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             true,
         )
     }
 
     fn text_session(rules: TextRules) -> SessionView {
+        let local = LocalEndpoints::new();
         let left = "a\n\n  b\n";
         let right = "a\nb\n";
         let settings = rules.compare_settings(&Grammar::plain_text());
         let diff = compare_texts(left, right, &settings);
         SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/a.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/a.txt"),
             diff,
             Grammar::plain_text(),
             TextSource {

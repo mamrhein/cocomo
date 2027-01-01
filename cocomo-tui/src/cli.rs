@@ -25,7 +25,7 @@
 
 use clap::Parser;
 use cocomo_lib::{
-    Endpoint, NodeFileSystem, Prompter, Url, resolve_provider,
+    Endpoint, LocalEndpoints, NodeFileSystem, Prompter, Url, resolve_provider,
     secrets::TtyPrompter,
 };
 
@@ -88,13 +88,14 @@ pub(crate) async fn resolve_startup_side<P: Prompter + Sync>(
     arg: &str,
     profile_id: Option<&str>,
     prompter: &P,
+    local: &LocalEndpoints,
 ) -> Result<Endpoint> {
     let url = Url::parse(arg).map_err(|e| TuiError::Resolve(e.into()))?;
     if url.scheme == Url::LOCAL_SCHEME {
         let path = fs_err::tokio::canonicalize(&url.path)
             .await
             .map_err(|e| TuiError::io(&url.path, e))?;
-        return Ok(Endpoint::local(path));
+        return Ok(local.endpoint(path));
     }
     let resolved = resolve_provider(&url, profile_id, prompter)
         .await
@@ -112,17 +113,22 @@ impl Cli {
     /// exits with a message; a comparison that fails on otherwise valid
     /// endpoints is reported as [`Startup::ComparisonFailed`] so the UI can
     /// show it.
-    pub(crate) async fn startup(&self) -> anyhow::Result<Startup> {
+    pub(crate) async fn startup(
+        &self,
+        local: &LocalEndpoints,
+    ) -> anyhow::Result<Startup> {
         let left = resolve_startup_side(
             &self.left,
             self.profile.as_deref(),
             &TtyPrompter::new(),
+            local,
         )
         .await?;
         let right = resolve_startup_side(
             &self.right,
             self.profile.as_deref(),
             &TtyPrompter::new(),
+            local,
         )
         .await?;
 
@@ -172,7 +178,8 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use cocomo_lib::{
-        NullPrompter, PlainProfile, ProviderType, profile::MASTER_KEY_ENV,
+        LocalEndpoints, NullPrompter, PlainProfile, ProviderType,
+        profile::MASTER_KEY_ENV,
     };
 
     use super::*;
@@ -223,7 +230,10 @@ mod tests {
             right.path().to_str().unwrap(),
         ])
         .unwrap();
-        assert!(matches!(cli.startup().await.unwrap(), Startup::Session(_)));
+        assert!(matches!(
+            cli.startup(&LocalEndpoints::new()).await.unwrap(),
+            Startup::Session(_)
+        ));
     }
 
     #[tokio::test]
@@ -236,7 +246,10 @@ mod tests {
             &format!("file://{}", right.path().display()),
         ])
         .unwrap();
-        assert!(matches!(cli.startup().await.unwrap(), Startup::Session(_)));
+        assert!(matches!(
+            cli.startup(&LocalEndpoints::new()).await.unwrap(),
+            Startup::Session(_)
+        ));
     }
 
     #[tokio::test]
@@ -248,7 +261,7 @@ mod tests {
             right.path().to_str().unwrap(),
         ])
         .unwrap();
-        let Err(err) = cli.startup().await else {
+        let Err(err) = cli.startup(&LocalEndpoints::new()).await else {
             panic!("a missing path must fail startup");
         };
         assert!(
@@ -266,7 +279,7 @@ mod tests {
             right.path().to_str().unwrap(),
         ])
         .unwrap();
-        let Err(err) = cli.startup().await else {
+        let Err(err) = cli.startup(&LocalEndpoints::new()).await else {
             panic!("an unsupported scheme must fail startup");
         };
         assert!(
@@ -288,7 +301,7 @@ mod tests {
             right.to_str().unwrap(),
         ])
         .unwrap();
-        let Err(err) = cli.startup().await else {
+        let Err(err) = cli.startup(&LocalEndpoints::new()).await else {
             panic!("a file pair must fail startup");
         };
         assert!(
@@ -343,10 +356,12 @@ mod tests {
                     .unwrap();
                 rt.block_on(async {
                     // Each side carries its own explicit profile.
+                    let local = LocalEndpoints::new();
                     let left = resolve_startup_side(
                         "ftps://ftp-alpha.example.com/pub",
                         Some("alpha"),
                         &NullPrompter,
+                        &local,
                     )
                     .await
                     .unwrap();
@@ -354,6 +369,7 @@ mod tests {
                         "ftps://ftp-beta.example.com/pub",
                         Some("beta"),
                         &NullPrompter,
+                        &local,
                     )
                     .await
                     .unwrap();
@@ -375,6 +391,7 @@ mod tests {
                         "ftps://ftp-alpha.example.com/pub",
                         None,
                         &NullPrompter,
+                        &local,
                     )
                     .await
                     .unwrap();
@@ -393,6 +410,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("alpha"),
             &NullPrompter,
+            &LocalEndpoints::new(),
         )
         .await
         .unwrap();

@@ -363,7 +363,7 @@ pub(super) fn focus_marker(
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::{DirEntryStatus, Endpoint, Grammar, TextDiff};
+    use cocomo_lib::{DirEntryStatus, Grammar, LocalEndpoints, TextDiff};
     use ratatui_kit::{ratatui::buffer::Buffer, test_util::render_frames};
 
     use super::*;
@@ -374,9 +374,10 @@ mod tests {
 
     /// A dir session whose only content is the given open filter panel.
     fn app_with_draft(draft: FilterDraft) -> AppState {
+        let local = LocalEndpoints::new();
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         );
         session.ui.mode = SessionMode::FilterPanel {
@@ -389,9 +390,10 @@ mod tests {
 
     /// A text session whose only content is the given open filter panel.
     fn app_with_text_draft(draft: FilterDraft) -> AppState {
+        let local = LocalEndpoints::new();
         let mut session = SessionView::new_text_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             TextDiff::default(),
             Grammar::plain_text(),
             TextSource::default(),

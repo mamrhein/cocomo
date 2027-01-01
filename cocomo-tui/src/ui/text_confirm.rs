@@ -141,7 +141,7 @@ pub(super) fn TextConfirmModal(
 #[cfg(test)]
 mod tests {
     use cocomo_lib::{
-        Endpoint, Grammar, TextCompareSettings, TextContentEdit, TextOp,
+        Grammar, LocalEndpoints, TextCompareSettings, TextContentEdit, TextOp,
         TextSide, compare_texts,
     };
     use ratatui_kit::test_util::render_frames;
@@ -154,12 +154,13 @@ mod tests {
 
     /// A text session with the given staged edit awaiting approval.
     fn app_with_edit(edit: TextContentEdit) -> AppState {
+        let local = LocalEndpoints::new();
         let left = "alpha\nbeta\n";
         let right = "alpha\ngamma\n";
         let diff = compare_texts(left, right, &TextCompareSettings::new());
         let mut session = SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/a.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/a.txt"),
             diff,
             Grammar::plain_text(),
             TextSource {
@@ -250,10 +251,11 @@ mod tests {
 
     #[test]
     fn modal_is_closed_without_the_mode() {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         ));
         let screen = render(app);

@@ -31,10 +31,10 @@ use std::{
 
 use cocomo_lib::{
     CompareConfig, ContentCache, CopyOptions, DirComparison, DirEntry,
-    DirEntryStatus, Endpoint, FsError, FsPair, Grammar, NodeFileSystem,
-    NullPrompter, PatchResult, Prompter, Provider, ProviderId, SessionConfig,
-    SessionType as LibSessionType, Snapshot, SnapshotManager, SyncOperation,
-    SyncResult, SyncRules, TextContentEdit, apply_patch,
+    DirEntryStatus, Endpoint, FsError, FsPair, Grammar, LocalEndpoints,
+    NodeFileSystem, NullPrompter, PatchResult, Prompter, Provider, ProviderId,
+    SessionConfig, SessionType as LibSessionType, Snapshot, SnapshotManager,
+    SyncOperation, SyncResult, SyncRules, TextContentEdit, apply_patch,
     capture_snapshot_node, compare_texts, default_session_dir,
     default_snapshot_dir, execute_transfers,
     filter::FilterSet,
@@ -332,9 +332,12 @@ async fn resolve_new_session_pair(
     right: &str,
     right_profile: Option<&str>,
 ) -> Result<(Endpoint, Endpoint, bool)> {
-    let left = resolve_startup_side(left, left_profile, &NullPrompter).await?;
+    let local = LocalEndpoints::new();
+    let left = resolve_startup_side(left, left_profile, &NullPrompter, &local)
+        .await?;
     let right =
-        resolve_startup_side(right, right_profile, &NullPrompter).await?;
+        resolve_startup_side(right, right_profile, &NullPrompter, &local)
+            .await?;
     let left_meta = left.fs().metadata_path(left.path()).await?;
     let right_meta = right.fs().metadata_path(right.path()).await?;
     if left_meta.is_dir && right_meta.is_dir {
@@ -439,8 +442,9 @@ async fn resolve_endpoint_ref(
     profile: Option<&str>,
     path: PathBuf,
     prompter: &dyn Prompter,
+    local: &LocalEndpoints,
 ) -> Result<Endpoint> {
-    Ok(Endpoint::from_ref(provider, profile, path, prompter).await?)
+    Ok(local.from_ref(provider, profile, path, prompter).await?)
 }
 
 /// Create a session from a saved config.
@@ -459,11 +463,13 @@ async fn create_session_from_config(
     // runs, so credentials must come from a profile, the environment, or
     // the keychain.
     let prompter = NullPrompter;
+    let local = LocalEndpoints::new();
     let left = resolve_endpoint_ref(
         &config.left.provider,
         config.left.profile.as_deref(),
         config.left.path.clone(),
         &prompter,
+        &local,
     )
     .await?;
     let right = resolve_endpoint_ref(
@@ -471,6 +477,7 @@ async fn create_session_from_config(
         config.right.profile.as_deref(),
         config.right.path.clone(),
         &prompter,
+        &local,
     )
     .await?;
 
@@ -1618,6 +1625,7 @@ pub(crate) fn process_session_action(action: SessionAction) {
                         snapshot.provider_id.profile.as_deref(),
                         snapshot.path.clone(),
                         &NullPrompter,
+                        &LocalEndpoints::new(),
                     )
                     .await?;
                     let live = capture_snapshot_node(
@@ -3701,7 +3709,7 @@ mod tests {
     };
 
     use cocomo_lib::{
-        EntryInfo,
+        EntryInfo, LocalEndpoints,
         filter::{OtherFilters, compile_filters},
     };
     use ratatui_kit::crossterm::event::{KeyCode, KeyModifiers};
@@ -3711,10 +3719,11 @@ mod tests {
 
     #[tokio::test]
     async fn read_text_file_returns_content() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         fs_err::tokio::write(&path, "hello\nworld\n").await.unwrap();
-        let content = read_text_file(Endpoint::local("/").fs(), &path)
+        let content = read_text_file(local.endpoint("/").fs(), &path)
             .await
             .unwrap();
         assert_eq!(content, "hello\nworld\n");
@@ -3722,11 +3731,12 @@ mod tests {
 
     #[tokio::test]
     async fn read_text_file_treats_missing_file_as_empty() {
+        let local = LocalEndpoints::new();
         // One side of a comparison may legitimately not exist (orphan
         // entry); that must not fail the comparison.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing.txt");
-        let content = read_text_file(Endpoint::local("/").fs(), &path)
+        let content = read_text_file(local.endpoint("/").fs(), &path)
             .await
             .unwrap();
         assert!(content.is_empty());
@@ -3734,10 +3744,11 @@ mod tests {
 
     #[tokio::test]
     async fn read_text_file_propagates_other_io_errors() {
+        let local = LocalEndpoints::new();
         // Reading a directory is not a NotFound failure, so the error must
         // be propagated instead of swallowed.
         let dir = tempfile::tempdir().unwrap();
-        let err = read_text_file(Endpoint::local("/").fs(), dir.path())
+        let err = read_text_file(local.endpoint("/").fs(), dir.path())
             .await
             .unwrap_err();
         assert!(matches!(err, TuiError::Lib(_)));
@@ -3939,6 +3950,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn resolve_open_pair_follows_link_pairs_to_their_targets() {
+        let local = LocalEndpoints::new();
         // Two sides that are both links open on the links' final
         // targets, so the new view compares what's behind them.
         let dir = tempfile::tempdir().unwrap();
@@ -3952,8 +3964,8 @@ mod tests {
                 .unwrap();
             std::os::unix::fs::symlink("target", root.join("link")).unwrap();
         }
-        let left = Endpoint::local(dir.path().join("left/link"));
-        let right = Endpoint::local(dir.path().join("right/link"));
+        let left = local.endpoint(dir.path().join("left/link"));
+        let right = local.endpoint(dir.path().join("right/link"));
         let (l, r) = resolve_open_pair(left, right).await;
         assert!(l.path().ends_with("left/target"), "{}", l.path().display());
         assert!(r.path().ends_with("right/target"));
@@ -3962,6 +3974,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn resolve_open_pair_keeps_half_and_broken_pairs_untouched() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("left");
         let right = dir.path().join("right");
@@ -3974,15 +3987,15 @@ mod tests {
 
         // Only one side is a link: the other side has no equivalent
         // jump, so the pair stays as given.
-        let l = Endpoint::local(left.join("link"));
-        let r = Endpoint::local(right.clone());
+        let l = local.endpoint(left.join("link"));
+        let r = local.endpoint(right.clone());
         let (l_out, r_out) = resolve_open_pair(l.clone(), r.clone()).await;
         assert_eq!(l_out.path(), l.path());
         assert_eq!(r_out.path(), r.path());
 
         // Both sides link, but one target is unreachable: resolving
         // through a broken link must not hijack the pair either.
-        let rb = Endpoint::local(right.join("broken"));
+        let rb = local.endpoint(right.join("broken"));
         let (l_out, r_out) = resolve_open_pair(l.clone(), rb.clone()).await;
         assert_eq!(l_out.path(), l.path());
         assert_eq!(r_out.path(), rb.path());
@@ -3990,9 +4003,10 @@ mod tests {
 
     #[tokio::test]
     async fn run_text_comparison_reads_missing_left_as_empty() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
-        let left = Endpoint::local(dir.path().join("gone.rs"));
-        let right = Endpoint::local(dir.path().join("here.rs"));
+        let left = local.endpoint(dir.path().join("gone.rs"));
+        let right = local.endpoint(dir.path().join("here.rs"));
         fs_err::tokio::write(right.path(), "fn a() {}\n")
             .await
             .unwrap();
@@ -4011,10 +4025,11 @@ mod tests {
 
     /// App state with a single dir session, for the mouse/paste/menu tests.
     fn dir_app_state() -> AppState {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         ));
         app
@@ -4375,10 +4390,11 @@ mod tests {
 
     #[test]
     fn confirm_menu_item_skips_dir_items_on_a_text_session() {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         app.add_session(SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/b.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/b.txt"),
             cocomo_lib::TextDiff::default(),
             Grammar::plain_text(),
             TextSource::default(),
@@ -4450,6 +4466,24 @@ mod tests {
         assert!(session.content.is_text());
         let text = session.text().unwrap();
         assert!(!text.text_diff.as_ref().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restored_sessions_do_not_share_a_local_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        fs_err::create_dir_all(&left).unwrap();
+        fs_err::create_dir_all(&right).unwrap();
+        let config = dir_config(&left, &right);
+
+        let first = create_session_from_config(&config).await.unwrap();
+        let second = create_session_from_config(&config).await.unwrap();
+        assert!(first.core.left.same_provider(&first.core.right));
+        assert!(second.core.left.same_provider(&second.core.right));
+        assert!(!first.core.left.same_provider(&second.core.left));
+        assert!(!first.core.right.same_provider(&second.core.right));
+        assert!(!first.core.left.same_provider(&second.core.right));
     }
 
     #[tokio::test]
@@ -4581,10 +4615,11 @@ mod tests {
 
     #[test]
     fn toggle_setting_flips_text_rules_and_recompares() {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         app.add_session(SessionView::new_text_compare(
-            Endpoint::local("/left/a.txt"),
-            Endpoint::local("/right/b.txt"),
+            local.endpoint("/left/a.txt"),
+            local.endpoint("/right/b.txt"),
             compare_texts(
                 "alpha\n  beta\n",
                 "alpha\nbeta\n",
@@ -4624,14 +4659,15 @@ mod tests {
 
     #[tokio::test]
     async fn reload_text_session_rereads_files_and_keeps_the_tab() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("a.txt");
         let right = dir.path().join("b.txt");
         fs_err::write(&left, "alpha\n").unwrap();
         fs_err::write(&right, "beta\n").unwrap();
         let session = run_text_comparison(
-            Endpoint::local(left.clone()),
-            Endpoint::local(right.clone()),
+            local.endpoint(left.clone()),
+            local.endpoint(right.clone()),
         )
         .await
         .unwrap();
@@ -4680,13 +4716,14 @@ mod tests {
 
     #[tokio::test]
     async fn export_patch_writes_a_unified_diff() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("a.txt");
         let right = dir.path().join("b.txt");
         fs_err::write(&left, "alpha\nbeta\ngamma\n").unwrap();
         fs_err::write(&right, "alpha\nBETA\ngamma\n").unwrap();
         let session =
-            run_text_comparison(Endpoint::local(left), Endpoint::local(right))
+            run_text_comparison(local.endpoint(left), local.endpoint(right))
                 .await
                 .unwrap();
         let id = session.core.id;
@@ -4720,13 +4757,14 @@ mod tests {
 
     #[tokio::test]
     async fn export_patch_reports_identical_files_without_writing() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("a.txt");
         let right = dir.path().join("b.txt");
         fs_err::write(&left, "alpha\n").unwrap();
         fs_err::write(&right, "alpha\n").unwrap();
         let session =
-            run_text_comparison(Endpoint::local(left), Endpoint::local(right))
+            run_text_comparison(local.endpoint(left), local.endpoint(right))
                 .await
                 .unwrap();
         let id = session.core.id;
@@ -4766,14 +4804,15 @@ mod tests {
 
     #[tokio::test]
     async fn apply_patch_applies_a_clean_patch_and_reloads() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("a.txt");
         let right = dir.path().join("b.txt");
         fs_err::write(&left, "alpha\nbeta\ngamma\n").unwrap();
         fs_err::write(&right, "alpha\nBETA\ngamma\n").unwrap();
         let session = run_text_comparison(
-            Endpoint::local(left.clone()),
-            Endpoint::local(right),
+            local.endpoint(left.clone()),
+            local.endpoint(right),
         )
         .await
         .unwrap();
@@ -4818,14 +4857,15 @@ mod tests {
     #[tokio::test]
     async fn apply_patch_reports_a_mismatched_hunk_without_touching_the_file()
     {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("a.txt");
         let right = dir.path().join("b.txt");
         fs_err::write(&left, "alpha\nbeta\ngamma\n").unwrap();
         fs_err::write(&right, "alpha\nBETA\ngamma\n").unwrap();
         let session = run_text_comparison(
-            Endpoint::local(left.clone()),
-            Endpoint::local(right),
+            local.endpoint(left.clone()),
+            local.endpoint(right),
         )
         .await
         .unwrap();
@@ -4869,6 +4909,7 @@ mod tests {
 
     #[tokio::test]
     async fn text_session_has_no_transfers() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let left_dir = dir.path().join("left");
         let right_dir = dir.path().join("right");
@@ -4881,8 +4922,8 @@ mod tests {
         fs_err::write(&left, "alpha\nbeta\n").unwrap();
         fs_err::write(&right, "alpha\nBETA\n").unwrap();
         let mut session = run_text_comparison(
-            Endpoint::local(left.clone()),
-            Endpoint::local(right.clone()),
+            local.endpoint(left.clone()),
+            local.endpoint(right.clone()),
         )
         .await
         .unwrap();
@@ -4933,12 +4974,13 @@ mod tests {
 
     #[tokio::test]
     async fn save_workspace_writes_all_open_tabs() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.json");
         let mut app = dir_app_state();
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left2"),
-            Endpoint::local("/right2"),
+            local.endpoint("/left2"),
+            local.endpoint("/right2"),
             false,
         ));
         APP_STATE.set(app);
@@ -4962,6 +5004,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_workspace_replaces_the_open_tabs() {
+        let local = LocalEndpoints::new();
         let dir = tempfile::tempdir().unwrap();
         // Restored tabs really open (and compare), so their directories
         // must exist on disk.
@@ -4982,8 +5025,8 @@ mod tests {
 
         let mut app = AppState::new();
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local(old_left),
-            Endpoint::local(old_right),
+            local.endpoint(old_left),
+            local.endpoint(old_right),
             false,
         ));
         APP_STATE.set(app);
@@ -5001,7 +5044,7 @@ mod tests {
         assert_eq!(app.sessions.len(), 1);
         assert_eq!(
             app.sessions[0].core.left.url(),
-            Endpoint::local(new_left).url(),
+            local.endpoint(new_left).url(),
             "the stale tab must be replaced by the restored one"
         );
     }
@@ -5031,13 +5074,14 @@ mod tests {
 
     #[test]
     fn toggle_setting_records_explicit_copy_override() {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         // A global default of "don't preserve mode"; the session follows
         // it while its override is unset.
         app.copy_options.preserve_mode = false;
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             true,
         ));
         app.active_mut().unwrap().ui.mode = SessionMode::Settings;
@@ -5067,13 +5111,14 @@ mod tests {
 
     #[test]
     fn toggle_setting_records_explicit_follow_links_override() {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         // A global default of "don't follow links"; the session follows
         // it while its override is unset.
         app.follow_links = false;
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             true,
         ));
         app.active_mut().unwrap().ui.mode = SessionMode::Settings;
@@ -5149,12 +5194,13 @@ mod tests {
 
     #[test]
     fn confirm_menu_item_close_all_sessions_shows_the_welcome_screen() {
+        let local = LocalEndpoints::new();
         // Two open tabs; close-all drops every one of them instead of
         // quitting.
         let mut app = dir_app_state();
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left2"),
-            Endpoint::local("/right2"),
+            local.endpoint("/left2"),
+            local.endpoint("/right2"),
             false,
         ));
         APP_STATE.set(app);

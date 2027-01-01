@@ -156,7 +156,7 @@ pub(super) fn SaveOverwriteModal(
 
 #[cfg(test)]
 mod tests {
-    use cocomo_lib::Endpoint;
+    use cocomo_lib::LocalEndpoints;
     use ratatui_kit::test_util::render_frames;
 
     use super::*;
@@ -168,9 +168,10 @@ mod tests {
     /// A dir session whose only content is the given open overwrite
     /// prompt.
     fn app_with_clash(name: &str) -> AppState {
+        let local = LocalEndpoints::new();
         let mut session = SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         );
         session.ui.mode = SessionMode::SaveOverwrite { name: name.into() };
@@ -216,10 +217,11 @@ mod tests {
 
     #[test]
     fn prompt_is_closed_without_the_mode() {
+        let local = LocalEndpoints::new();
         let mut app = AppState::new();
         app.add_session(SessionView::new_dir_compare(
-            Endpoint::local("/left"),
-            Endpoint::local("/right"),
+            local.endpoint("/left"),
+            local.endpoint("/right"),
             false,
         ));
         let screen = render(app);

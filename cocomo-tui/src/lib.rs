@@ -45,6 +45,7 @@ pub(crate) mod ui;
 
 use anyhow::Result;
 use clap::Parser;
+use cocomo_lib::LocalEndpoints;
 use ratatui_kit::{
     crossterm::{
         event::{
@@ -109,7 +110,7 @@ pub async fn run() -> Result<()> {
     // defaults instead of failing startup.
     app.copy_options = cocomo_lib::copy_defaults().unwrap_or_default();
     app.follow_links = cocomo_lib::compare_defaults().unwrap_or_default();
-    match cli.startup().await? {
+    match cli.startup(&LocalEndpoints::new()).await? {
         Startup::Session(session) => app.add_session(*session),
         Startup::ComparisonFailed(err) => {
             app.error_message = Some(format!("Comparison failed: {err}"));
