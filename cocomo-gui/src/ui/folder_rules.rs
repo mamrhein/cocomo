@@ -281,8 +281,6 @@ mod tests {
     /// untouched one keeps inheriting the global defaults.
     #[gpui::test]
     fn rules_dialog_round_trips_the_copy_overrides(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions};
-
         // Apply re-runs the comparison over the tokio bridge, whose
         // completion wake lands on a tokio worker thread.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -316,27 +314,15 @@ mod tests {
         });
         let store = cx.new(|_| SavedSessionStore::new(std::env::temp_dir()));
         let manager = cx.new(|_| GuiSessionManager::new(store));
-        let (window, _view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, _view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         let body = cx
             .update_window(window, |_, window, cx| {
@@ -401,8 +387,6 @@ mod tests {
     fn rules_dialog_round_trips_the_follow_links_override(
         cx: &mut TestAppContext,
     ) {
-        use gpui::{Bounds, WindowBounds, WindowOptions};
-
         // Apply re-runs the comparison over the tokio bridge, whose
         // completion wake lands on a tokio worker thread.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -436,27 +420,15 @@ mod tests {
         });
         let store = cx.new(|_| SavedSessionStore::new(std::env::temp_dir()));
         let manager = cx.new(|_| GuiSessionManager::new(store));
-        let (window, _view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, _view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         let body = cx
             .update_window(window, |_, window, cx| {

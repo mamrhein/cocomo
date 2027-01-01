@@ -417,13 +417,12 @@ mod tests {
             gpui::init(cx);
             cx.set_global(crate::log::LogBuffer::default());
         });
-        let window = cx.update(|cx| {
-            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| BareRoot)
-            })
-            .expect("failed to open the test window")
-            .0
-        });
+        let window = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|_| BareRoot),
+        )
+        .0;
         // The dialog opens on the active window; in a headless test a
         // freshly opened window is not active until it is activated.
         cx.update_window(window, |_, window, _cx| window.activate_window())
@@ -473,13 +472,12 @@ mod tests {
             gpui::init(cx);
             cx.set_global(crate::log::LogBuffer::default());
         });
-        let window = cx.update(|cx| {
-            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| BareRoot)
-            })
-            .expect("failed to open the test window")
-            .0
-        });
+        let window = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|_| BareRoot),
+        )
+        .0;
         // The dialog opens on the active window; in a headless test a
         // freshly opened window is not active until it is activated.
         cx.update_window(window, |_, window, _cx| window.activate_window())

@@ -36,6 +36,8 @@ mod state;
 mod sync_presets;
 mod table_diff;
 mod tabview;
+#[cfg(test)]
+mod test_support;
 mod text_diff;
 mod text_merge;
 mod text_report;
@@ -50,9 +52,9 @@ use anyhow::Result;
 use clap::Parser;
 use cocomo_lib::Endpoint;
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, WeakEntity,
-    WindowBounds, WindowId, WindowOptions, application as create_application,
-    component::WindowExt as _, px, size,
+    App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, TaskExt as _,
+    WeakEntity, WindowBounds, WindowId, WindowOptions,
+    application as create_application, component::WindowExt as _, px, size,
 };
 
 use crate::{
@@ -187,7 +189,7 @@ fn open_initial_windows(pending: PendingStartup, crashed: bool, cx: &mut App) {
             // must not hang before it shows anything.
             let manager = create_window_manager(cx);
             manager.update(cx, |m, cx| m.open_home(cx));
-            open_window(manager.clone(), cx);
+            open_window(manager.clone(), cx, false);
             log::push(LogLevel::Info, "Resolving the startup endpoints…", cx);
             resolve_startup_in_window(
                 *session,
@@ -206,22 +208,24 @@ fn open_initial_windows(pending: PendingStartup, crashed: bool, cx: &mut App) {
             if restored == 0 {
                 let manager = create_window_manager(cx);
                 manager.update(cx, |m, cx| m.open_home(cx));
-                open_window(manager, cx);
-            }
-            if crashed {
-                offer_crash_recovery(cx);
+                open_window(manager, cx, crashed);
             }
         }
     }
 }
 
 /// Open a cocomo window rooted at `manager` and register it.
-fn open_window(manager: Entity<GuiSessionManager>, cx: &mut App) {
+fn open_window(
+    manager: Entity<GuiSessionManager>,
+    cx: &mut App,
+    show_crash_recovery: bool,
+) {
     // Center the window on screen. The initial window size is a physical
     // platform default (not layout geometry), so it is a deliberate `px`
     // exception; all in-window layout uses rem helpers.
     let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-    let handle = gpui::open_window(
+    let manager_for_build = manager.clone();
+    gpui::open_window(
         WindowOptions {
             focus: true,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -231,18 +235,24 @@ fn open_window(manager: Entity<GuiSessionManager>, cx: &mut App) {
             ..Default::default()
         },
         cx,
-        |window, cx| {
+        move |window, cx| {
             // On Linux the portal's first appearance reply can still be
             // in flight at startup, so each window re-syncs the theme
             // from its own view of the OS on creation (a no-op while a
             // manual theme is set; see `theme::sync_if_system`).
             theme::sync_if_system(window, cx);
-            cx.new(|cx| WindowRoot::new(manager.clone(), window, cx))
+            windows::register_window(
+                window.window_handle(),
+                manager_for_build.clone(),
+                cx,
+            );
+            if show_crash_recovery {
+                cx.defer(offer_crash_recovery);
+            }
+            cx.new(|cx| WindowRoot::new(manager_for_build, window, cx))
         },
     )
-    .expect("failed to open window")
-    .0;
-    windows::register_window(handle, manager, cx);
+    .detach_and_log_err(cx);
 }
 
 /// Resolve the startup endpoints inside the already-open window.
@@ -404,16 +414,12 @@ mod tests {
             SavedSessionStore::new(PathBuf::from("/tmp/cocomo-startup-tests"))
         });
         let manager = cx.new(|_| GuiSessionManager::new(store));
-        let handle = cx
-            .update(|cx| {
-                gpui::open_window(
-                    gpui::WindowOptions::default(),
-                    cx,
-                    |_, cx| cx.new(|_| EmptyRoot),
-                )
-            })
-            .expect("failed to open the test window")
-            .0;
+        let handle = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|_| EmptyRoot),
+        )
+        .0;
         cx.update(|cx| {
             windows::register_window(handle, manager.clone(), cx);
             manager.update(cx, |m, cx| m.open_home(cx));
@@ -506,9 +512,15 @@ mod tests {
             )
         });
 
-        // The window is live and shows Home before the resolution's wake
-        // can run: the completion task has had no chance to update the
-        // manager yet, however fast the local endpoints answer.
+        // Opening the window is queued on the foreground executor. Run just
+        // that task so the window is live and shows Home before the
+        // resolution's wake can run: however fast the local endpoints
+        // answer, the completion task has not updated the manager yet.
+        while !cx.read(|cx| {
+            cx.global::<windows::WindowRegistry>().window_count() > 0
+        }) {
+            assert!(cx.executor().tick(), "the window open task must run");
+        }
         cx.update(|cx| {
             assert_eq!(
                 cx.global::<windows::WindowRegistry>().window_count(),

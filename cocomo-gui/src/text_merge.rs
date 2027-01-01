@@ -2448,7 +2448,7 @@ mod tests {
 
     #[gpui::test]
     fn manual_edit_keeps_take_per_section(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(gpui::init);
         let session = cx.update(|cx| {
@@ -2462,19 +2462,11 @@ mod tests {
                 )
             })
         });
-        let (window, _view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| MergeView::new(session.clone(), cx)),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, _view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|cx| MergeView::new(session.clone(), cx)),
+        );
         // Render once so the view creates and seeds the output editor.
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -2564,7 +2556,7 @@ mod tests {
 
     #[gpui::test]
     fn take_actions_drive_the_view(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(gpui::init);
         let session = cx.update(|cx| {
@@ -2578,19 +2570,11 @@ mod tests {
                 )
             })
         });
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| MergeView::new(session.clone(), cx)),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|cx| MergeView::new(session.clone(), cx)),
+        );
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let focus = view.read(cx).focus_handle(cx);

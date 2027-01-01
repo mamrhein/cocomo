@@ -3077,13 +3077,12 @@ mod tests {
                 cx,
             );
         });
-        let window = cx.update(|cx| {
-            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| BareRoot)
-            })
-            .expect("failed to open the test window")
-            .0
-        });
+        let window = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|_| BareRoot),
+        )
+        .0;
         cx.update(|cx| {
             crate::windows::register_window(window, manager.clone(), cx);
         });

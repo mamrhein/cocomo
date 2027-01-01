@@ -1068,20 +1068,12 @@ mod tests {
         state: Entity<AppState>,
         manager: Entity<GuiSessionManager>,
     ) -> gpui::AnyWindowHandle {
-        cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| ToolbarHost { state, manager }),
-            )
-            .expect("failed to open the test window")
-            .0
-        })
+        crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|_| ToolbarHost { state, manager }),
+        )
+        .0
     }
 
     /// UI integration test: the preset toggle group is a real control.
@@ -1445,28 +1437,25 @@ mod tests {
             });
             state
         });
-        let window = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(1280.), px(800.)),
-                    ))),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| BareRoot),
-            )
-            .expect("failed to open the test window")
-            .0
-        });
+        let window = crate::test_support::open_window(
+            cx,
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(1280.), px(800.)),
+                ))),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| BareRoot),
+        )
+        .0;
 
         cx.update_window(window, |_, window, cx| {
             open_folder_report_dialog(state.clone(), window, cx);
             window.render_frame(cx);
             let header =
                 window.find(("col-header", 0usize)).bounds().size.width;
-            let cell = window.find("table-cell-0:0").bounds().size.width;
+            let cell = window.find(("table-cell", 0u64)).bounds().size.width;
             // The header cell and the body cell lay the same column
             // width out in different containers (the header's flex row
             // versus the body's horizontal virtual list), which round a

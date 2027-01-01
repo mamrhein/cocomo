@@ -31,7 +31,7 @@ cocomo-lib.workspace = true
 fs-err.workspace = true
 gpui = {
   package = "gpui-kit",
-  version = "0.11",
+  version = "1",
   features = [
     "tree-sitter",
     "tree-sitter-c",
@@ -52,7 +52,7 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-gpui = { package = "gpui-kit", version = "0.11", features = ["test-support"] }
+gpui = { package = "gpui-kit", version = "1", features = ["test-support"] }
 temp-env = { version = "0.3", features = ["async_closure"] }
 tempfile.workspace = true
 

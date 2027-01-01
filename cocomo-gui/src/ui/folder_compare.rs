@@ -2540,7 +2540,7 @@ mod tests {
     #[gpui::test]
     fn clicking_a_column_header_sorts_the_table(cx: &mut TestAppContext) {
         use cocomo_lib::DirComparison;
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -2581,27 +2581,15 @@ mod tests {
         });
         let manager = cx.new(|_| GuiSessionManager::new(store));
 
-        let (window, _view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, _view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         // Default order is by name; clicking the size header reorders by
         // size, putting the smaller entry first.
@@ -2645,7 +2633,7 @@ mod tests {
     #[gpui::test]
     fn table_border_never_paints_the_focus_ring(cx: &mut TestAppContext) {
         use cocomo_lib::DirComparison;
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -2682,27 +2670,15 @@ mod tests {
         });
         let manager = cx.new(|_| GuiSessionManager::new(store));
 
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -2772,7 +2748,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use cocomo_lib::{DirComparison, DirEntryStatus};
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -2820,27 +2796,15 @@ mod tests {
         });
         let manager = cx.new(|_| GuiSessionManager::new(store));
 
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         // Focus the view so a dispatched action reaches its handlers, then
         // walk to the only difference (the identical rows are skipped).
@@ -2885,7 +2849,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use cocomo_lib::{DirComparison, SessionType};
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         // Opening the diff resolves the endpoint pair over the tokio
         // bridge and the text session loads through it, so the test
@@ -2946,27 +2910,15 @@ mod tests {
         let store = cx.new(|_| SavedSessionStore::new(base.join("sessions")));
         let manager = cx.new(|_| GuiSessionManager::new(store));
 
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         // Double-click the left-only orphan. The diff must open on the
         // mirrored right endpoint, exactly like Quick compare does.
@@ -3039,7 +2991,7 @@ mod tests {
     #[gpui::test]
     fn sync_confirm_dialog_lists_the_planned_ops(cx: &mut TestAppContext) {
         use cocomo_lib::DirComparison;
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -3084,27 +3036,15 @@ mod tests {
         });
         let manager = cx.new(|_| GuiSessionManager::new(store));
 
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         // Open the mirror confirmation the way the menu command does,
         // then inspect the dialog's planned-ops list.
@@ -3166,9 +3106,7 @@ mod tests {
     fn profiles_dialog_geometry_scales_with_the_rem_size(
         cx: &mut TestAppContext,
     ) {
-        use gpui::{
-            Bounds, WindowBounds, WindowOptions, px, test::TestWindowExt,
-        };
+        use gpui::{px, test::TestWindowExt};
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -3212,27 +3150,15 @@ mod tests {
             ))
         });
         let manager = cx.new(|_| GuiSessionManager::new(store));
-        let (window, _view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| {
-                    cx.new(|cx| {
-                        FolderCompareView::new(
-                            state.clone(),
-                            manager.clone(),
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, _view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| {
+                cx.new(|cx| {
+                    FolderCompareView::new(state.clone(), manager.clone(), cx)
+                })
+            },
+        );
 
         // Open the dialog the way the Options menu does and measure
         // its geometry at the default 16 px rem base.

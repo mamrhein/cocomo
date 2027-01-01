@@ -6687,7 +6687,7 @@ mod tests {
 
     #[gpui::test]
     fn text_view_handles_navigation_and_view_actions(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         use crate::{
             menus::{ShowThumbnails, ToggleWordWrap},
@@ -6702,19 +6702,11 @@ mod tests {
 
         let session = cx
             .new(|cx| TextDiffSession::for_test("a\nb\nc\n", "a\nX\nc\n", cx));
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
+        );
 
         // Focus the view so dispatched actions reach its handlers, then
         // walk to the only difference.
@@ -6761,7 +6753,7 @@ mod tests {
     /// model has rows.
     #[gpui::test]
     fn diff_list_viewport_gets_a_nonzero_height(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -6771,19 +6763,11 @@ mod tests {
 
         let session = cx
             .new(|cx| TextDiffSession::for_test("a\nb\nc\n", "a\nX\nc\n", cx));
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
+        );
 
         // Two frames: the resizable group settles its panel sizes on the
         // frame after its first prepaint.
@@ -6813,7 +6797,7 @@ mod tests {
     /// setting. Fixed-px geometry stays put when the rem size doubles.
     #[gpui::test]
     fn detail_pane_geometry_scales_with_rem_size(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -6823,19 +6807,11 @@ mod tests {
 
         let session = cx
             .new(|cx| TextDiffSession::for_test("a\nb\nc\n", "a\nX\nc\n", cx));
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
+        );
 
         // The thumbnail strip takes the width assertion.
         session.update(cx, |s, cx| s.toggle_thumbnail(cx));
@@ -6898,7 +6874,7 @@ mod tests {
     fn edit_menu_alignment_actions_dispatch_through_the_view(
         cx: &mut TestAppContext,
     ) {
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         use crate::{color::Side, ui::NextDifference};
 
@@ -6910,19 +6886,11 @@ mod tests {
 
         let session = cx
             .new(|cx| TextDiffSession::for_test("a\nb\nc\n", "a\nX\nc\n", cx));
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
+        );
 
         // Walk to the only difference, mark its left line, then align it
         // with the row's right line — the menu's two-step flow.
@@ -7121,8 +7089,6 @@ mod tests {
 
     #[gpui::test]
     fn recompare_uses_edited_buffers(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions};
-
         cx.update(|cx| {
             gpui::init(cx);
             // The view reads the options global when it renders.
@@ -7130,19 +7096,11 @@ mod tests {
         });
         let session =
             cx.new(|cx| TextDiffSession::for_test("a\nb\n", "a\nX\n", cx));
-        let (window, _root) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| TestRoot),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, _root) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|_| TestRoot),
+        );
         cx.update_window(window, |_, window, cx| {
             let left = cx.new(|cx| EditorState::new(window, cx));
             let right = cx.new(|cx| EditorState::new(window, cx));
@@ -7175,7 +7133,7 @@ mod tests {
 
     #[gpui::test]
     fn edit_mode_actions_drive_the_buffers(cx: &mut TestAppContext) {
-        use gpui::{Bounds, WindowBounds, WindowOptions, test::TestWindowExt};
+        use gpui::test::TestWindowExt;
 
         cx.update(|cx| {
             gpui::init(cx);
@@ -7184,19 +7142,11 @@ mod tests {
         });
         let session =
             cx.new(|cx| TextDiffSession::for_test("a  \nb\n", "a\nb\n", cx));
-        let (window, view) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, view) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|cx| TextDiffView::new(session.clone(), cx)),
+        );
 
         // Enter edit mode; the view creates and seeds the editors.
         cx.update_window(window, |_, window, cx| {
@@ -7375,21 +7325,18 @@ mod tests {
         // The save flow wakes the gpui executor from a tokio worker.
         cx.executor().allow_parking();
         let session = cx.new(|cx| TextDiffSession::for_test(left, right, cx));
-        let window = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(width), px(height)),
-                    ))),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| ReportRoot),
-            )
-            .expect("failed to open the test window")
-            .0
-        });
+        let window = crate::test_support::open_window(
+            cx,
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(width), px(height)),
+                ))),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| ReportRoot),
+        )
+        .0;
         (window, session, rt)
     }
 

@@ -1067,13 +1067,12 @@ mod tests {
             cx.set_global(AppOptions::default());
             cx.set_global(crate::log::LogBuffer::default());
         });
-        let window = cx.update(|cx| {
-            gpui::open_window(gpui::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| BareRoot)
-            })
-            .expect("failed to open the test window")
-            .0
-        });
+        let window = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |_, cx| cx.new(|_| BareRoot),
+        )
+        .0;
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
             open_options_dialog(window, cx);

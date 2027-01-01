@@ -648,9 +648,7 @@ mod tests {
     /// the confirmation alert; removal happens on confirmation.
     #[gpui::test]
     fn deleting_a_profile_requires_confirmation(cx: &mut TestAppContext) {
-        use gpui::{
-            Bounds, WindowBounds, WindowOptions, test::TestWindowExt as _,
-        };
+        use gpui::test::TestWindowExt as _;
 
         // Deterministic master key: `default_master_key` reads the
         // `COCOMO_MASTER_KEY` env var.
@@ -675,23 +673,13 @@ mod tests {
             cx.set_global(crate::log::LogBuffer::default());
         });
 
-        let (window, _body) = cx.update(|cx| {
-            gpui::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(
-                        Bounds::maximized(None, cx),
-                    )),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        ProfilesBody::new(store_path.clone(), window, cx)
-                    })
-                },
-            )
-            .expect("failed to open the test window")
-        });
+        let (window, _body) = crate::test_support::open_window(
+            cx,
+            gpui::WindowOptions::default(),
+            |window, cx| {
+                cx.new(|cx| ProfilesBody::new(store_path.clone(), window, cx))
+            },
+        );
 
         // Select the seeded profile through its list row; only a
         // selected profile offers the Delete button.

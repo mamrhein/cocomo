@@ -20,8 +20,8 @@
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, BorrowAppContext as _,
-    Bounds, Entity, EntityId, Global, Window, WindowId, WindowOptions, px,
-    size,
+    Bounds, Entity, EntityId, Global, TaskExt as _, Window, WindowId,
+    WindowOptions, px, size,
 };
 
 use crate::{
@@ -177,20 +177,24 @@ impl WindowRegistry {
 pub fn open_new_window(cx: &mut App) -> Option<Entity<GuiSessionManager>> {
     let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
     let manager = create_window_manager(cx);
-    let handle = gpui::open_window(
+    let manager_for_build = manager.clone();
+    gpui::open_window(
         WindowOptions {
             focus: true,
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             ..Default::default()
         },
         cx,
-        |window, cx| cx.new(|cx| WindowRoot::new(manager.clone(), window, cx)),
+        move |window, cx| {
+            register_window(
+                window.window_handle(),
+                manager_for_build.clone(),
+                cx,
+            );
+            cx.new(|cx| WindowRoot::new(manager_for_build, window, cx))
+        },
     )
-    .ok()?
-    .0;
-    cx.update_global::<WindowRegistry, _>(|registry, _| {
-        registry.register(handle, manager.clone());
-    });
+    .detach_and_log_err(cx);
     Some(manager)
 }
 
@@ -608,14 +612,12 @@ mod tests {
             ))
         });
         let manager = cx.new(|_| GuiSessionManager::new(store));
-        let handle = cx
-            .update(|cx| {
-                gpui::open_window(WindowOptions::default(), cx, |_, cx| {
-                    cx.new(|_| EmptyRoot)
-                })
-            })
-            .expect("failed to open the test window")
-            .0;
+        let handle = crate::test_support::open_window(
+            cx,
+            WindowOptions::default(),
+            |_, cx| cx.new(|_| EmptyRoot),
+        )
+        .0;
         cx.update(|cx| register_window(handle, manager.clone(), cx));
         (handle, manager)
     }
