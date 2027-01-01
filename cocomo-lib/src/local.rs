@@ -365,6 +365,22 @@ pub struct LocalFs {
     handles: RwLock<HashMap<u64, Arc<Dir>>>,
 }
 
+/// Filesystem snapshot of one directory entry gathered on the blocking pool.
+struct ScannedDirEntry {
+    name: OsString,
+    path: PathBuf,
+    meta: cap_std::fs::Metadata,
+    symlink_target: Option<PathBuf>,
+    child_dir: Option<Arc<Dir>>,
+}
+
+/// Filesystem results of scanning a directory node, returned from the
+/// blocking pool before any cache state is updated.
+struct ScannedDir {
+    new_handle: Option<Arc<Dir>>,
+    entries: Vec<ScannedDirEntry>,
+}
+
 impl LocalFs {
     /// Create a new default-provider `LocalFs` with the given label.
     ///
@@ -958,8 +974,12 @@ impl LocalFs {
     // Only used by `read_dir`, which the node API does not delegate to.
     #[allow(dead_code)]
     fn entry_meta(entry: &fs_err::DirEntry) -> Metadata {
-        let path = entry.path();
+        Self::entry_meta_at(&entry.path())
+    }
 
+    /// Build metadata for the directory entry at `path`.
+    #[allow(dead_code)]
+    fn entry_meta_at(path: &Path) -> Metadata {
         // Use symlink_metadata to detect symlinks without following them.
         let meta = fs_err::symlink_metadata(path).ok();
         if let Some(m) = &meta {
@@ -1145,19 +1165,35 @@ impl LocalFs {
 
     #[allow(dead_code)]
     pub(crate) async fn read_dir(&self, path: &Path) -> Result<DirStream<'_>> {
-        let entries = fs_err::read_dir(path).map_err(|e| {
-            wrap(e, crate::error::FsOperation::ReadDir, path.to_path_buf())
-        })?;
+        let dir_path = path.to_path_buf();
+        let scan_path = dir_path.clone();
+        let metas = tokio::task::spawn_blocking(move || -> Result<Vec<DirEntryMeta>> {
+            let entries = fs_err::read_dir(&scan_path).map_err(|e| {
+                wrap(
+                    e,
+                    crate::error::FsOperation::ReadDir,
+                    scan_path.clone(),
+                )
+            })?;
 
-        let metas: Vec<DirEntryMeta> = entries
-            .filter_map(|entry| {
-                entry.ok().map(|e| DirEntryMeta {
-                    name: e.file_name().to_string_lossy().into_owned(),
-                    meta: Self::entry_meta(&e),
+            Ok(entries
+                .filter_map(|entry| {
+                    entry.ok().map(|e| DirEntryMeta {
+                        name: e.file_name().to_string_lossy().into_owned(),
+                        meta: Self::entry_meta(&e),
+                    })
                 })
-            })
-            .filter(|e| e.name != "." && e.name != "..")
-            .collect();
+                .filter(|e| e.name != "." && e.name != "..")
+                .collect())
+        })
+        .await
+        .map_err(|e| {
+            wrap(
+                io::Error::other(e),
+                crate::error::FsOperation::ReadDir,
+                dir_path,
+            )
+        })??;
 
         let s: DirStream<'_> =
             Box::pin(stream::iter(metas.into_iter().map(Ok)));
@@ -1549,53 +1585,131 @@ impl NodeFileSystem for LocalFs {
             });
         }
 
-        let dir_handle = self.dir_handle_for_node(id, &dir_node)?;
         let dir_path = dir_node.path().to_path_buf();
-        let entries = dir_handle
-            .entries()
-            .map_err(|e| wrap(e, FsOperation::ReadDir, dir_path.clone()))?;
-
-        let mut child_names = Vec::new();
-        for entry_result in entries {
-            let entry = entry_result.map_err(|e| {
-                wrap(e, FsOperation::ReadDir, dir_path.clone())
-            })?;
-            let name = entry.file_name();
-
-            // Skip "." and ".." entries.
-            if name == "." || name == ".." {
-                continue;
-            }
-
-            let entry_path = dir_path.join(&name);
-            let meta = entry.metadata().map_err(|e| {
-                wrap(e, FsOperation::Resolve, entry_path.clone())
-            })?;
-            if meta.is_dir() {
-                let child_dir =
-                    Arc::new(dir_handle.open_dir_nofollow(&name).map_err(
-                        |e| wrap(e, FsOperation::Resolve, entry_path.clone()),
+        let cached_handle = self.dir_handle(id);
+        let open_spec = if cached_handle.is_none() {
+            Some(self.pinned_parent(&dir_node)?)
+        } else {
+            None
+        };
+        let scan_path = dir_path.clone();
+        let scanned = tokio::task::spawn_blocking(move || -> Result<ScannedDir> {
+            let (dir_handle, new_handle) = match cached_handle {
+                Some(handle) => (handle, None),
+                None => {
+                    let (parent, name) = open_spec.ok_or_else(|| {
+                        wrap(
+                            io::Error::other("missing directory open spec"),
+                            FsOperation::ReadDir,
+                            scan_path.clone(),
+                        )
+                    })?;
+                    let dir = Arc::new(parent.open_dir_nofollow(&name).map_err(
+                        |e| wrap(e, FsOperation::ReadDir, scan_path.clone()),
                     )?);
-                let child_meta = child_dir.dir_metadata().map_err(|e| {
+                    (Arc::clone(&dir), Some(dir))
+                }
+            };
+            let entries = dir_handle.entries().map_err(|e| {
+                wrap(e, FsOperation::ReadDir, scan_path.clone())
+            })?;
+
+            let mut scanned_entries = Vec::new();
+            for entry_result in entries {
+                let entry = entry_result.map_err(|e| {
+                    wrap(e, FsOperation::ReadDir, scan_path.clone())
+                })?;
+                let name = entry.file_name();
+
+                // Skip "." and ".." entries.
+                if name == "." || name == ".." {
+                    continue;
+                }
+
+                let entry_path = scan_path.join(&name);
+                let meta = entry.metadata().map_err(|e| {
                     wrap(e, FsOperation::Resolve, entry_path.clone())
                 })?;
-                let node = Self::build_node_pinned(
-                    &dir_handle,
-                    &name,
-                    &entry_path,
-                    &child_meta,
-                    Some(id),
-                );
+                if meta.is_dir() {
+                    let child_dir = Arc::new(
+                        dir_handle.open_dir_nofollow(&name).map_err(|e| {
+                            wrap(e, FsOperation::Resolve, entry_path.clone())
+                        })?,
+                    );
+                    let child_meta = child_dir.dir_metadata().map_err(|e| {
+                        wrap(e, FsOperation::Resolve, entry_path.clone())
+                    })?;
+                    let symlink_target = if child_meta.is_symlink() {
+                        Some(
+                            dir_handle
+                                .read_link_contents(&name)
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+                    scanned_entries.push(ScannedDirEntry {
+                        name,
+                        path: entry_path,
+                        meta: child_meta,
+                        symlink_target,
+                        child_dir: Some(child_dir),
+                    });
+                } else {
+                    let symlink_target = if meta.is_symlink() {
+                        Some(
+                            dir_handle
+                                .read_link_contents(&name)
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+                    scanned_entries.push(ScannedDirEntry {
+                        name,
+                        path: entry_path,
+                        meta,
+                        symlink_target,
+                        child_dir: None,
+                    });
+                }
+            }
+
+            Ok(ScannedDir {
+                new_handle,
+                entries: scanned_entries,
+            })
+        })
+        .await
+        .map_err(|e| {
+            wrap(io::Error::other(e), FsOperation::ReadDir, dir_path)
+        })??;
+
+        if let Some(handle) = scanned.new_handle {
+            self.store_dir_handle(id, handle);
+        }
+
+        let mut child_names = Vec::with_capacity(scanned.entries.len());
+        for entry in scanned.entries {
+            let ScannedDirEntry {
+                name,
+                path,
+                meta,
+                symlink_target,
+                child_dir,
+            } = entry;
+            let metadata = Self::cap_os_metadata(&meta);
+            let node = Self::build_node_from_parts(
+                name.clone(),
+                path,
+                metadata,
+                symlink_target,
+                Some(id),
+            );
+            if let Some(child_dir) = child_dir {
                 let child_id = self.register_node(node)?;
                 self.store_dir_handle(child_id, child_dir);
             } else {
-                let node = Self::build_node_pinned(
-                    &dir_handle,
-                    &name,
-                    &entry_path,
-                    &meta,
-                    Some(id),
-                );
                 self.register_node(node)?;
             }
             child_names.push(name);
@@ -2419,7 +2533,12 @@ async fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, ffi::OsStr, process};
+    use std::{
+        env,
+        ffi::OsStr,
+        process,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use super::*;
     use crate::atomic::TempTarget;
@@ -3236,6 +3355,44 @@ mod tests {
         let a_id = fs.resolve_path(&base.join("a.txt")).await.unwrap();
         let a_node = fs.get_node(a_id).unwrap();
         assert!(a_node.kind().is_file());
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn node_read_dir_yields_while_scanning() {
+        let base = temp_dir().join("node_readdir_yield");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let entries = 128;
+        for i in 0..entries {
+            fs_err::write(base.join(format!("entry_{i:03}.txt")), "x").unwrap();
+        }
+
+        let fs = LocalFs::new("node_test");
+        let did = fs.resolve_path(&base).await.unwrap();
+        let dir_id = DirId::<u64>::new(*did.get());
+
+        // A tight task queued before the scan must get polled while the scan
+        // awaits directory I/O on the blocking pool.
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_task = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                ticks_task.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        fs.read_dir_node(dir_id).await.unwrap();
+        let observed = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+        assert!(
+            observed > 0,
+            "other task made no progress while scanning the directory"
+        );
+        let node = fs.get_node(did).unwrap();
+        assert_eq!(node.kind().children().unwrap().len(), entries);
 
         fs_err::remove_dir_all(&base).ok();
     }
