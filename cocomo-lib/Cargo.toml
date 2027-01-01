@@ -64,4 +64,5 @@ tempfile.workspace = true
 tokio = { version = "1", features = ["io-util", "net", "time"] }
 
 [target."cfg(unix)".dependencies]
+nix = { version = "0.32", features = ["user"] }
 xattr = "1.7.0"

@@ -166,6 +166,10 @@ async fn sftp_read_node_contract() {
     temp_env::async_with_vars(
         [
             ("HOME", Some(home_dir.as_str())),
+            (
+                crate::sftp::TEST_TRUST_ANCHOR_HOME_ENV,
+                Some(home_dir.as_str()),
+            ),
             ("SSH_AUTH_SOCK", None::<&str>),
         ],
         async {

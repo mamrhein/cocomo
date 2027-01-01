@@ -306,9 +306,10 @@ impl TestFtpServer {
 /// subsystem (Ed25519 host key generated per server, never written to
 /// disk). Tests point [`SftpFs`](crate::sftp::SftpFs) at
 /// [`Self::config`] after placing [`Self::known_hosts_line`] in the
-/// `known_hosts` of a temporary `HOME` (the client verifies host keys
-/// against the real user file otherwise, which is neither hermetic nor
-/// reproducible).
+/// `known_hosts` of a temporary trust-anchor home (selected through
+/// [`TEST_TRUST_ANCHOR_HOME_ENV`](crate::sftp::TEST_TRUST_ANCHOR_HOME_ENV);
+/// the client verifies host keys against the real user file otherwise,
+/// which is neither hermetic nor reproducible).
 pub(crate) struct TestSftpServer {
     port: u16,
     known_hosts_line: String,
@@ -605,6 +606,10 @@ mod tests {
         temp_env::async_with_vars(
             [
                 ("HOME", Some(home_dir.as_str())),
+                (
+                    crate::sftp::TEST_TRUST_ANCHOR_HOME_ENV,
+                    Some(home_dir.as_str()),
+                ),
                 ("SSH_AUTH_SOCK", None::<&str>),
             ],
             async {

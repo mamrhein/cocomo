@@ -23,12 +23,21 @@
 //!
 //! # Host key verification
 //!
-//! The server host key is verified against the standard
-//! `~/.ssh/known_hosts` file. Unknown or changed keys are refused (fail
-//! closed), matching the default behaviour of `ssh`. Entries whose key blob
-//! cannot be parsed (e.g. OpenSSH post-quantum host keys such as
-//! `ssh-mldsa44-ed25519`, which `ssh-key` does not model yet) are skipped
-//! rather than failing the whole check, like OpenSSH does.
+//! The server host key is verified against `~/.ssh/known_hosts` and
+//! `~/.ssh/known_hosts2`. The `~/.ssh` directory is resolved from the passwd
+//! database for the current UID on Unix, so an untrusted `HOME` cannot
+//! redirect the trust anchors; non-Unix platforms use the platform
+//! known-folder lookup. Results from both files are merged with global
+//! precedence: a revocation error wins over an accepting entry, which wins
+//! over a changed-key error, which wins over an unknown host. Missing files
+//! are ignored and other read errors are propagated. `UserKnownHostsFile`
+//! and custom `ssh_config` locations are not supported.
+//!
+//! Unknown or changed keys are refused (fail closed), matching the default
+//! behaviour of `ssh`. Entries whose key blob cannot be parsed (e.g. OpenSSH
+//! post-quantum host keys such as `ssh-mldsa44-ed25519`, which `ssh-key`
+//! does not model yet) are skipped rather than failing the whole check, like
+//! OpenSSH does.
 //!
 //! # Authentication
 //!
@@ -58,6 +67,8 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(unix)]
+use nix::unistd::{Uid, User};
 use russh::{
     client::{self as ssh_client, Handler as SshHandler},
     keys::{
@@ -186,8 +197,8 @@ impl From<russh::Error> for SshHandlerError {
     }
 }
 
-/// SSH client handler that verifies the server host key against the
-/// standard `~/.ssh/known_hosts` file.
+/// SSH client handler that verifies the server host key against the user's
+/// `known_hosts` and `known_hosts2` files.
 struct HostKeyHandler {
     /// The host the connection is addressed to.
     host: String,
@@ -248,12 +259,52 @@ impl SshHandler for HostKeyHandler {
 // Lenient known_hosts verification
 // ---------------------------------------------------------------------------
 
+/// Known hosts files in `~/.ssh`, in OpenSSH's lookup order.
+const KNOWN_HOSTS_FILES: [&str; 2] = ["known_hosts", "known_hosts2"];
+
+/// Test-only environment variable redirecting the trust-anchor home.
+#[cfg(test)]
+pub(crate) const TEST_TRUST_ANCHOR_HOME_ENV: &str =
+    "COCOMO_TEST_TRUST_ANCHOR_HOME";
+
 /// Resolve the home directory holding the SSH trust-anchor files.
 ///
-/// Kept separate from default identity discovery so trust-anchor resolution
-/// can be hardened independently of the identity-file fallback.
+/// On Unix the home directory comes from the passwd database entry for the
+/// current UID rather than `HOME`, so an untrusted environment cannot
+/// redirect the trust anchors. Non-Unix platforms fall back to the platform
+/// known-folder lookup. Default identity discovery keeps using
+/// `dirs::home_dir` so existing overrides of `HOME` still work there.
 fn trust_anchor_home() -> Option<PathBuf> {
-    dirs::home_dir()
+    #[cfg(test)]
+    if let Some(home) = std::env::var_os(TEST_TRUST_ANCHOR_HOME_ENV) {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let uid = Uid::current();
+        match User::from_uid(uid) {
+            Ok(Some(user)) if !user.dir.as_os_str().is_empty() => {
+                Some(user.dir)
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        dirs::home_dir()
+    }
+}
+
+/// Format `host` and `port` the way OpenSSH records it in known hosts files:
+/// the bare host for port 22 and `[host]:port` otherwise.
+fn known_hosts_host_port(host: &str, port: u16) -> Cow<'_, str> {
+    if port == 22 {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(format!("[{host}]:{port}"))
+    }
 }
 
 /// Verify `pub_key` against the user's known hosts files.
@@ -276,27 +327,88 @@ async fn check_known_hosts(
 }
 
 /// Verify `pub_key` against the known hosts files in `ssh_dir`.
+///
+/// Both `known_hosts` and `known_hosts2` are consulted and their results
+/// merged with global precedence: revocation error, accept, changed-key
+/// error, unknown.
 async fn check_known_hosts_dir(
     host: &str,
     port: u16,
     pub_key: &PublicKey,
     ssh_dir: &Path,
 ) -> std::result::Result<bool, SshHandlerError> {
-    check_known_hosts_path(host, port, pub_key, &ssh_dir.join("known_hosts"))
-        .await
+    let host_port = known_hosts_host_port(host, port);
+    // Read all files before merging so an unreadable file is always
+    // reported, even when an earlier file already decides the outcome.
+    let mut outcomes = Vec::with_capacity(KNOWN_HOSTS_FILES.len());
+    for name in KNOWN_HOSTS_FILES {
+        let path = ssh_dir.join(name);
+        let outcome =
+            load_known_hosts_outcome(pub_key, &path, &host_port).await?;
+        outcomes.push((path, outcome));
+    }
+    let mut accepted = false;
+    let mut changed: Option<(&Path, usize)> = None;
+    for (path, outcome) in &outcomes {
+        match *outcome {
+            KnownHostsOutcome::Revoked { line_no } => {
+                return Err(revoked_key_error(&host_port, line_no, path));
+            }
+            KnownHostsOutcome::Accept => accepted = true,
+            KnownHostsOutcome::Changed { line_no } => {
+                if changed.is_none() {
+                    changed = Some((path, line_no));
+                }
+            }
+            KnownHostsOutcome::Unknown => {}
+        }
+    }
+    if accepted {
+        return Ok(true);
+    }
+    match changed {
+        Some((path, line_no)) => Err(changed_key_error(path, line_no)),
+        None => Ok(false),
+    }
 }
 
 /// Load the known hosts file at `path` off the async workers and verify
 /// `pub_key` against it.
+#[cfg(test)]
 async fn check_known_hosts_path(
     host: &str,
     port: u16,
     pub_key: &PublicKey,
     path: &Path,
 ) -> std::result::Result<bool, SshHandlerError> {
+    let host_port = known_hosts_host_port(host, port);
+    let outcome = load_known_hosts_outcome(pub_key, path, &host_port).await?;
+    match outcome {
+        KnownHostsOutcome::Unknown => Ok(false),
+        KnownHostsOutcome::Accept => Ok(true),
+        KnownHostsOutcome::Changed { line_no } => {
+            Err(changed_key_error(path, line_no))
+        }
+        KnownHostsOutcome::Revoked { line_no } => {
+            Err(revoked_key_error(&host_port, line_no, path))
+        }
+    }
+}
+
+/// Read `path` off the async workers and evaluate `pub_key` against it.
+///
+/// A missing file is treated as an unknown host; other read errors are
+/// propagated.
+async fn load_known_hosts_outcome(
+    pub_key: &PublicKey,
+    path: &Path,
+    host_port: &str,
+) -> std::result::Result<KnownHostsOutcome, SshHandlerError> {
     let contents = match fs_err::tokio::read_to_string(path).await {
         Ok(contents) => contents,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(KnownHostsOutcome::Unknown);
+        }
         Err(err) => {
             return Err(SshHandlerError(format!(
                 "cannot read {}: {err}",
@@ -304,7 +416,46 @@ async fn check_known_hosts_path(
             )));
         }
     };
-    check_known_hosts_contents(host, port, pub_key, path, &contents)
+    Ok(evaluate_known_hosts_contents(host_port, pub_key, &contents))
+}
+
+/// Verification outcome against a single known hosts file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KnownHostsOutcome {
+    /// No entry matched the host.
+    Unknown,
+    /// A matching entry accepts the presented key.
+    Accept,
+    /// A matching entry records a different key at `line_no`.
+    Changed {
+        /// One-based line number of the entry.
+        line_no: usize,
+    },
+    /// A matching `@revoked` entry refuses the presented key at `line_no`.
+    Revoked {
+        /// One-based line number of the entry.
+        line_no: usize,
+    },
+}
+
+/// Error returned when the presented key is revoked.
+fn revoked_key_error(
+    host_port: &str,
+    line_no: usize,
+    path: &Path,
+) -> SshHandlerError {
+    SshHandlerError(format!(
+        "key for {host_port} is revoked at line {line_no} of {}",
+        path.display()
+    ))
+}
+
+/// Error returned when a recorded key differs from the presented key.
+fn changed_key_error(path: &Path, line_no: usize) -> SshHandlerError {
+    SshHandlerError(format!(
+        "key changed, remove line {line_no} of {} to re-trust the server",
+        path.display()
+    ))
 }
 
 /// Verify `pub_key` against already-loaded known hosts `contents`.
@@ -313,6 +464,7 @@ async fn check_known_hosts_path(
 /// key, so a stale entry no longer masks a current one, and a changed-key
 /// error is only reported when no entry matches. `@revoked` entries win over
 /// any accepting entry, wherever they appear in the file.
+#[cfg(test)]
 fn check_known_hosts_contents(
     host: &str,
     port: u16,
@@ -320,12 +472,25 @@ fn check_known_hosts_contents(
     path: &Path,
     contents: &str,
 ) -> std::result::Result<bool, SshHandlerError> {
-    // OpenSSH records the bare host for port 22 and `[host]:port` otherwise.
-    let host_port = if port == 22 {
-        Cow::Borrowed(host)
-    } else {
-        Cow::Owned(format!("[{host}]:{port}"))
-    };
+    let host_port = known_hosts_host_port(host, port);
+    match evaluate_known_hosts_contents(&host_port, pub_key, contents) {
+        KnownHostsOutcome::Unknown => Ok(false),
+        KnownHostsOutcome::Accept => Ok(true),
+        KnownHostsOutcome::Changed { line_no } => {
+            Err(changed_key_error(path, line_no))
+        }
+        KnownHostsOutcome::Revoked { line_no } => {
+            Err(revoked_key_error(&host_port, line_no, path))
+        }
+    }
+}
+
+/// Evaluate `pub_key` against already-loaded known hosts `contents`.
+fn evaluate_known_hosts_contents(
+    host_port: &str,
+    pub_key: &PublicKey,
+    contents: &str,
+) -> KnownHostsOutcome {
     let mut match_line = None;
     let mut mismatch_line = None;
     for (idx, line) in contents.lines().enumerate() {
@@ -355,7 +520,7 @@ fn check_known_hosts_contents(
         else {
             continue;
         };
-        if !host_matches(hosts_field, &host_port) {
+        if !host_matches(hosts_field, host_port) {
             continue;
         }
         // Skip entries we cannot parse so that a single unsupported key
@@ -372,11 +537,7 @@ fn check_known_hosts_contents(
         match marker {
             Some(Marker::Revoked) => {
                 if matches {
-                    return Err(SshHandlerError(format!(
-                        "key for {host_port} is revoked at line {line_no} of \
-                         {}",
-                        path.display()
-                    )));
+                    return KnownHostsOutcome::Revoked { line_no };
                 }
             }
             Some(Marker::CertAuthority) => {
@@ -398,14 +559,11 @@ fn check_known_hosts_contents(
         }
     }
     if match_line.is_some() {
-        return Ok(true);
+        return KnownHostsOutcome::Accept;
     }
     match mismatch_line {
-        Some(line_no) => Err(SshHandlerError(format!(
-            "key changed, remove line {line_no} of {} to re-trust the server",
-            path.display()
-        ))),
-        None => Ok(false),
+        Some(line_no) => KnownHostsOutcome::Changed { line_no },
+        None => KnownHostsOutcome::Unknown,
     }
 }
 
@@ -2735,7 +2893,10 @@ mod tests {
         let home_dir = home.path().display().to_string();
 
         temp_env::async_with_vars(
-            [("HOME", Some(home_dir.as_str()))],
+            [
+                ("HOME", Some(home_dir.as_str())),
+                (TEST_TRUST_ANCHOR_HOME_ENV, Some(home_dir.as_str())),
+            ],
             async {
                 let mut handler = HostKeyHandler {
                     host: "example.com".to_string(),
