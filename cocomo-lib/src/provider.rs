@@ -1410,6 +1410,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tempfile::tempdir;
+    use zeroize::Zeroizing;
 
     use super::*;
     use crate::{
@@ -2168,7 +2169,10 @@ mod tests {
     }
 
     fn temp_store(dir: &std::path::Path) -> ProfileStore {
-        ProfileStore::new(dir.join("profiles.toml"), vec![0xA5u8; 32])
+        ProfileStore::new(
+            dir.join("profiles.toml"),
+            Zeroizing::new(vec![0xA5u8; 32]),
+        )
     }
 
     fn ftp_config(provider: &Provider) -> &FtpConfig {
@@ -2465,12 +2469,16 @@ mod tests {
     fn resolve_auto_match_skips_corrupt_unrelated_profile() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("profiles.toml");
-        let store = ProfileStore::new(path.clone(), vec![0xA5u8; 32]);
+        let store = ProfileStore::new(
+            path.clone(),
+            Zeroizing::new(vec![0xA5u8; 32]),
+        );
         store.add(ftp_profile()).unwrap();
         // A store with a foreign master key writes a profile whose secrets
         // `store` cannot decrypt. Its host differs from the resolved
         // endpoint, so it is never even a candidate.
-        let foreign = ProfileStore::new(path, vec![0x5Au8; 32]);
+        let foreign =
+            ProfileStore::new(path, Zeroizing::new(vec![0x5Au8; 32]));
         let mut corrupt = Profile::new("corrupt-other", ProviderType::Ftp);
         corrupt.set_setting("host".into(), "other.example.com".into());
         corrupt.secrets.set("password".into(), "unrelated".into());
@@ -2497,9 +2505,13 @@ mod tests {
         let path = dir.path().join("profiles.toml");
         // Write the profile with a foreign master key so that the store
         // used for resolution cannot decrypt its secrets.
-        let foreign = ProfileStore::new(path.clone(), vec![0x5Au8; 32]);
+        let foreign = ProfileStore::new(
+            path.clone(),
+            Zeroizing::new(vec![0x5Au8; 32]),
+        );
         foreign.add(ftp_profile()).unwrap();
-        let store = ProfileStore::new(path, vec![0xA5u8; 32]);
+        let store =
+            ProfileStore::new(path, Zeroizing::new(vec![0xA5u8; 32]));
         let error = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),

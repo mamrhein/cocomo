@@ -44,6 +44,7 @@ use std::{
     collections::BTreeMap,
     env, fmt, io,
     path::{Path, PathBuf},
+    str,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -59,6 +60,7 @@ use serde::{
 };
 use sha2::Sha256;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::{
     CompareConfig,
@@ -205,9 +207,10 @@ pub trait SecretState: private::Sealed {}
 ///
 /// This type implements neither `Serialize` nor `Deserialize`: plaintext can
 /// be read out of it explicitly, but never written out, so a decrypted
-/// profile cannot leak its values through a serializer by accident.
+/// profile cannot leak its values through a serializer by accident. Values
+/// are stored in [`Zeroizing`] wrappers so they are wiped when dropped.
 #[derive(Clone, Default, Eq, PartialEq)]
-pub struct PlainSecrets(BTreeMap<String, String>);
+pub struct PlainSecrets(BTreeMap<String, Zeroizing<String>>);
 
 impl private::Sealed for PlainSecrets {}
 impl SecretState for PlainSecrets {}
@@ -220,7 +223,11 @@ impl PlainSecrets {
 
     /// Create secrets from an existing map.
     pub fn from_map(map: BTreeMap<String, String>) -> Self {
-        Self(map)
+        Self(
+            map.into_iter()
+                .map(|(k, v)| (k, Zeroizing::new(v)))
+                .collect(),
+        )
     }
 
     /// Get a secret by key.
@@ -230,11 +237,11 @@ impl PlainSecrets {
 
     /// Set a secret.
     pub fn set(&mut self, key: String, value: String) {
-        self.0.insert(key, value);
+        self.0.insert(key, Zeroizing::new(value));
     }
 
     /// Remove a secret.
-    pub fn remove(&mut self, key: &str) -> Option<String> {
+    pub fn remove(&mut self, key: &str) -> Option<Zeroizing<String>> {
         self.0.remove(key)
     }
 
@@ -259,7 +266,7 @@ impl PlainSecrets {
     }
 
     /// Convert into the inner map.
-    pub fn into_inner(self) -> BTreeMap<String, String> {
+    pub fn into_inner(self) -> BTreeMap<String, Zeroizing<String>> {
         self.0
     }
 }
@@ -369,23 +376,27 @@ impl EncryptedSecrets {
                 aad: k.as_bytes(),
             };
 
-            let plaintext = cipher.decrypt(&nonce, payload).map_err(|e| {
-                ProfileError::DecryptionFailed {
-                    profile_id: profile_id.to_string(),
-                    reason: e.to_string(),
-                }
-            })?;
+            let plaintext =
+                Zeroizing::new(cipher.decrypt(&nonce, payload).map_err(
+                    |e| ProfileError::DecryptionFailed {
+                        profile_id: profile_id.to_string(),
+                        reason: e.to_string(),
+                    },
+                )?);
 
-            let value = String::from_utf8(plaintext).map_err(|_| {
+            let decoded = str::from_utf8(&plaintext).map_err(|_| {
                 ProfileError::DecryptionFailed {
                     profile_id: profile_id.to_string(),
                     reason: "decrypted secret is not valid UTF-8".into(),
                 }
             })?;
-            decrypted.insert(k.clone(), value);
+            decrypted.insert(
+                k.clone(),
+                Zeroizing::new(decoded.to_owned()),
+            );
         }
 
-        Ok(PlainSecrets::from_map(decrypted))
+        Ok(PlainSecrets(decrypted))
     }
 }
 
@@ -636,7 +647,7 @@ pub struct ProfileStore {
     /// Path to the profiles TOML file.
     pub(crate) store_path: PathBuf,
     /// Master key for encrypting/decrypting secrets.
-    master_key: Vec<u8>,
+    master_key: Zeroizing<Vec<u8>>,
 }
 
 impl ProfileStore {
@@ -648,7 +659,10 @@ impl ProfileStore {
     /// # Panics
     ///
     /// Panics if `master_key` is shorter than 32 bytes.
-    pub fn new(store_path: PathBuf, master_key: Vec<u8>) -> Self {
+    pub fn new(
+        store_path: PathBuf,
+        master_key: Zeroizing<Vec<u8>>,
+    ) -> Self {
         assert!(
             master_key.len() >= 32,
             "master key must be at least 32 bytes"
@@ -798,40 +812,42 @@ impl ProfileStore {
     // ── Encryption helpers ──
 
     /// Derive a per-profile encryption key using HKDF-SHA256.
-    fn derive_key(&self, profile_id: &str) -> Key {
+    fn derive_key(&self, profile_id: &str) -> Zeroizing<[u8; 32]> {
         let hkdf = Hkdf::<Sha256>::new(
             Some(KEY_DERIVATION_SALT),
             &self.master_key,
         );
-        let mut key = [0u8; 32];
-        hkdf.expand(profile_id.as_bytes(), &mut key)
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(profile_id.as_bytes(), &mut *key)
             .expect("32 bytes is a valid HKDF output length");
-        key.into()
+        key
     }
 
     /// Derive a per-profile key with the legacy HMAC-SHA256 scheme.
     ///
     /// Only used to read v1 ciphertexts; new encryptions always use
     /// [`Self::derive_key`].
-    fn legacy_derive_key(&self, profile_id: &str) -> Key {
+    fn legacy_derive_key(&self, profile_id: &str) -> Zeroizing<[u8; 32]> {
         let mut mac: HmacSha256 = KeyInit::new_from_slice(&self.master_key)
             .expect("HMAC can accept keys of any size");
         mac.update(profile_id.as_bytes());
         let result = mac.finalize().into_bytes();
         // Truncate to 32 bytes for the ChaCha20 key.
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&result[..32]);
-        key.into()
+        key
     }
 
     /// Cipher for one profile, derived from the master key.
     fn cipher(&self, profile_id: &str) -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new(&self.derive_key(profile_id))
+        let key = self.derive_key(profile_id);
+        ChaCha20Poly1305::new(&Key::from(*key))
     }
 
     /// Cipher for decrypting legacy v1 ciphertext of one profile.
     fn legacy_cipher(&self, profile_id: &str) -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new(&self.legacy_derive_key(profile_id))
+        let key = self.legacy_derive_key(profile_id);
+        ChaCha20Poly1305::new(&Key::from(*key))
     }
 
     /// Turn a profile with plaintext secrets into one that can be stored.
@@ -1079,7 +1095,7 @@ impl CompareFile {
 /// `master_key` entry of `config.toml`, and finally generates a fresh
 /// random key that is persisted to `config.toml` (with owner-only
 /// permissions) so encrypted secrets stay decryptable on the next run.
-pub fn default_master_key() -> ProfileResult<Vec<u8>> {
+pub fn default_master_key() -> ProfileResult<Zeroizing<Vec<u8>>> {
     read_master_key(&default_config_path())
 }
 
@@ -1089,24 +1105,32 @@ pub fn default_master_key() -> ProfileResult<Vec<u8>> {
 /// nor the file provides one. Failing to persist that fresh key is an
 /// error: secrets encrypted with an ephemeral key could not be decrypted
 /// on the next run, so the user has to learn about it now.
-fn read_master_key(config_path: &Path) -> ProfileResult<Vec<u8>> {
-    if let Ok(hex_key) = env::var(MASTER_KEY_ENV)
-        && let Ok(bytes) = hex::decode(&hex_key)
-        && bytes.len() >= 32
-    {
-        return Ok(bytes);
+fn read_master_key(
+    config_path: &Path,
+) -> ProfileResult<Zeroizing<Vec<u8>>> {
+    if let Ok(hex_key) = env::var(MASTER_KEY_ENV) {
+        let hex_key = Zeroizing::new(hex_key);
+        if let Ok(bytes) = hex::decode(&*hex_key) {
+            let bytes = Zeroizing::new(bytes);
+            if bytes.len() >= 32 {
+                return Ok(bytes);
+            }
+        }
     }
 
     let config = read_config(config_path)?;
-    if let Some(hex_key) = config.master_key
-        && let Ok(bytes) = hex::decode(&hex_key)
-        && bytes.len() >= 32
-    {
-        return Ok(bytes);
+    if let Some(hex_key) = config.master_key {
+        let hex_key = Zeroizing::new(hex_key);
+        if let Ok(bytes) = hex::decode(&*hex_key) {
+            let bytes = Zeroizing::new(bytes);
+            if bytes.len() >= 32 {
+                return Ok(bytes);
+            }
+        }
     }
 
-    let mut key = vec![0u8; 32];
-    SysRng.try_fill_bytes(&mut key).map_err(|e| {
+    let mut key = Zeroizing::new(vec![0u8; 32]);
+    SysRng.try_fill_bytes(key.as_mut_slice()).map_err(|e| {
         ProfileError::EntropyUnavailable {
             reason: e.to_string(),
         }
@@ -1149,7 +1173,8 @@ fn write_config(config_path: &Path, config: &ConfigFile) -> ProfileResult<()> {
 /// preserved.
 fn write_master_key(config_path: &Path, key: &[u8]) -> ProfileResult<()> {
     let mut config = read_config(config_path)?;
-    config.master_key = Some(hex::encode(key));
+    let hex_key = Zeroizing::new(hex::encode(key));
+    config.master_key = Some(hex_key.to_string());
     write_config(config_path, &config)
 }
 
@@ -1416,7 +1441,7 @@ mod tests {
         let dir = std::env::temp_dir()
             .join(format!("cocomo-profile-test-{}", std::process::id()));
         let path = dir.join("profiles.toml");
-        let key = vec![0xAB; 32];
+        let key = Zeroizing::new(vec![0xAB; 32]);
         let store = ProfileStore::new(path.clone(), key);
         (store, dir)
     }
@@ -1475,9 +1500,25 @@ mod tests {
         assert!(!secrets.is_empty());
 
         let removed = secrets.remove("token");
-        assert_eq!(removed, Some("abc123".to_string()));
+        assert_eq!(removed.as_deref().map(String::as_str), Some("abc123"));
         assert_eq!(secrets.len(), 1);
         assert!(!secrets.contains_key("token"));
+    }
+
+    #[test]
+    fn plain_secrets_release_zeroizing_values() {
+        let map = BTreeMap::from([
+            ("a".to_string(), "one".to_string()),
+            ("b".to_string(), "two".to_string()),
+        ]);
+        let mut secrets = PlainSecrets::from_map(map);
+        let removed: Option<Zeroizing<String>> = secrets.remove("a");
+        assert_eq!(removed.as_deref().map(String::as_str), Some("one"));
+        secrets.set("c".into(), "three".into());
+
+        let inner: BTreeMap<String, Zeroizing<String>> = secrets.into_inner();
+        assert_eq!(inner["b"].as_str(), "two");
+        assert_eq!(inner["c"].as_str(), "three");
     }
 
     #[test]
@@ -1772,7 +1813,7 @@ mod tests {
         let dir = std::env::temp_dir()
             .join(format!("cocomo-persist-test-{}", std::process::id()));
         let path = dir.join("profiles.toml");
-        let key = vec![0xCD; 32];
+        let key = Zeroizing::new(vec![0xCD; 32]);
 
         // Create profiles in one store instance.
         {
@@ -1821,7 +1862,7 @@ mod tests {
     fn master_key_too_short_panics() {
         let dir = std::env::temp_dir().join("cocomo-short-key-test");
         let path = dir.join("profiles.toml");
-        let short_key = vec![0u8; 16]; // Too short.
+        let short_key = Zeroizing::new(vec![0u8; 16]); // Too short.
 
         let result = std::panic::catch_unwind(|| {
             ProfileStore::new(path, short_key);
@@ -2026,8 +2067,8 @@ mod tests {
     fn default_master_key_from_env() {
         let hex_key = "aa".repeat(32);
         temp_env::with_var(MASTER_KEY_ENV, Some(&hex_key), || {
-            let key = default_master_key().unwrap();
-            assert_eq!(key, vec![0xAAu8; 32]);
+            let key: Zeroizing<Vec<u8>> = default_master_key().unwrap();
+            assert_eq!(key.as_slice(), &[0xAAu8; 32]);
         });
     }
 
@@ -2062,8 +2103,8 @@ mod tests {
                 let hex_key = "bb".repeat(32);
                 temp_env::with_var(MASTER_KEY_ENV, Some(&hex_key), || {
                     assert_eq!(
-                        default_master_key().unwrap(),
-                        vec![0xBBu8; 32]
+                        default_master_key().unwrap().as_slice(),
+                        &[0xBBu8; 32]
                     );
                 });
             },
@@ -2079,7 +2120,10 @@ mod tests {
             format!("master_key = \"{}\"", hex::encode([0x42u8; 32])),
         )
         .unwrap();
-        assert_eq!(read_master_key(&path).unwrap(), vec![0x42u8; 32]);
+        assert_eq!(
+            read_master_key(&path).unwrap().as_slice(),
+            &[0x42u8; 32]
+        );
     }
 
     #[test]
@@ -2331,7 +2375,10 @@ mod tests {
         // A nested store path: the whole chain must end up private, since it
         // is about to receive the master key and the encrypted secrets.
         let store_path = dir.path().join("state").join("profiles.toml");
-        let store = ProfileStore::new(store_path.clone(), vec![0xAB; 32]);
+        let store = ProfileStore::new(
+            store_path.clone(),
+            Zeroizing::new(vec![0xAB; 32]),
+        );
         store
             .add(Profile::new("dir-perm", ProviderType::Local))
             .unwrap();
@@ -2391,7 +2438,10 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let store_path = dir.path().join("profiles.toml");
-        let store = ProfileStore::new(store_path.clone(), vec![0xAB; 32]);
+        let store = ProfileStore::new(
+            store_path.clone(),
+            Zeroizing::new(vec![0xAB; 32]),
+        );
         store
             .add(Profile::new("keep-me", ProviderType::Local))
             .unwrap();
@@ -2617,7 +2667,7 @@ mod tests {
         );
         let mut expected = [0u8; 32];
         hkdf.expand(b"my-profile", &mut expected).unwrap();
-        assert_eq!(store.derive_key("my-profile"), Key::from(expected));
+        assert_eq!(*store.derive_key("my-profile"), expected);
 
         cleanup(&dir);
     }

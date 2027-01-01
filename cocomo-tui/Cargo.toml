@@ -22,6 +22,7 @@ regex = "1"
 textwrap = "0.16"
 thiserror.workspace = true
 tokio.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 ratatui-kit = { version = "0.12", features = ["full", "test-util"] }

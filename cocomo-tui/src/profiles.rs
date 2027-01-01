@@ -22,6 +22,8 @@
 
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroizing;
+
 use cocomo_lib::{
     PlainProfile, ProfileError, ProfileStore, StoredProfile,
     default_master_key, default_store_path,
@@ -36,7 +38,7 @@ pub struct ProfileManager {
     path: PathBuf,
     /// Test seam: an explicit master key instead of the environment
     /// resolution, so unit tests never touch `COCOMO_MASTER_KEY`.
-    key: Option<Vec<u8>>,
+    key: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl ProfileManager {
@@ -62,7 +64,7 @@ impl ProfileManager {
     pub(crate) fn new_with_key(path: PathBuf, key: Vec<u8>) -> Self {
         Self {
             path,
-            key: Some(key),
+            key: Some(Zeroizing::new(key)),
         }
     }
 
@@ -170,7 +172,10 @@ mod tests {
     }
 
     fn store(dir: &TempDir) -> ProfileStore {
-        ProfileStore::new(dir.path().join("profiles.toml"), vec![0xaau8; 32])
+        ProfileStore::new(
+            dir.path().join("profiles.toml"),
+            Zeroizing::new(vec![0xaau8; 32]),
+        )
     }
 
     #[test]
