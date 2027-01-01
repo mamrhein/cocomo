@@ -369,6 +369,17 @@ impl Endpoint {
         if provider == Url::LOCAL_SCHEME || provider == "local" {
             return Ok(Self::local(path));
         }
+        Self::from_remote_ref(provider, profile, path, prompter).await
+    }
+
+    /// Rebuild a remote endpoint from the provider reference, profile,
+    /// and path recorded in a saved session.
+    async fn from_remote_ref(
+        provider: &str,
+        profile: Option<&str>,
+        path: PathBuf,
+        prompter: &dyn Prompter,
+    ) -> Result<Self, ResolverError> {
         let mut url = Url::parse(provider)?;
         if url.scheme == Url::ZIP_SCHEME {
             // The ref carries the archive path; the saved path is the
@@ -551,6 +562,65 @@ fn zip_entry(path: PathBuf) -> Option<PathBuf> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Local endpoint scope
+// ---------------------------------------------------------------------------
+
+/// An explicit local endpoint scope: the local provider instance shared
+/// by every endpoint created through this handle.
+///
+/// Clones share one [`LocalFs`] instance and therefore one node cache,
+/// path index, and tombstone table. Independent scopes own independent
+/// state, so node IDs, cached hashes, and tombstones never leak between
+/// applications, windows, or sessions.
+#[derive(Clone)]
+pub struct LocalEndpoints {
+    fs: Arc<Provider>,
+}
+
+impl LocalEndpoints {
+    /// Create a new local scope with its own provider instance.
+    pub fn new() -> Self {
+        Self {
+            fs: Arc::new(Provider::Local(LocalFs::new("local"))),
+        }
+    }
+
+    /// A local endpoint at `path` on this scope's provider.
+    pub fn endpoint(&self, path: impl Into<PathBuf>) -> Endpoint {
+        Endpoint {
+            fs: self.fs.clone(),
+            url: Url::from_path(path.into()),
+            profile: None,
+        }
+    }
+
+    /// Rebuild an endpoint from the provider reference, profile, and path
+    /// recorded in a saved session.
+    ///
+    /// Local references resolve on this scope's provider; remote
+    /// references resolve credentials through `prompter` exactly like
+    /// [`Endpoint::from_ref`].
+    pub async fn from_ref(
+        &self,
+        provider: &str,
+        profile: Option<&str>,
+        path: PathBuf,
+        prompter: &dyn Prompter,
+    ) -> Result<Endpoint, ResolverError> {
+        if provider == Url::LOCAL_SCHEME || provider == "local" {
+            return Ok(self.endpoint(path));
+        }
+        Endpoint::from_remote_ref(provider, profile, path, prompter).await
+    }
+}
+
+impl Default for LocalEndpoints {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Endpoint")
@@ -576,7 +646,11 @@ mod tests {
     use std::{cell::Cell, convert::Infallible};
 
     use super::*;
-    use crate::{NullPrompter, fs::NodeFileSystem};
+    use crate::{
+        NullPrompter,
+        error::FsError,
+        fs::{NodeFileSystem, WritableFileSystem},
+    };
 
     #[test]
     fn pair_title_joins_the_entry_names() {
@@ -1081,5 +1155,84 @@ mod tests {
         assert!(root.same_provider(&child));
         assert_eq!(child.path(), Path::new("/a/b/c"));
         assert_eq!(child.parent().unwrap(), root);
+    }
+
+    #[test]
+    fn endpoints_from_one_scope_share_one_provider() {
+        let scope = LocalEndpoints::new();
+        let left = scope.endpoint("/a");
+        let right = scope.endpoint("/b");
+        assert!(left.same_provider(&right));
+        assert!(left.is_local());
+        assert!(left.same_provider(&scope.clone().endpoint("/c")));
+    }
+
+    #[test]
+    fn separate_scopes_do_not_share_a_provider() {
+        let first = LocalEndpoints::new();
+        let second = LocalEndpoints::default();
+        assert!(!first.endpoint("/a").same_provider(&second.endpoint("/b")));
+    }
+
+    #[tokio::test]
+    async fn scopes_do_not_share_node_ids_hashes_or_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        fs_err::write(&file, "content").unwrap();
+
+        let first_scope = LocalEndpoints::new();
+        let second_scope = LocalEndpoints::new();
+        let fresh_scope = LocalEndpoints::new();
+
+        let first = first_scope.endpoint(&file);
+        let second = second_scope.endpoint(&file);
+        let first_id = first.fs().resolve_path(&file).await.unwrap();
+        let second_id = second.fs().resolve_path(&file).await.unwrap();
+
+        // A node ID allocated in one scope's cache is unknown to another.
+        assert!(matches!(
+            fresh_scope.endpoint(&file).fs().get_node(first_id),
+            Err(FsError::NotFound { .. })
+        ));
+
+        // Cached hashes stay local to the scope that set them.
+        first
+            .fs()
+            .set_node_hash(first_id, "hash-first".into())
+            .unwrap();
+        assert_eq!(
+            first.fs().get_node(first_id).unwrap().cached_hash(),
+            Some("hash-first")
+        );
+        assert_eq!(
+            second.fs().get_node(second_id).unwrap().cached_hash(),
+            None
+        );
+
+        // Tombstoning in one scope leaves the other scope's cache intact.
+        first.fs().remove_node(first_id).await.unwrap();
+        assert!(matches!(
+            first.fs().get_node(first_id),
+            Err(FsError::StaleNode)
+        ));
+        let second_node = second.fs().get_node(second_id).unwrap();
+        assert!(!second_node.is_deleted());
+        assert_eq!(second_node.cached_hash(), None);
+    }
+
+    #[tokio::test]
+    async fn local_from_ref_uses_the_calling_scope() {
+        for provider in ["local", "file"] {
+            let scope = LocalEndpoints::new();
+            let other = LocalEndpoints::new();
+            let endpoint = scope
+                .from_ref(provider, None, "/x/y".into(), &NullPrompter)
+                .await
+                .unwrap();
+            assert!(endpoint.is_local());
+            assert_eq!(endpoint.path(), Path::new("/x/y"));
+            assert!(endpoint.same_provider(&scope.endpoint("/other")));
+            assert!(!endpoint.same_provider(&other.endpoint("/other")));
+        }
     }
 }

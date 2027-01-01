@@ -159,9 +159,9 @@ pub use provider::{
 };
 pub use report::entry_to_json;
 pub use resolver::{
-    Endpoint, EndpointIdentity, EndpointPair, ResolvedEndpoint, ResolverError,
-    endpoint_identity, endpoint_pair_with, provider_path, resolve_endpoint,
-    resolve_endpoint_pair, resolve_provider,
+    Endpoint, EndpointIdentity, EndpointPair, LocalEndpoints,
+    ResolvedEndpoint, ResolverError, endpoint_identity, endpoint_pair_with,
+    provider_path, resolve_endpoint, resolve_endpoint_pair, resolve_provider,
 };
 pub use scan::{
     ScanConfig, ScanEntry, ScanResult, ScanWarning, resolve_final_target,
