@@ -175,8 +175,8 @@ impl NodeCache {
 
     /// Tombstone and remove the cache entries for `path` and all its
     /// descendants. Prefix matching is component-aware, so `/a/foobar` is
-    /// not treated as a descendant of `/a/foo`.
-    pub(crate) fn remove_subtree(&self, path: &Path) {
+    /// not treated as a descendant of `/a/foo`. Returns the IDs removed.
+    pub(crate) fn remove_subtree(&self, path: &Path) -> Vec<u64> {
         let mut inner = self.inner.write();
         let victims: Vec<u64> = inner
             .path_to_id
@@ -184,14 +184,15 @@ impl NodeCache {
             .filter(|(p, _)| p.as_path() == path || p.starts_with(path))
             .map(|(_, &id)| id)
             .collect();
-        for victim in victims {
-            if let Some(arc) = inner.nodes.get_mut(&victim) {
+        for victim in &victims {
+            if let Some(arc) = inner.nodes.get_mut(victim) {
                 Arc::make_mut(arc).set_deleted();
             }
         }
         inner
             .path_to_id
             .retain(|p, _| !(p.as_path() == path || p.starts_with(path)));
+        victims
     }
 
     /// Re-key a single renamed node from `old` to `new` under `id`, updating

@@ -13,7 +13,7 @@
 use std::{
     collections::HashMap,
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -25,8 +25,14 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions as CapOpenOptions},
+};
 use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, stream};
+use parking_lot::RwLock;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::{
@@ -151,6 +157,8 @@ pub struct LocalFs {
     fs_id: FileSystemId<u64>,
     /// Node ID cache keyed by path and ID.
     cache: NodeCache,
+    /// Pinned directory handles keyed by directory node ID.
+    handles: RwLock<HashMap<u64, Arc<Dir>>>,
 }
 
 impl LocalFs {
@@ -175,6 +183,7 @@ impl LocalFs {
             key,
             fs_id: FileSystemId::new(fs_id),
             cache: NodeCache::new(),
+            handles: RwLock::new(HashMap::new()),
         }
     }
 
@@ -200,6 +209,26 @@ impl LocalFs {
         }
     }
 
+    /// Build crate [`Metadata`] from capability-based OS metadata.
+    fn cap_os_metadata(meta: &cap_std::fs::Metadata) -> Metadata {
+        let (ino, dev) = platform_ids_cap(meta);
+        let perms = platform_permissions_cap(meta);
+        let created = meta
+            .created()
+            .ok()
+            .map(|t| DateTime::<Utc>::from(t.into_std()));
+        Metadata {
+            size: meta.len(),
+            created,
+            modified: to_utc(meta.modified().ok().map(|t| t.into_std())),
+            is_dir: meta.is_dir(),
+            is_symlink: meta.is_symlink(),
+            inode: Some(ino),
+            device_id: Some(dev),
+            permissions: perms,
+        }
+    }
+
     /// Refresh the cached metadata of a node from a fresh stat of its
     /// path.
     ///
@@ -211,6 +240,29 @@ impl LocalFs {
         self.cache.modify(id, |node| node.set_metadata(metadata));
     }
 
+    /// Build a [`Node`] from already extracted metadata and symlink target.
+    fn build_node_from_parts(
+        name: OsString,
+        path: PathBuf,
+        metadata: Metadata,
+        symlink_target: Option<PathBuf>,
+        parent_id: Option<u64>,
+    ) -> Node {
+        if metadata.is_symlink {
+            Node::symlink(
+                name,
+                path,
+                metadata,
+                SymlinkTarget::new(symlink_target.unwrap_or_default()),
+            )
+            .with_parent(parent_id)
+        } else if metadata.is_dir {
+            Node::directory(name, path, metadata).with_parent(parent_id)
+        } else {
+            Node::file(name, path, metadata).with_parent(parent_id)
+        }
+    }
+
     /// Build a [`Node`] from OS metadata.
     fn build_node(
         path: &Path,
@@ -219,26 +271,422 @@ impl LocalFs {
     ) -> Node {
         let name = path.file_name().map(OsString::from).unwrap_or_default();
         let metadata = Self::os_metadata(meta);
-
-        if meta.file_type().is_symlink() {
-            let target_path = fs::read_link(path).unwrap_or_else(|_| {
+        let symlink_target = if meta.file_type().is_symlink() {
+            Some(fs::read_link(path).unwrap_or_else(|_| {
                 // If we can't read the link target, store an empty path.
                 PathBuf::new()
-            });
-            Node::symlink(
-                name,
-                path.to_path_buf(),
-                metadata,
-                SymlinkTarget::new(target_path),
-            )
-            .with_parent(parent_id)
-        } else if meta.is_dir() {
-            Node::directory(name, path.to_path_buf(), metadata)
-                .with_parent(parent_id)
+            }))
         } else {
-            Node::file(name, path.to_path_buf(), metadata)
-                .with_parent(parent_id)
+            None
+        };
+        Self::build_node_from_parts(
+            name,
+            path.to_path_buf(),
+            metadata,
+            symlink_target,
+            parent_id,
+        )
+    }
+
+    /// Build a [`Node`] from metadata obtained relative to a pinned
+    /// directory handle.
+    fn build_node_pinned(
+        parent: &Dir,
+        name: &OsStr,
+        path: &Path,
+        meta: &cap_std::fs::Metadata,
+        parent_id: Option<u64>,
+    ) -> Node {
+        let metadata = Self::cap_os_metadata(meta);
+        let symlink_target = if metadata.is_symlink {
+            Some(parent.read_link_contents(name).unwrap_or_default())
+        } else {
+            None
+        };
+        Self::build_node_from_parts(
+            name.to_os_string(),
+            path.to_path_buf(),
+            metadata,
+            symlink_target,
+            parent_id,
+        )
+    }
+
+    /// Return the pinned directory handle for node `id`, if present.
+    fn dir_handle(&self, id: u64) -> Option<Arc<Dir>> {
+        self.handles.read().get(&id).cloned()
+    }
+
+    /// Store `dir` as the pinned handle for node `id`.
+    fn store_dir_handle(&self, id: u64, dir: Arc<Dir>) {
+        self.handles.write().insert(id, dir);
+    }
+
+    /// Drop the pinned handle for node `id`.
+    fn remove_dir_handle(&self, id: u64) {
+        self.handles.write().remove(&id);
+    }
+
+    /// Drop pinned handles for all nodes in `ids`.
+    fn remove_dir_handles(&self, ids: impl IntoIterator<Item = u64>) {
+        let mut handles = self.handles.write();
+        for id in ids {
+            handles.remove(&id);
         }
+    }
+
+    /// Cache a newly built node or refresh the metadata of an existing
+    /// one, preserving the node identity.
+    fn register_node(&self, node: Node) -> Result<u64> {
+        let path = node.path().to_path_buf();
+        if let Some(id) = self.cache.lookup_path(&path) {
+            match self.cache.get(id) {
+                Some(existing) if existing.is_deleted() => {
+                    return Err(FsError::StaleNode);
+                }
+                Some(_) => {
+                    let metadata = node.metadata().clone();
+                    self.cache.modify(id, |n| n.set_metadata(metadata));
+                    return Ok(id);
+                }
+                None => return Err(FsError::not_found(path)),
+            }
+        }
+        Ok(self.cache.cache_node(node))
+    }
+
+    /// Return the pinned directory handle for directory node `id`.
+    fn dir_handle_for_node(&self, id: u64, node: &Node) -> Result<Arc<Dir>> {
+        if let Some(handle) = self.dir_handle(id) {
+            return Ok(handle);
+        }
+        let (parent, name) = self.pinned_parent(node)?;
+        let dir = parent.open_dir_nofollow(&name).map_err(|e| {
+            wrap(e, FsOperation::ReadDir, node.path().to_path_buf())
+        })?;
+        let handle = Arc::new(dir);
+        self.store_dir_handle(id, Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    /// Return the pinned parent directory handle and entry name for `node`.
+    fn pinned_parent(&self, node: &Node) -> Result<(Arc<Dir>, OsString)> {
+        let parent_id = node.parent().ok_or_else(|| FsError::Io {
+            operation: FsOperation::Resolve,
+            path: node.path().to_path_buf(),
+            message: "node has no pinned parent directory".into(),
+        })?;
+        let parent =
+            self.dir_handle(parent_id).ok_or_else(|| FsError::Io {
+                operation: FsOperation::Resolve,
+                path: node.path().to_path_buf(),
+                message: "parent directory handle is not pinned".into(),
+            })?;
+        Ok((parent, node.name().clone()))
+    }
+
+    /// Open `node` for reading relative to its pinned parent without
+    /// following a symlink at the final component.
+    fn open_pinned_read(&self, node: &Node) -> Result<tokio::fs::File> {
+        let mut options = CapOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let (parent, name) = self.pinned_parent(node)?;
+        let file = parent.open_with(&name, &options).map_err(|e| {
+            wrap(e, FsOperation::Open, node.path().to_path_buf())
+        })?;
+        Ok(tokio::fs::File::from_std(file.into_std()))
+    }
+
+    /// Open `node` for appending relative to its pinned parent without
+    /// following a symlink at the final component.
+    fn open_pinned_append(&self, node: &Node) -> Result<tokio::fs::File> {
+        let mut options = CapOpenOptions::new();
+        options.append(true).create(true).follow(FollowSymlinks::No);
+        let (parent, name) = self.pinned_parent(node)?;
+        match parent.open_with(&name, &options) {
+            Ok(file) => Ok(tokio::fs::File::from_std(file.into_std())),
+            Err(e) => Err(Self::pinned_destination_error(
+                &parent,
+                &name,
+                e,
+                node.path(),
+                FsOperation::Write,
+            )),
+        }
+    }
+
+    /// Map a failed destination open relative to a pinned directory to a
+    /// structured error, reporting a symlink at `name` as
+    /// [`FsError::SymlinkNotAllowed`].
+    fn pinned_destination_error(
+        parent: &Dir,
+        name: &OsStr,
+        e: io::Error,
+        path: &Path,
+        op: FsOperation,
+    ) -> FsError {
+        let is_symlink = parent
+            .symlink_metadata(name)
+            .map(|m| m.is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            FsError::SymlinkNotAllowed {
+                operation: op,
+                path: path.to_path_buf(),
+            }
+        } else {
+            wrap(e, op, path.to_path_buf())
+        }
+    }
+
+    /// Resolve `abs` by walking from a root directory handle with
+    /// no-follow directory opens, caching and pinning each directory
+    /// encountered along the way.
+    fn resolve_absolute(&self, abs: &Path) -> Result<NodeId<u64>> {
+        let root_path = abs.ancestors().last().unwrap_or(Path::new("/"));
+        let root_dir = Arc::new(
+            Dir::open_ambient_dir(root_path, ambient_authority()).map_err(
+                |e| wrap(e, FsOperation::Resolve, abs.to_path_buf()),
+            )?,
+        );
+        let root_meta = root_dir.dir_metadata().map_err(|e| {
+            wrap(e, FsOperation::Resolve, root_path.to_path_buf())
+        })?;
+        let root_node = Self::build_node_pinned(
+            &root_dir,
+            OsStr::new(""),
+            root_path,
+            &root_meta,
+            None,
+        );
+        let mut current_id = self.register_node(root_node)?;
+        self.store_dir_handle(current_id, Arc::clone(&root_dir));
+
+        let rel = abs.strip_prefix(root_path).map_err(|e| {
+            wrap(io::Error::other(e), FsOperation::Resolve, abs.to_path_buf())
+        })?;
+        let components: Vec<OsString> = rel
+            .components()
+            .map(|comp| match comp {
+                Component::Normal(name) => Ok(name.to_os_string()),
+                Component::CurDir => Ok(OsString::new()),
+                _ => Err(wrap(
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid path component",
+                    ),
+                    FsOperation::Resolve,
+                    abs.to_path_buf(),
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let components: Vec<OsString> =
+            components.into_iter().filter(|c| !c.is_empty()).collect();
+
+        let mut current_dir = root_dir;
+        let mut current_path = root_path.to_path_buf();
+        for (idx, name) in components.iter().enumerate() {
+            let is_last = idx + 1 == components.len();
+            let next_path = current_path.join(name);
+            let meta = current_dir.symlink_metadata(name).map_err(|e| {
+                wrap(e, FsOperation::Resolve, next_path.clone())
+            })?;
+            if meta.is_dir() {
+                let child_dir =
+                    Arc::new(current_dir.open_dir_nofollow(name).map_err(
+                        |e| wrap(e, FsOperation::Resolve, next_path.clone()),
+                    )?);
+                let child_meta = child_dir.dir_metadata().map_err(|e| {
+                    wrap(e, FsOperation::Resolve, next_path.clone())
+                })?;
+                let node = Self::build_node_pinned(
+                    &current_dir,
+                    name,
+                    &next_path,
+                    &child_meta,
+                    Some(current_id),
+                );
+                let id = self.register_node(node)?;
+                self.store_dir_handle(id, Arc::clone(&child_dir));
+                current_id = id;
+                current_dir = child_dir;
+                current_path = next_path;
+            } else if is_last {
+                let node = Self::build_node_pinned(
+                    &current_dir,
+                    name,
+                    &next_path,
+                    &meta,
+                    Some(current_id),
+                );
+                let id = self.register_node(node)?;
+                return Ok(NodeId::new(id));
+            } else {
+                return Err(wrap(
+                    io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "not a directory",
+                    ),
+                    FsOperation::Resolve,
+                    next_path,
+                ));
+            }
+        }
+        Ok(NodeId::new(current_id))
+    }
+
+    /// Resolve `target` relative to a pinned directory, following `.` and
+    /// `..` against the pinned handles rather than the ambient path.
+    fn resolve_relative_from(
+        &self,
+        start_id: u64,
+        start_dir: Arc<Dir>,
+        start_path: &Path,
+        target: &Path,
+    ) -> Result<NodeId<u64>> {
+        let components: Vec<Component<'_>> = target.components().collect();
+        let mut current_id = start_id;
+        let mut current_dir = start_dir;
+        let mut current_path = start_path.to_path_buf();
+        for (idx, comp) in components.iter().enumerate() {
+            let is_last = idx + 1 == components.len();
+            match comp {
+                Component::CurDir => {
+                    if is_last {
+                        return Ok(NodeId::new(current_id));
+                    }
+                }
+                Component::ParentDir => {
+                    let new_path = current_path.parent().ok_or_else(|| {
+                        wrap(
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "path escapes filesystem root",
+                            ),
+                            FsOperation::Resolve,
+                            current_path.clone(),
+                        )
+                    })?;
+                    let new_path = new_path.to_path_buf();
+                    let parent_id = self
+                        .cache
+                        .get(current_id)
+                        .and_then(|n| n.parent())
+                        .ok_or_else(|| {
+                            wrap(
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "path escapes pinned root",
+                                ),
+                                FsOperation::Resolve,
+                                current_path.clone(),
+                            )
+                        })?;
+                    let new_dir = Arc::new(
+                        current_dir
+                            .open_parent_dir(ambient_authority())
+                            .map_err(|e| {
+                                wrap(e, FsOperation::Resolve, new_path.clone())
+                            })?,
+                    );
+                    let meta = new_dir.dir_metadata().map_err(|e| {
+                        wrap(e, FsOperation::Resolve, new_path.clone())
+                    })?;
+                    let grandparent =
+                        self.cache.get(parent_id).and_then(|n| n.parent());
+                    let name =
+                        new_path.file_name().unwrap_or_else(|| OsStr::new(""));
+                    let node = Self::build_node_pinned(
+                        &new_dir,
+                        name,
+                        &new_path,
+                        &meta,
+                        grandparent,
+                    );
+                    let id = self.register_node(node)?;
+                    self.store_dir_handle(id, Arc::clone(&new_dir));
+                    current_id = id;
+                    current_dir = new_dir;
+                    current_path = new_path;
+                    if is_last {
+                        return Ok(NodeId::new(current_id));
+                    }
+                }
+                Component::Normal(name) => {
+                    let next_path = current_path.join(name);
+                    let meta =
+                        current_dir.symlink_metadata(name).map_err(|e| {
+                            wrap(e, FsOperation::Resolve, next_path.clone())
+                        })?;
+                    if meta.is_dir() {
+                        let child_dir = Arc::new(
+                            current_dir.open_dir_nofollow(name).map_err(
+                                |e| {
+                                    wrap(
+                                        e,
+                                        FsOperation::Resolve,
+                                        next_path.clone(),
+                                    )
+                                },
+                            )?,
+                        );
+                        let child_meta =
+                            child_dir.dir_metadata().map_err(|e| {
+                                wrap(
+                                    e,
+                                    FsOperation::Resolve,
+                                    next_path.clone(),
+                                )
+                            })?;
+                        let node = Self::build_node_pinned(
+                            &current_dir,
+                            name,
+                            &next_path,
+                            &child_meta,
+                            Some(current_id),
+                        );
+                        let id = self.register_node(node)?;
+                        self.store_dir_handle(id, Arc::clone(&child_dir));
+                        current_id = id;
+                        current_dir = child_dir;
+                        current_path = next_path;
+                        if is_last {
+                            return Ok(NodeId::new(current_id));
+                        }
+                    } else if is_last {
+                        let node = Self::build_node_pinned(
+                            &current_dir,
+                            name,
+                            &next_path,
+                            &meta,
+                            Some(current_id),
+                        );
+                        let id = self.register_node(node)?;
+                        return Ok(NodeId::new(id));
+                    } else {
+                        return Err(wrap(
+                            io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                "not a directory",
+                            ),
+                            FsOperation::Resolve,
+                            next_path,
+                        ));
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(wrap(
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unexpected absolute path component",
+                        ),
+                        FsOperation::Resolve,
+                        current_path.clone(),
+                    ));
+                }
+            }
+        }
+        Ok(NodeId::new(current_id))
     }
 
     /// Turn `path` into the cache key for it.
@@ -451,6 +899,18 @@ fn platform_ids(_meta: &fs::Metadata) -> (u64, u64) {
 }
 
 #[cfg(unix)]
+fn platform_ids_cap(meta: &cap_std::fs::Metadata) -> (u64, u64) {
+    use cap_std::fs::MetadataExt;
+    (meta.ino(), meta.dev())
+}
+
+#[cfg(not(unix))]
+fn platform_ids_cap(_meta: &cap_std::fs::Metadata) -> (u64, u64) {
+    // Windows does not expose inodes via std. Return sentinel values.
+    (0, 0)
+}
+
+#[cfg(unix)]
 fn platform_permissions(meta: &fs::Metadata) -> UserPermissions {
     use std::os::unix::fs::PermissionsExt;
     let mode = meta.permissions().mode();
@@ -471,6 +931,28 @@ fn platform_permissions(meta: &fs::Metadata) -> UserPermissions {
 fn platform_permissions(_meta: &fs::Metadata) -> UserPermissions {
     // Windows permissions are more complex; default to read+write+exec for
     // accessible files.
+    UserPermissions::READ | UserPermissions::WRITE | UserPermissions::EXEC
+}
+
+#[cfg(unix)]
+fn platform_permissions_cap(meta: &cap_std::fs::Metadata) -> UserPermissions {
+    use cap_std::fs::MetadataExt;
+    let mode = meta.mode();
+    let mut perms = UserPermissions::empty();
+    if mode & 0o400 != 0 {
+        perms |= UserPermissions::READ;
+    }
+    if mode & 0o200 != 0 {
+        perms |= UserPermissions::WRITE;
+    }
+    if mode & 0o100 != 0 {
+        perms |= UserPermissions::EXEC;
+    }
+    perms
+}
+
+#[cfg(not(unix))]
+fn platform_permissions_cap(_meta: &cap_std::fs::Metadata) -> UserPermissions {
     UserPermissions::READ | UserPermissions::WRITE | UserPermissions::EXEC
 }
 
@@ -598,6 +1080,7 @@ impl LocalFs {
         }))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn read(
         &self,
         path: &Path,
@@ -659,6 +1142,7 @@ impl LocalFs {
         Ok(data)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn read_stream(
         &self,
         path: &Path,
@@ -814,39 +1298,7 @@ impl NodeFileSystem for LocalFs {
 
     async fn resolve_path(&self, path: &Path) -> Result<NodeId<Self::Nid>> {
         let abs = self.normalize_path(path)?;
-
-        // Check cache first. The cached entry is re-statted so a change
-        // made outside of this provider does not leave a stale size or
-        // mtime behind, and a path that has vanished is reported instead
-        // of resolving to a node that no longer exists.
-        if let Some(id) = self.cache.lookup_path(&abs) {
-            let node = self.cache.get(id);
-            return match node {
-                Some(n) if n.is_deleted() => Err(FsError::StaleNode),
-                Some(_) => match fs_err::symlink_metadata(&abs) {
-                    Ok(meta) => {
-                        self.refresh_cached_metadata(id, &meta);
-                        Ok(NodeId::new(id))
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        Err(FsError::not_found(abs))
-                    }
-                    Err(e) => Err(wrap(e, FsOperation::Resolve, abs.clone())),
-                },
-                None => Err(FsError::not_found(abs)),
-            };
-        }
-
-        // Stat the path to determine node kind. Use symlink_metadata
-        // to detect symlinks without following them.
-        let meta = fs_err::symlink_metadata(&abs)
-            .map_err(|e| wrap(e, FsOperation::Resolve, abs.clone()))?;
-
-        let parent_id = self.cache.resolve_parent_id(&abs);
-        let node = Self::build_node(&abs, &meta, parent_id);
-        let id = self.cache.cache_node(node);
-
-        Ok(NodeId::new(id))
+        self.resolve_absolute(&abs)
     }
 
     async fn resolve_symlink(
@@ -866,16 +1318,28 @@ impl NodeFileSystem for LocalFs {
             });
         };
 
-        // Resolve the target path relative to the symlink's parent.
-        let symlink_dir = node.path().parent().unwrap_or(Path::new("/"));
-        let target_path = if target.path().is_absolute() {
-            target.path().to_path_buf()
+        if target.path().is_absolute() {
+            self.resolve_path(target.path()).await
         } else {
-            symlink_dir.join(target.path())
-        };
-
-        // Resolve the target to a node.
-        self.resolve_path(&target_path).await
+            let parent_id = node.parent().ok_or_else(|| FsError::Io {
+                operation: FsOperation::Resolve,
+                path: node.path().to_path_buf(),
+                message: "symlink has no pinned parent directory".into(),
+            })?;
+            let parent_dir =
+                self.dir_handle(parent_id).ok_or_else(|| FsError::Io {
+                    operation: FsOperation::Resolve,
+                    path: node.path().to_path_buf(),
+                    message: "parent directory handle is not pinned".into(),
+                })?;
+            let parent_path = node.path().parent().unwrap_or(Path::new("/"));
+            self.resolve_relative_from(
+                parent_id,
+                parent_dir,
+                parent_path,
+                target.path(),
+            )
+        }
     }
 
     fn get_node(&self, id: NodeId<Self::Nid>) -> Result<Arc<Node>> {
@@ -910,27 +1374,33 @@ impl NodeFileSystem for LocalFs {
     }
 
     async fn read_dir_node(&self, dir_id: DirId<Self::Nid>) -> Result<()> {
+        let id = *dir_id.get();
         let dir_node = self.get_node(dir_id.as_node_id())?;
-        let dir_path = dir_node.path();
 
         // Verify it is actually a directory.
-        if !dir_path.is_dir() {
+        if !dir_node.kind().is_directory() {
             return Err(FsError::WrongKind {
                 expected: "directory",
-                actual: "file",
+                actual: match dir_node.kind() {
+                    NodeKind::File => "file",
+                    NodeKind::Symlink { .. } => "symlink",
+                    NodeKind::Special => "special",
+                    NodeKind::Directory { .. } => "directory",
+                },
             });
         }
 
-        let entries = fs_err::read_dir(dir_path).map_err(|e| {
-            wrap(e, FsOperation::ReadDir, dir_path.to_path_buf())
-        })?;
+        let dir_handle = self.dir_handle_for_node(id, &dir_node)?;
+        let dir_path = dir_node.path().to_path_buf();
+        let entries = dir_handle
+            .entries()
+            .map_err(|e| wrap(e, FsOperation::ReadDir, dir_path.clone()))?;
 
         let mut child_names = Vec::new();
         for entry_result in entries {
             let entry = entry_result.map_err(|e| {
-                wrap(e, FsOperation::ReadDir, dir_path.to_path_buf())
+                wrap(e, FsOperation::ReadDir, dir_path.clone())
             })?;
-            let entry_path = entry.path();
             let name = entry.file_name();
 
             // Skip "." and ".." entries.
@@ -938,19 +1408,42 @@ impl NodeFileSystem for LocalFs {
                 continue;
             }
 
-            child_names.push(name.to_os_string());
-
-            // Stat the entry.
-            let meta = fs_err::symlink_metadata(&entry_path).map_err(|e| {
+            let entry_path = dir_path.join(&name);
+            let meta = entry.metadata().map_err(|e| {
                 wrap(e, FsOperation::Resolve, entry_path.clone())
             })?;
-            let node =
-                Self::build_node(&entry_path, &meta, Some(*dir_id.get()));
-            self.cache.cache_node(node);
+            if meta.is_dir() {
+                let child_dir =
+                    Arc::new(dir_handle.open_dir_nofollow(&name).map_err(
+                        |e| wrap(e, FsOperation::Resolve, entry_path.clone()),
+                    )?);
+                let child_meta = child_dir.dir_metadata().map_err(|e| {
+                    wrap(e, FsOperation::Resolve, entry_path.clone())
+                })?;
+                let node = Self::build_node_pinned(
+                    &dir_handle,
+                    &name,
+                    &entry_path,
+                    &child_meta,
+                    Some(id),
+                );
+                let child_id = self.register_node(node)?;
+                self.store_dir_handle(child_id, child_dir);
+            } else {
+                let node = Self::build_node_pinned(
+                    &dir_handle,
+                    &name,
+                    &entry_path,
+                    &meta,
+                    Some(id),
+                );
+                self.register_node(node)?;
+            }
+            child_names.push(name);
         }
 
         // Update the directory node's children.
-        self.cache.modify(*dir_id.get(), |node| node.set_children(child_names));
+        self.cache.modify(id, |node| node.set_children(child_names));
 
         Ok(())
     }
@@ -963,22 +1456,17 @@ impl NodeFileSystem for LocalFs {
         let node = self.get_node(id.as_node_id())?;
         let path = node.path();
 
-        // Delegate to the path-based open, but capture metadata from cache.
+        // Delegate to the pinned open helpers, but capture metadata from
+        // cache for read and append; write still uses the legacy path-based
+        // temp target until the write path is converted to handle-relative
+        // operations.
         let (file, temp) = match mode {
-            OpenMode::Read => {
-                let file = tokio::fs::File::open(path).await.map_err(|e| {
-                    wrap(e, FsOperation::Open, path.to_path_buf())
-                })?;
-                (file, None)
-            }
+            OpenMode::Read => (self.open_pinned_read(&node)?, None),
             OpenMode::Write => {
                 let (temp, file) = Self::create_temp_file(path).await?;
                 (file, Some(temp))
             }
-            OpenMode::Append => {
-                let file = Self::open_append_dest(path).await?;
-                (file, None)
-            }
+            OpenMode::Append => (self.open_pinned_append(&node)?, None),
         };
 
         Ok(Box::new(LocalFile {
@@ -994,8 +1482,8 @@ impl NodeFileSystem for LocalFs {
         range: Option<Range<u64>>,
     ) -> Result<Bytes> {
         let node = self.get_node(id.as_node_id())?;
-        // Delegate to path-based read.
-        self.read(node.path(), range).await
+        let file = self.open_pinned_read(&node)?;
+        read_open_file(file, range, node.path()).await
     }
 
     async fn read_stream_node(
@@ -1004,8 +1492,97 @@ impl NodeFileSystem for LocalFs {
         _range: Option<Range<u64>>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
         let node = self.get_node(id.as_node_id())?;
-        // Delegate to path-based read_stream.
-        self.read_stream(node.path(), _range).await
+        let path = node.path().to_path_buf();
+        if let Some(r) = &_range
+            && r.start >= r.end
+        {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Read,
+                path: path.clone(),
+                message: format!(
+                    "invalid range: start ({}) must be less than end ({})",
+                    r.start, r.end
+                ),
+            });
+        }
+        let mut file = self.open_pinned_read(&node)?;
+        let (start, len) = match _range {
+            Some(r) => {
+                let meta = file
+                    .metadata()
+                    .await
+                    .map_err(|e| wrap(e, FsOperation::Read, path.clone()))?;
+                let file_size = meta.len();
+                if r.start >= file_size {
+                    return Ok(Box::pin(futures::stream::empty()));
+                }
+                let end = std::cmp::min(r.end, file_size);
+                (r.start, end - r.start)
+            }
+            None => (0, u64::MAX),
+        };
+        if start > 0 {
+            tokio::io::AsyncSeekExt::seek(
+                &mut file,
+                io::SeekFrom::Start(start),
+            )
+            .await
+            .map_err(|e| wrap(e, FsOperation::Read, path.clone()))?;
+        }
+        Ok(Box::pin(crate::stream::read_to_stream(
+            file,
+            len,
+            move |e| wrap(e, FsOperation::Read, path.clone()),
+        )))
+    }
+}
+
+/// Read all or a range of bytes from an already opened file.
+async fn read_open_file(
+    mut file: tokio::fs::File,
+    range: Option<Range<u64>>,
+    path: &Path,
+) -> Result<Bytes> {
+    if let Some(r) = range {
+        if r.start >= r.end {
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Read,
+                path: path.to_path_buf(),
+                message: format!(
+                    "invalid range: start ({}) must be less than end ({})",
+                    r.start, r.end
+                ),
+            });
+        }
+        let file_meta = file
+            .metadata()
+            .await
+            .map_err(|e| wrap(e, FsOperation::Read, path.to_path_buf()))?;
+        let file_size = file_meta.len();
+        if r.start >= file_size {
+            return Ok(Bytes::new());
+        }
+        let end = std::cmp::min(r.end, file_size);
+        let len = (end - r.start) as usize;
+        use tokio::io::AsyncSeekExt;
+        file.seek(io::SeekFrom::Start(r.start))
+            .await
+            .map_err(|e| wrap(e, FsOperation::Read, path.to_path_buf()))?;
+        let mut reader = tokio::io::BufReader::new(file);
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .await
+            .map_err(|e| wrap(e, FsOperation::Read, path.to_path_buf()))?;
+        Ok(Bytes::from(buf))
+    } else {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .await
+            .map_err(|e| wrap(e, FsOperation::Read, path.to_path_buf()))?;
+        Ok(Bytes::from(buf))
     }
 }
 
@@ -1032,7 +1609,7 @@ impl WritableFileSystem for LocalFs {
         let meta = fs_err::symlink_metadata(&file_path)
             .map_err(|e| wrap(e, FsOperation::Resolve, file_path.clone()))?;
         let node = Self::build_node(&file_path, &meta, Some(*parent.get()));
-        let id = self.cache.cache_node(node);
+        let id = self.register_node(node)?;
 
         Ok(FileId::new(id))
     }
@@ -1043,6 +1620,8 @@ impl WritableFileSystem for LocalFs {
         name: &std::ffi::OsStr,
     ) -> Result<DirId<Self::Nid>> {
         let parent_node = self.get_node(parent.as_node_id())?;
+        let parent_handle =
+            self.dir_handle_for_node(*parent.get(), &parent_node)?;
         let dir_path = parent_node.path().join(name);
 
         // Create the directory on disk.
@@ -1050,11 +1629,23 @@ impl WritableFileSystem for LocalFs {
             .await
             .map_err(|e| wrap(e, FsOperation::CreateDir, dir_path.clone()))?;
 
-        // Stat and cache.
-        let meta = fs_err::symlink_metadata(&dir_path)
+        // Pin and cache the new directory.
+        let dir_handle =
+            Arc::new(parent_handle.open_dir_nofollow(name).map_err(|e| {
+                wrap(e, FsOperation::Resolve, dir_path.clone())
+            })?);
+        let meta = dir_handle
+            .dir_metadata()
             .map_err(|e| wrap(e, FsOperation::Resolve, dir_path.clone()))?;
-        let node = Self::build_node(&dir_path, &meta, Some(*parent.get()));
-        let id = self.cache.cache_node(node);
+        let node = Self::build_node_pinned(
+            &parent_handle,
+            name,
+            &dir_path,
+            &meta,
+            Some(*parent.get()),
+        );
+        let id = self.register_node(node)?;
+        self.store_dir_handle(id, dir_handle);
 
         Ok(DirId::new(id))
     }
@@ -1076,7 +1667,7 @@ impl WritableFileSystem for LocalFs {
         let meta = fs_err::symlink_metadata(&link_path)
             .map_err(|e| wrap(e, FsOperation::Resolve, link_path.clone()))?;
         let node = Self::build_node(&link_path, &meta, Some(*parent.get()));
-        let id = self.cache.cache_node(node);
+        let id = self.register_node(node)?;
 
         Ok(NodeId::new(id))
     }
@@ -1161,6 +1752,7 @@ impl WritableFileSystem for LocalFs {
 
         // Tombstone the node.
         self.cache.tombstone(*id.get());
+        self.remove_dir_handle(*id.get());
 
         // Remove from filesystem.
         if node.kind().is_directory() {
@@ -1182,6 +1774,7 @@ impl WritableFileSystem for LocalFs {
 
         // Tombstone the node.
         self.cache.tombstone(*id.get());
+        self.remove_dir_handle(*id.get());
 
         // Remove recursively from filesystem.
         if node.kind().is_directory() {
@@ -1199,7 +1792,8 @@ impl WritableFileSystem for LocalFs {
         // prefix with `/a/foo` and must survive its deletion. Affected node
         // IDs are tombstoned, so a handle to a removed descendant reports
         // `StaleNode` instead of resolving to whatever occupies its path.
-        self.cache.remove_subtree(&path);
+        let removed = self.cache.remove_subtree(&path);
+        self.remove_dir_handles(removed);
 
         Ok(())
     }
@@ -1318,6 +1912,7 @@ impl WritableFileSystem for LocalFs {
 
         // Tombstone the source and update cache.
         self.cache.tombstone(*src.get());
+        self.remove_dir_handle(*src.get());
         self.cache.remove_path(&src_path);
 
         // Resolve the destination into the cache.
