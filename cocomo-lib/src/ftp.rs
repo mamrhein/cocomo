@@ -10,14 +10,14 @@
 //! FTP filesystem provider.
 //!
 //! Provides access to remote FTP/FTPS servers through the
-//! [`NodeFileSystem`] and [`WritableFileSystem`] traits. Uses `async-ftp`
+//! [`NodeFileSystem`] and [`WritableFileSystem`] traits. Uses `suppaftp`
 //! for the underlying client.
 //!
 //! # Connection management
 //!
 //! The FTP connection is lazily established on first use and protected by a
-//! [`tokio::sync::Mutex`] because `async_ftp::FtpStream` requires `&mut self`
-//! for all operations.
+//! [`tokio::sync::Mutex`] because `suppaftp::tokio::ImplAsyncFtpStream`
+//! requires `&mut self` for all operations.
 //!
 //! # Configuration
 //!
@@ -38,20 +38,24 @@ use std::{
     task::{Context, Poll},
 };
 
-use async_ftp::{
-    FtpError, FtpStream,
-    status::{CLOSING_DATA_CONNECTION, REQUESTED_FILE_ACTION_OK},
-    types::FileType,
-};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use futures::{Stream, StreamExt, stream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use suppaftp::{
+    FtpError,
+    tokio::{
+        AsyncRustlsConnector, AsyncRustlsFtpStream, TokioTlsStream,
+        TransferStream,
+    },
+    types::FileType,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 #[cfg(test)]
-use tokio_rustls::rustls::Certificate;
-use tokio_rustls::rustls::{
-    ClientConfig, OwnedTrustAnchor, RootCertStore, ServerName,
+use tokio_rustls::rustls::pki_types::CertificateDer;
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 
 use crate::{
@@ -64,7 +68,7 @@ use crate::{
     node_cache::NodeCache,
     profile::ProviderType,
     provider::ProviderKey,
-    stream::read_to_stream,
+    stream::STREAM_CHUNK_SIZE,
 };
 
 // ---------------------------------------------------------------------------
@@ -99,7 +103,8 @@ pub struct FtpConfig {
     /// Password for authentication. Should be loaded from a secure store.
     pub password: String,
     /// Use FTPS: upgrade the plaintext connection with `AUTH TLS`
-    /// (explicit FTPS) before login.
+    /// (explicit FTPS) before login. Both the command channel and the data
+    /// channel are then protected with TLS (`PBSZ 0` / `PROT P`).
     pub tls: bool,
     /// Optional initial working directory.
     pub root_path: Option<PathBuf>,
@@ -145,9 +150,13 @@ fn io_error_to_fs(
 }
 
 /// Build the rustls client configuration from an explicit root store.
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.49 deprecates the crate-feature default provider \
+              builder; ring is the only enabled provider"
+)]
 fn ftps_client_config_with_roots(root_store: RootCertStore) -> ClientConfig {
     ClientConfig::builder()
-        .with_safe_defaults()
         .with_root_certificates(root_store)
         .with_no_client_auth()
 }
@@ -155,16 +164,30 @@ fn ftps_client_config_with_roots(root_store: RootCertStore) -> ClientConfig {
 /// Build the root store from the bundled webpki roots.
 fn ftps_webpki_root_store() -> RootCertStore {
     let mut root_store = RootCertStore::empty();
-    root_store.add_server_trust_anchors(
-        webpki_roots::TLS_SERVER_ROOTS.0.iter().map(|ta| {
-            OwnedTrustAnchor::from_subject_spki_name_constraints(
-                ta.subject,
-                ta.spki,
-                ta.name_constraints,
-            )
-        }),
-    );
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     root_store
+}
+
+/// Convert a parsed `MDTM` timestamp into a UTC `chrono` timestamp.
+///
+/// `MDTM` timestamps are UTC by definition. A value outside `chrono`'s
+/// representable range yields `None`.
+fn mdtm_to_utc(dt: jiff::civil::DateTime) -> Option<DateTime<Utc>> {
+    let date = NaiveDate::from_ymd_opt(
+        i32::from(dt.year()),
+        u32::try_from(dt.month()).ok()?,
+        u32::try_from(dt.day()).ok()?,
+    )?;
+    let time = NaiveTime::from_hms_nano_opt(
+        u32::try_from(dt.hour()).ok()?,
+        u32::try_from(dt.minute()).ok()?,
+        u32::try_from(dt.second()).ok()?,
+        u32::try_from(dt.subsec_nanosecond()).ok()?,
+    )?;
+    Some(DateTime::from_naive_utc_and_offset(
+        date.and_time(time),
+        Utc,
+    ))
 }
 
 /// Build the rustls client configuration used for FTPS connections.
@@ -231,10 +254,10 @@ impl FsFile for FtpFile {
                     message: "FTP connection not established".into(),
                 })?;
                 let _ = stream.transfer_type(FileType::Binary).await;
-                let cursor = &mut std::io::Cursor::new(data_copy);
-                stream.put(&ftp_path, cursor).await.map_err(|e| {
-                    ftp_error_to_fs(e, FsOperation::Write, path.clone())
-                })?;
+                let mut cursor = std::io::Cursor::new(data_copy);
+                stream.put_file(&ftp_path, &mut cursor).await.map_err(
+                    |e| ftp_error_to_fs(e, FsOperation::Write, path.clone()),
+                )?;
                 // Clear buffered data after successful upload.
                 let FtpFileMode::Write(ref mut d) = self.mode else {
                     unreachable!();
@@ -313,7 +336,7 @@ impl Drop for FtpFile {
 // Chunked upload adapter
 // ---------------------------------------------------------------------------
 
-/// Adapts a chunk stream to the `AsyncRead` interface that `async_ftp`'s
+/// Adapts a chunk stream to the `AsyncRead` interface that `suppaftp`'s
 /// upload consumes.
 ///
 /// The adapter pulls one chunk at a time from the stream as the upload
@@ -402,9 +425,9 @@ impl AsyncRead for ChunkReader {
 ///
 /// # Connection
 ///
-/// The [`async_ftp::FtpStream`] is wrapped in a [`tokio::sync::Mutex`]
-/// because it requires `&mut self` for all operations. The connection is
-/// established lazily on first use.
+/// The [`suppaftp::tokio::AsyncRustlsFtpStream`] is wrapped in a
+/// [`tokio::sync::Mutex`] because it requires `&mut self` for all
+/// operations. The connection is established lazily on first use.
 pub struct FtpFs {
     /// Human-readable label for this provider instance.
     label: String,
@@ -415,10 +438,10 @@ pub struct FtpFs {
     /// FTP configuration.
     config: FtpConfig,
     /// FTP connection, protected by a mutex. `None` means not connected.
-    /// The stream is boxed because the `secure` feature inflates it with
-    /// the rustls configuration, and an unboxed stream would bloat every
-    /// `Provider` enum instance.
-    pub(crate) connection: tokio::sync::Mutex<Option<Box<FtpStream>>>,
+    /// The stream is boxed because the rustls session inflates it, and an
+    /// unboxed stream would bloat every `Provider` enum instance.
+    pub(crate) connection:
+        tokio::sync::Mutex<Option<Box<AsyncRustlsFtpStream>>>,
     /// Node ID cache keyed by path and ID.
     cache: NodeCache,
     /// DER-encoded root certificate trusted instead of the bundled webpki
@@ -478,7 +501,7 @@ impl FtpFs {
         if let Some(der) = &self.test_root_cert {
             let mut root_store = RootCertStore::empty();
             root_store
-                .add(&Certificate(der.clone()))
+                .add(CertificateDer::from(der.clone()))
                 .expect("invalid test root certificate");
             return ftps_client_config_with_roots(root_store);
         }
@@ -503,7 +526,8 @@ impl FtpFs {
     /// first use via [`Self::establish_connection`].
     async fn connect(
         &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<Box<FtpStream>>>> {
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Box<AsyncRustlsFtpStream>>>>
+    {
         let mut conn = self.connection.lock().await;
         if conn.is_none() {
             let stream = self.establish_connection().await?;
@@ -519,29 +543,35 @@ impl FtpFs {
     /// keep a connection past the current borrow (e.g. streaming reads,
     /// which own the transfer for the lifetime of the returned stream)
     /// use this directly; pooled operations go through [`Self::connect`].
-    async fn establish_connection(&self) -> Result<FtpStream> {
+    async fn establish_connection(&self) -> Result<AsyncRustlsFtpStream> {
         let host_path = PathBuf::from(&*self.config.host);
         let addr = format!("{}:{}", self.config.host, self.config.port);
-        let stream = FtpStream::connect(&addr).await.map_err(|e| {
-            ftp_error_to_fs(e, FsOperation::Open, host_path.clone())
-        })?;
+        let stream =
+            AsyncRustlsFtpStream::connect(&addr).await.map_err(|e| {
+                ftp_error_to_fs(e, FsOperation::Open, host_path.clone())
+            })?;
 
         // Upgrade to FTPS (explicit `AUTH TLS`) when configured. The
-        // command channel is secured before any credential crosses it,
-        // and the server certificate is validated against the bundled
-        // root store for the configured host.
+        // command channel is secured before any credential crosses it, and
+        // `into_secure` also sends `PBSZ 0` and `PROT P`, so the data
+        // channel is encrypted too. The server certificate is validated
+        // against the bundled root store for the configured host.
         let mut stream = if self.config.tls {
-            let domain = ServerName::try_from(self.config.host.as_str())
-                .map_err(|e| FsError::Io {
+            ServerName::try_from(self.config.host.as_str()).map_err(|e| {
+                FsError::Io {
                     operation: FsOperation::Open,
                     path: host_path.clone(),
                     message: format!(
                         "invalid FTPS host `{}`: {e}",
                         self.config.host
                     ),
-                })?;
+                }
+            })?;
+            let connector = AsyncRustlsConnector::from(TlsConnector::from(
+                Arc::new(self.client_config()),
+            ));
             stream
-                .into_secure(self.client_config(), domain)
+                .into_secure(connector, &self.config.host)
                 .await
                 .map_err(|e| {
                     ftp_error_to_fs(e, FsOperation::Open, host_path.clone())
@@ -635,10 +665,13 @@ impl FtpFs {
         }
     }
 
-    /// Helper to get a mutable reference to the FtpStream from a MutexGuard.
+    /// Helper to get a mutable reference to the FTP stream from a guard.
     fn stream<'a>(
-        guard: &'a mut tokio::sync::MutexGuard<'_, Option<Box<FtpStream>>>,
-    ) -> Result<&'a mut FtpStream> {
+        guard: &'a mut tokio::sync::MutexGuard<
+            '_,
+            Option<Box<AsyncRustlsFtpStream>>,
+        >,
+    ) -> Result<&'a mut AsyncRustlsFtpStream> {
         guard.as_deref_mut().ok_or(FsError::Io {
             operation: FsOperation::Open,
             path: PathBuf::from("(ftp stream)"),
@@ -687,18 +720,17 @@ impl FtpFs {
         };
 
         // Get modification time.
-        let modified = match stream.mdtm(arg).await {
-            Ok(Some(dt)) => dt,
-            Ok(None) | Err(_) => Utc::now(),
-        };
+        let modified = stream
+            .mdtm(arg)
+            .await
+            .ok()
+            .and_then(mdtm_to_utc)
+            .unwrap_or_else(Utc::now);
 
         if is_dir {
             Ok(Metadata::dir(modified))
         } else {
-            let size = match stream.size(arg).await {
-                Ok(Some(s)) => s as u64,
-                Ok(None) | Err(_) => 0,
-            };
+            let size = stream.size(arg).await.map_or(0, |s| s as u64);
             Ok(Metadata::file(size, modified))
         }
     }
@@ -743,15 +775,12 @@ impl FtpFs {
             }
 
             // Get size and modification time.
-            let size = stream
-                .size(&entry_ftp_path)
-                .await
-                .unwrap_or(None)
-                .unwrap_or(0) as u64;
+            let size = stream.size(&entry_ftp_path).await.unwrap_or(0) as u64;
             let modified = stream
                 .mdtm(&entry_ftp_path)
                 .await
-                .unwrap_or(None)
+                .ok()
+                .and_then(mdtm_to_utc)
                 .unwrap_or_else(Utc::now);
 
             entries.push((name, size, modified, is_dir));
@@ -766,10 +795,22 @@ impl FtpFs {
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
         let _ = stream.transfer_type(FileType::Binary).await;
-        let cursor = stream.simple_retr(&ftp_path).await.map_err(|e| {
+        let mut data =
+            stream.retr_as_stream(&ftp_path).await.map_err(|e| {
+                ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+            })?;
+        let mut buf = Vec::new();
+        let read_res = data.read_to_end(&mut buf).await;
+        // Always finish the transfer so the pooled connection reads the
+        // completion reply, even when the read failed.
+        let finish_res = data.finish().await;
+        read_res.map_err(|e| {
+            io_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+        })?;
+        finish_res.map_err(|e| {
             ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
         })?;
-        Ok(cursor.into_inner())
+        Ok(buf)
     }
 }
 
@@ -777,74 +818,116 @@ impl FtpFs {
 // Streaming read helpers
 // ---------------------------------------------------------------------------
 
-/// Wrap the chunk stream of an FTP data connection so that a transfer that
-/// ends at data EOF also consumes the transfer-complete reply on the control
-/// connection, reporting an aborted transfer as a stream error.
+/// State of a streaming FTP download that also completes the transfer.
+struct FtpReadState<T>
+where
+    T: TokioTlsStream + Send,
+{
+    /// The open transfer; `None` once it was finished or abandoned.
+    transfer: Option<TransferStream<T>>,
+    /// Bytes that may still be delivered before stopping at the range bound.
+    remaining: u64,
+    /// Error from a read that failed after some bytes were buffered; emitted
+    /// after those bytes.
+    pending_error: Option<FsError>,
+    /// `true` once the stream has ended.
+    finished: bool,
+}
+
+/// Wrap an FTP transfer stream so that a download that ends at data EOF also
+/// finishes the transfer and reads the completion reply, reporting an aborted
+/// transfer as a stream error.
 ///
 /// If the data instead stops at the range bound (or the consumer drops the
-/// stream early), no reply is awaited: the dedicated control and data
-/// connections are simply dropped, which closes the data connection and
+/// stream early), no completion reply is awaited: dropping the transfer (and
+/// with it the dedicated control connection) closes the data connection and
 /// unblocks a server that is still sending the rest of the file.
-fn finish_ftp_read<S>(
-    chunks: S,
-    control: FtpStream,
+fn finish_ftp_read<T>(
+    data: TransferStream<T>,
     limit: u64,
     path: PathBuf,
 ) -> impl Stream<Item = Result<Bytes>> + Send
 where
-    S: Stream<Item = Result<Bytes>> + Send,
+    T: TokioTlsStream + Send + 'static,
 {
-    // Box-pin so the chunk stream can be polled through the `unfold` state.
-    let chunks = Box::pin(chunks);
-    // Unfold state: chunk stream, control connection while still needed,
-    // and bytes emitted so far.
-    stream::unfold(
-        (chunks, Some(control), 0u64),
-        move |(mut chunks, control, emitted)| {
-            let path = path.clone();
-            async move {
-                match chunks.next().await {
-                    Some(Ok(chunk)) => {
-                        let emitted =
-                            emitted.saturating_add(chunk.len() as u64);
-                        Some((Ok(chunk), (chunks, control, emitted)))
-                    }
-                    Some(Err(e)) => {
-                        // The data connection failed: surface the error and
-                        // drop the control connection with the state.
-                        Some((Err(e), (chunks, None, emitted)))
-                    }
-                    None => {
-                        // Stop without confirming once the range bound is
-                        // reached: the server may still be streaming the
-                        // rest of the file, which we must not wait for.
-                        let mut control =
-                            control.filter(|_| emitted < limit)?;
-                        // The data ended at EOF before the range was
-                        // exhausted: confirm the transfer on the control
-                        // connection.
-                        match control
-                            .read_response_in(&[
-                                CLOSING_DATA_CONNECTION,
-                                REQUESTED_FILE_ACTION_OK,
-                            ])
-                            .await
-                        {
-                            Ok(_) => None,
-                            Err(e) => Some((
-                                Err(ftp_error_to_fs(
-                                    e,
-                                    FsOperation::Read,
-                                    path,
-                                )),
-                                (chunks, None, emitted),
-                            )),
+    let state = FtpReadState {
+        transfer: Some(data),
+        remaining: limit,
+        pending_error: None,
+        finished: false,
+    };
+    stream::unfold(state, move |mut state| {
+        let path = path.clone();
+        async move {
+            if state.finished {
+                return None;
+            }
+            if let Some(err) = state.pending_error.take() {
+                state.finished = true;
+                return Some((Err(err), state));
+            }
+            if state.remaining == 0 {
+                // Stop at the range bound without finishing: dropping the
+                // state closes the data connection and unblocks a server
+                // still streaming the rest of the file.
+                return None;
+            }
+            let Some(mut transfer) = state.transfer.take() else {
+                return None;
+            };
+            let want = usize::try_from(state.remaining)
+                .unwrap_or(usize::MAX)
+                .min(STREAM_CHUNK_SIZE);
+            let mut buf = vec![0u8; want];
+            let mut filled = 0usize;
+            let mut read_error = None;
+            loop {
+                match transfer.read(&mut buf[filled..]).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        filled += n;
+                        if filled == want {
+                            break;
                         }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        read_error = Some(e);
+                        break;
                     }
                 }
             }
-        },
-    )
+            if let Some(e) = read_error {
+                // Finish the transfer to keep the control connection in
+                // sync; the read error takes precedence over a finish error.
+                let _ = transfer.finish().await;
+                let err = io_error_to_fs(e, FsOperation::Read, path);
+                if filled > 0 {
+                    buf.truncate(filled);
+                    state.remaining -= filled as u64;
+                    state.pending_error = Some(err);
+                    return Some((Ok(Bytes::from(buf)), state));
+                }
+                state.finished = true;
+                return Some((Err(err), state));
+            }
+            if filled == 0 {
+                // EOF: confirm the transfer with the server.
+                state.finished = true;
+                return match transfer.finish().await {
+                    Ok(()) => None,
+                    Err(e) => Some((
+                        Err(ftp_error_to_fs(e, FsOperation::Read, path)),
+                        state,
+                    )),
+                };
+            }
+            buf.truncate(filled);
+            state.remaining -= filled as u64;
+            state.transfer = Some(transfer);
+            Some((Ok(Bytes::from(buf)), state))
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -914,15 +997,10 @@ impl FtpFs {
             // Clamp the range to the actual file size before allocating, so
             // a huge or half-open end (e.g. `0..u64::MAX`) cannot force an
             // out-of-bounds allocation and a start past EOF transfers no
-            // data at all (mirrors `LocalFs::read`). Servers without `SIZE`
-            // support yield `None`, which keeps the end unclamped.
-            let size = stream
-                .size(&ftp_path)
-                .await
-                .map_err(|e| {
-                    ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
-                })?
-                .map_or(u64::MAX, |n| n as u64);
+            // data at all (mirrors `LocalFs::read`).
+            let size = stream.size(&ftp_path).await.map_err(|e| {
+                ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+            })? as u64;
             let len = if r.start >= size {
                 0
             } else {
@@ -932,54 +1010,64 @@ impl FtpFs {
                 return Ok(Bytes::new());
             }
 
-            // For ranged reads, use restart_from + get.
-            stream.restart_from(r.start).await.map_err(|e| {
+            // A non-zero range start is sent as `REST` before the next
+            // transfer command.
+            let start = usize::try_from(r.start).map_err(|_| {
+                FsError::InvalidArgument {
+                    operation: FsOperation::Read,
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "range start ({}) exceeds the supported offset range",
+                        r.start
+                    ),
+                }
+            })?;
+            stream.resume_transfer(start).await.map_err(|e| {
                 ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
             })?;
-            let data_stream = stream.get(&ftp_path).await.map_err(|e| {
-                ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
-            })?;
+            let mut data =
+                stream.retr_as_stream(&ftp_path).await.map_err(|e| {
+                    ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+                })?;
 
             // `take` stops at the clamped length or EOF, so a file that
             // shrank since the size probe yields the available bytes
             // instead of failing, and nothing is allocated for bytes past
             // the end of file.
-            use tokio::io::AsyncReadExt;
             let mut buf = Vec::new();
-            let got = data_stream
-                .take(len)
-                .read_to_end(&mut buf)
-                .await
-                .map_err(|e| {
-                    io_error_to_fs(e, FsOperation::Read, path.to_path_buf())
-                })?;
+            let mut limited = (&mut data).take(len);
+            let read_res = limited.read_to_end(&mut buf).await;
+            drop(limited);
+            let got = match read_res {
+                Ok(got) => got,
+                Err(e) => {
+                    // Finish the transfer so the pooled connection reads
+                    // the completion reply before surfacing the error.
+                    let _ = data.finish().await;
+                    return Err(io_error_to_fs(
+                        e,
+                        FsOperation::Read,
+                        path.to_path_buf(),
+                    ));
+                }
+            };
             // The transfer length is bounded by the file size on
-            // 64-bit targets; only a server without `SIZE` support
-            // combined with a huge end can exceed `usize`.
+            // 64-bit targets; only a huge range end can exceed `usize`.
             let wanted = usize::try_from(len).unwrap_or(usize::MAX);
             if got < wanted {
                 // The data ended at EOF before the range was exhausted:
-                // consume the transfer-complete reply so the pooled
-                // connection stays in sync for the next command.
-                stream
-                    .read_response_in(&[
-                        CLOSING_DATA_CONNECTION,
-                        REQUESTED_FILE_ACTION_OK,
-                    ])
-                    .await
-                    .map_err(|e| {
-                        ftp_error_to_fs(
-                            e,
-                            FsOperation::Read,
-                            path.to_path_buf(),
-                        )
-                    })?;
+                // finish the transfer so the pooled connection stays in
+                // sync for the next command.
+                data.finish().await.map_err(|e| {
+                    ftp_error_to_fs(e, FsOperation::Read, path.to_path_buf())
+                })?;
             } else {
                 // The transfer stopped at the range bound while the
                 // server may still be sending the rest of the file:
                 // in-flight data and its late reply would desync the
                 // pooled connection, so discard it and let the next
                 // operation reconnect.
+                drop(data);
                 *conn = None;
             }
             Bytes::from(buf)
@@ -1024,22 +1112,28 @@ impl FtpFs {
         let mut ftp = self.establish_connection().await?;
         let _ = ftp.transfer_type(FileType::Binary).await;
         if start > 0 {
-            ftp.restart_from(start).await.map_err(|e| {
+            let offset = usize::try_from(start).map_err(|_| {
+                FsError::InvalidArgument {
+                    operation: FsOperation::Read,
+                    path: path_buf.clone(),
+                    message: format!(
+                        "range start ({start}) exceeds the supported offset \
+                         range"
+                    ),
+                }
+            })?;
+            ftp.resume_transfer(offset).await.map_err(|e| {
                 ftp_error_to_fs(e, FsOperation::Read, path_buf.clone())
             })?;
         }
-        // `get` returns an owned data stream after the `125` reply; the
-        // transfer-complete reply on the control connection is drained when
+        // `retr_as_stream` returns the data stream after the `1xx` reply;
+        // the completion reply on the control connection is consumed when
         // the data reaches EOF (see `finish_ftp_read`).
-        let data = ftp.get(&ftp_path).await.map_err(|e| {
+        let data = ftp.retr_as_stream(&ftp_path).await.map_err(|e| {
             ftp_error_to_fs(e, FsOperation::Read, path_buf.clone())
         })?;
 
-        let err_path = path_buf.clone();
-        let chunks = read_to_stream(data, limit, move |e| {
-            io_error_to_fs(e, FsOperation::Read, err_path.clone())
-        });
-        Ok(Box::pin(finish_ftp_read(chunks, ftp, limit, path_buf)))
+        Ok(Box::pin(finish_ftp_read(data, limit, path_buf)))
     }
 
     pub(crate) async fn write(&self, path: &Path, data: Bytes) -> Result<()> {
@@ -1047,8 +1141,8 @@ impl FtpFs {
         let mut conn = self.connect().await?;
         let stream = Self::stream(&mut conn)?;
         let _ = stream.transfer_type(FileType::Binary).await;
-        let cursor = &mut std::io::Cursor::new(data.as_ref());
-        stream.put(&ftp_path, cursor).await.map_err(|e| {
+        let mut cursor = std::io::Cursor::new(data.as_ref());
+        stream.put_file(&ftp_path, &mut cursor).await.map_err(|e| {
             ftp_error_to_fs(e, FsOperation::Write, path.to_path_buf())
         })?;
         Ok(())
@@ -1430,10 +1524,10 @@ impl WritableFileSystem for FtpFs {
             let stream = Self::stream(&mut conn)?;
             let _ = stream.transfer_type(FileType::Binary).await;
             // Pipe the chunks straight into the upload: the adapter pulls
-            // one chunk at a time from the stream as `put` drains it, so
-            // no whole-file buffer is built.
+            // one chunk at a time from the stream as `put_file` drains it,
+            // so no whole-file buffer is built.
             let mut reader = ChunkReader::new(chunks);
-            stream.put(&ftp_path, &mut reader).await.map_err(|e| {
+            stream.put_file(&ftp_path, &mut reader).await.map_err(|e| {
                 ftp_error_to_fs(e, FsOperation::Write, path.to_path_buf())
             })?;
         }

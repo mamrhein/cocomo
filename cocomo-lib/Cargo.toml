@@ -17,7 +17,6 @@ keychain = []
 prompt = ["dep:rpassword"]
 
 [dependencies]
-async_ftp = { version = "6", features = ["secure"] }
 async-trait = "0.1"
 base64 = "0.23"
 bitflags = "2"
@@ -35,6 +34,7 @@ globset.workspace = true
 hex = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
+jiff = "1"
 parking_lot = "0.13"
 regex.workspace = true
 rpassword = { version = "8", optional = true }
@@ -45,13 +45,18 @@ serde_json.workspace = true
 sha1 = "0.11"
 sha2 = "0.11"
 similar = "3.2"
+suppaftp = { version = "13.1.0", features = ["tokio-rustls-ring"] }
 thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls = "0.23"
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "logging",
+  "ring",
+  "tls12",
+] }
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
-webpki-roots = "0.22"
+webpki-roots = "1"
 zeroize = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

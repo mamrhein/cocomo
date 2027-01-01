@@ -45,7 +45,10 @@ use tokio::{
 };
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{Certificate, PrivateKey, ServerConfig},
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer},
+    },
 };
 
 use super::FtpConfig;
@@ -151,8 +154,7 @@ impl LocalFtpsServer {
     /// Client configuration pointing at this server with `tls` enabled.
     pub(crate) fn config(&self) -> FtpConfig {
         FtpConfig {
-            // rustls 0.20 validates certificates for DNS names only, so use
-            // the DNS SAN covered by the generated server certificate.
+            // Use the DNS name covered by the generated server certificate.
             host: "localhost".into(),
             port: self.port,
             username: "user".into(),
@@ -246,13 +248,18 @@ fn generate_test_certificates() -> TestCertificates {
 }
 
 /// Build the server-side TLS acceptor from the test certificates.
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.49 deprecates the crate-feature default provider \
+              builder; ring is the only enabled provider"
+)]
 fn server_tls_acceptor(certs: &TestCertificates) -> TlsAcceptor {
     let config = ServerConfig::builder()
-        .with_safe_defaults()
         .with_no_client_auth()
         .with_single_cert(
-            vec![Certificate(certs.server_der.clone())],
-            PrivateKey(certs.server_key_der.clone()),
+            vec![CertificateDer::from(certs.server_der.clone())],
+            PrivateKeyDer::try_from(certs.server_key_der.clone())
+                .expect("invalid test server private key"),
         )
         .expect("invalid test server TLS configuration");
     TlsAcceptor::from(Arc::new(config))
