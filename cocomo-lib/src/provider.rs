@@ -44,6 +44,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::Stream;
 use thiserror::Error;
 
@@ -1288,6 +1289,26 @@ impl WritableFileSystem for Provider {
             .await
     }
 
+    async fn set_mtime(
+        &self,
+        id: NodeId<Self::Nid>,
+        modified: DateTime<Utc>,
+    ) -> Result<()> {
+        self.writable(FsOperation::SetMtime)?
+            .set_mtime(id, modified)
+            .await
+    }
+
+    async fn exchange_node(
+        &self,
+        a: NodeId<Self::Nid>,
+        b: NodeId<Self::Nid>,
+    ) -> Result<()> {
+        self.writable(FsOperation::Exchange)?
+            .exchange_node(a, b)
+            .await
+    }
+
     async fn copy_node(
         &self,
         src: NodeId<Self::Nid>,
@@ -1625,6 +1646,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, FsError::Io { .. }));
+        let err = provider.set_mtime(hello, Utc::now()).await.unwrap_err();
+        match err {
+            FsError::Io {
+                operation, message, ..
+            } => {
+                assert_eq!(operation, FsOperation::SetMtime);
+                assert!(message.contains("read-only"));
+            }
+            other => panic!("expected an Io read-only error, got {other:?}"),
+        }
+        let err = provider.exchange_node(hello, root).await.unwrap_err();
+        match err {
+            FsError::Io {
+                operation, message, ..
+            } => {
+                assert_eq!(operation, FsOperation::Exchange);
+                assert!(message.contains("read-only"));
+            }
+            other => panic!("expected an Io read-only error, got {other:?}"),
+        }
 
         // The capability hook reports the same centralized read-only error.
         let err = provider.check_writable(FsOperation::Write).unwrap_err();

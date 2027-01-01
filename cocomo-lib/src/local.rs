@@ -38,7 +38,9 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{
+    DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt,
+};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions as CapOpenOptions},
@@ -440,6 +442,43 @@ impl LocalFs {
     ) {
         let metadata = Self::cap_os_metadata(meta);
         self.cache.modify(id, |node| node.set_metadata(metadata));
+    }
+
+    /// Rename `name` in `parent` to `new_name` in `new_parent` and update
+    /// the cached node `id` from the first path to the second.
+    fn rename_cached(
+        &self,
+        parent: &Dir,
+        name: &OsStr,
+        new_parent: &Dir,
+        new_name: &OsStr,
+        paths: (&Path, &Path),
+        id: u64,
+    ) -> io::Result<()> {
+        parent.rename(name, new_parent, new_name)?;
+        self.cache.rename_path(paths.0, paths.1, id);
+        Ok(())
+    }
+
+    /// Return a temporary sibling name in `parent` that does not exist yet.
+    fn unique_temp_sibling(
+        parent: &Dir,
+        base_name: &OsStr,
+    ) -> io::Result<OsString> {
+        for _ in 0..4 {
+            let name = temp_file_name(base_name)?;
+            match parent.symlink_metadata(&name) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(name);
+                }
+                Ok(_) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary name collision",
+        ))
     }
 
     /// Build a [`Node`] from already extracted metadata and symlink target.
@@ -2154,13 +2193,146 @@ impl WritableFileSystem for LocalFs {
             old_path.parent().unwrap_or(Path::new("/")).join(new_name);
         let (parent, old_name) = self.pinned_parent(&node)?;
 
-        // Rename relative to the pinned parent.
-        parent
-            .rename(&old_name, &parent, new_name)
-            .map_err(|e| wrap(e, FsOperation::Rename, old_path.clone()))?;
+        // Rename relative to the pinned parent and update the cache.
+        self.rename_cached(
+            &parent,
+            &old_name,
+            &parent,
+            new_name,
+            (&old_path, &new_path),
+            *id.get(),
+        )
+        .map_err(|e| wrap(e, FsOperation::Rename, old_path))?;
 
-        // Update cache: remove old entries, insert new node.
-        self.cache.rename_path(&old_path, &new_path, *id.get());
+        Ok(())
+    }
+
+    async fn set_mtime(
+        &self,
+        id: NodeId<Self::Nid>,
+        modified: DateTime<Utc>,
+    ) -> Result<()> {
+        let node = self.get_node(id)?;
+        let path = node.path().to_path_buf();
+        let (parent, name) = self.pinned_parent(&node)?;
+        // Directories are opened read-only (a write open fails on macOS),
+        // files for writing; the timestamp update works on both descriptors.
+        let is_dir = parent
+            .metadata(&name)
+            .map_err(|e| wrap(e, FsOperation::SetMtime, path.clone()))?
+            .is_dir();
+        let mut options = CapOpenOptions::new();
+        if is_dir {
+            options.read(true).maybe_dir(true);
+        } else {
+            options.write(true);
+        }
+        let file = parent
+            .open_with(&name, &options)
+            .map_err(|e| wrap(e, FsOperation::SetMtime, path.clone()))?;
+        let modified: SystemTime = modified.into();
+        file.into_std()
+            .set_modified(modified)
+            .map_err(|e| wrap(e, FsOperation::SetMtime, path.clone()))?;
+
+        // Re-stat and refresh the cached node so subsequent scans observe the
+        // updated modification time.
+        let meta = parent
+            .symlink_metadata(&name)
+            .map_err(|e| wrap(e, FsOperation::SetMtime, path))?;
+        self.refresh_cached_metadata_cap(*id.get(), &meta);
+        Ok(())
+    }
+
+    async fn exchange_node(
+        &self,
+        a: NodeId<Self::Nid>,
+        b: NodeId<Self::Nid>,
+    ) -> Result<()> {
+        if *a.get() == *b.get() {
+            let path = self.get_node(a)?.path().to_path_buf();
+            return Err(FsError::InvalidArgument {
+                operation: FsOperation::Exchange,
+                path,
+                message: "cannot exchange a node with itself".into(),
+            });
+        }
+        let node_a = self.get_node(a)?;
+        let node_b = self.get_node(b)?;
+        let a_path = node_a.path().to_path_buf();
+        let b_path = node_b.path().to_path_buf();
+        let (a_parent, a_name) = self.pinned_parent(&node_a)?;
+        let (b_parent, b_name) = self.pinned_parent(&node_b)?;
+        let temp_name = Self::unique_temp_sibling(&a_parent, &a_name)
+            .map_err(|e| wrap(e, FsOperation::Exchange, a_path.clone()))?;
+        let temp_path =
+            a_path.parent().unwrap_or(Path::new("/")).join(&temp_name);
+        let id_a = *a.get();
+        let id_b = *b.get();
+
+        // Step 1: move `a` aside to a unique temporary sibling name.
+        self.rename_cached(
+            &a_parent,
+            &a_name,
+            &a_parent,
+            &temp_name,
+            (&a_path, &temp_path),
+            id_a,
+        )
+        .map_err(|e| wrap(e, FsOperation::Exchange, a_path.clone()))?;
+
+        // Step 2: move `b` to `a`'s old location, restoring `a` on failure.
+        if let Err(e) = self.rename_cached(
+            &b_parent,
+            &b_name,
+            &a_parent,
+            &a_name,
+            (&b_path, &a_path),
+            id_b,
+        ) {
+            let _ = self.rename_cached(
+                &a_parent,
+                &temp_name,
+                &a_parent,
+                &a_name,
+                (&temp_path, &a_path),
+                id_a,
+            );
+            return Err(wrap(e, FsOperation::Exchange, b_path));
+        }
+
+        // Step 3: move `a` from the temporary name to `b`'s old location,
+        // rolling both earlier moves back on failure.
+        if let Err(e) = self.rename_cached(
+            &a_parent,
+            &temp_name,
+            &b_parent,
+            &b_name,
+            (&temp_path, &b_path),
+            id_a,
+        ) {
+            if self
+                .rename_cached(
+                    &a_parent,
+                    &a_name,
+                    &b_parent,
+                    &b_name,
+                    (&a_path, &b_path),
+                    id_b,
+                )
+                .is_ok()
+            {
+                let _ = self.rename_cached(
+                    &a_parent,
+                    &temp_name,
+                    &a_parent,
+                    &a_name,
+                    (&temp_path, &a_path),
+                    id_a,
+                );
+            }
+            return Err(wrap(e, FsOperation::Exchange, b_path));
+        }
 
         Ok(())
     }
@@ -4470,6 +4642,103 @@ mod tests {
         let id2 = fs.resolve_path(&file_path).await.unwrap();
         assert_eq!(id, id2);
         assert_eq!(fs.node_metadata(id2).unwrap().size, 10);
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn node_set_mtime_updates_file_and_directory() {
+        use std::time::Duration;
+
+        let base = temp_dir().join("node_set_mtime");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let file = base.join("file.txt");
+        let sub = base.join("sub");
+        fs_err::write(&file, "data").unwrap();
+        fs_err::create_dir(&sub).unwrap();
+
+        let modified =
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let expected = DateTime::<Utc>::from(modified);
+        let fs = LocalFs::new("node_test");
+        for path in [&file, &sub] {
+            let id = fs.resolve_path(path).await.unwrap();
+            fs.set_mtime(id, expected).await.unwrap();
+            assert_eq!(fs.node_metadata(id).unwrap().modified, expected);
+            assert_eq!(
+                fs_err::metadata(path).unwrap().modified().unwrap(),
+                modified
+            );
+        }
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn node_exchange_swaps_entries_and_cache() {
+        let base = temp_dir().join("node_exchange");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let a = base.join("a.txt");
+        let b = base.join("b_dir");
+        fs_err::write(&a, "alpha").unwrap();
+        fs_err::create_dir(&b).unwrap();
+
+        let fs = LocalFs::new("node_test");
+        let id_a = fs.resolve_path(&a).await.unwrap();
+        let id_b = fs.resolve_path(&b).await.unwrap();
+
+        fs.exchange_node(id_a, id_b).await.unwrap();
+
+        assert!(a.is_dir());
+        assert_eq!(fs_err::read_to_string(&b).unwrap(), "alpha");
+        let node_a = fs.get_node(id_a).unwrap();
+        assert_eq!(node_a.path(), b.as_path());
+        assert_eq!(node_a.name(), OsStr::new("b_dir"));
+        let node_b = fs.get_node(id_b).unwrap();
+        assert_eq!(node_b.path(), a.as_path());
+        assert_eq!(node_b.name(), OsStr::new("a.txt"));
+        assert_eq!(fs.cache.lookup_path(&a), Some(*id_b.get()));
+        assert_eq!(fs.cache.lookup_path(&b), Some(*id_a.get()));
+        let entries: Vec<_> = fs_err::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 2, "no temporary sibling may remain");
+
+        fs_err::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn node_exchange_rolls_back_on_failure() {
+        let base = temp_dir().join("node_exchange_rollback");
+        let _ = fs_err::remove_dir_all(&base);
+        fs_err::create_dir_all(&base).unwrap();
+        let a = base.join("a.txt");
+        let b = base.join("b.txt");
+        fs_err::write(&a, "alpha").unwrap();
+        fs_err::write(&b, "bravo").unwrap();
+
+        let fs = LocalFs::new("node_test");
+        let id_a = fs.resolve_path(&a).await.unwrap();
+        let id_b = fs.resolve_path(&b).await.unwrap();
+        // Remove `b` behind the provider's back so the second rename fails.
+        fs_err::remove_file(&b).unwrap();
+
+        assert!(fs.exchange_node(id_a, id_b).await.is_err());
+
+        assert_eq!(fs_err::read_to_string(&a).unwrap(), "alpha");
+        assert!(!b.exists());
+        let node_a = fs.get_node(id_a).unwrap();
+        assert_eq!(node_a.path(), a.as_path());
+        assert_eq!(node_a.name(), OsStr::new("a.txt"));
+        assert_eq!(fs.cache.lookup_path(&a), Some(*id_a.get()));
+        let entries: Vec<_> = fs_err::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [OsString::from("a.txt")]);
 
         fs_err::remove_dir_all(&base).ok();
     }

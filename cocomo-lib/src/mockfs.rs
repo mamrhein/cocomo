@@ -1905,4 +1905,41 @@ mod tests {
         let target = fs.resolve_symlink(link).await.unwrap();
         assert!(fs.get_node(target).unwrap().kind().is_file());
     }
+
+    #[tokio::test]
+    async fn unsupported_mutations_report_operation_and_path() {
+        let fs = MockFs::new("mock")
+            .with_file("/a.txt", "alpha")
+            .with_file("/b.txt", "bravo");
+        let a = fs.resolve_path(Path::new("/a.txt")).await.unwrap();
+        let b = fs.resolve_path(Path::new("/b.txt")).await.unwrap();
+
+        let err = fs.set_mtime(a, Utc::now()).await.unwrap_err();
+        match err {
+            FsError::Io {
+                operation,
+                path,
+                message,
+            } => {
+                assert_eq!(operation, FsOperation::SetMtime);
+                assert_eq!(path, PathBuf::from("/a.txt"));
+                assert!(message.contains("mock"));
+            }
+            other => panic!("expected an Io error, got {other:?}"),
+        }
+
+        let err = fs.exchange_node(a, b).await.unwrap_err();
+        match err {
+            FsError::Io {
+                operation,
+                path,
+                message,
+            } => {
+                assert_eq!(operation, FsOperation::Exchange);
+                assert_eq!(path, PathBuf::from("/a.txt"));
+                assert!(message.contains("mock"));
+            }
+            other => panic!("expected an Io error, got {other:?}"),
+        }
+    }
 }

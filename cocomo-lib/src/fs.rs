@@ -42,14 +42,12 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
-// Only referenced by intra-doc links in the trait documentation.
-#[allow(unused_imports)]
-use crate::error::FsError;
 use crate::{
-    error::{FsOperation, Result},
+    error::{FsError, FsOperation, Result},
     file::FsFile,
     identity::{DirId, FileId, FileSystemId, NodeId},
     meta::Metadata,
@@ -391,6 +389,48 @@ pub trait WritableFileSystem: NodeFileSystem {
         id: NodeId<Self::Nid>,
         new_name: &OsStr,
     ) -> Result<()>;
+
+    /// Set the modification time of a node.
+    ///
+    /// Providers that cannot update timestamps keep this default
+    /// implementation, which returns an [`FsError::Io`] naming the
+    /// operation and node path.
+    async fn set_mtime(
+        &self,
+        id: NodeId<Self::Nid>,
+        _modified: DateTime<Utc>,
+    ) -> Result<()> {
+        let path = self.get_node(id)?.path().to_path_buf();
+        Err(FsError::Io {
+            operation: FsOperation::SetMtime,
+            path,
+            message: format!(
+                "{} does not support setting modification times",
+                self.label()
+            ),
+        })
+    }
+
+    /// Exchange the locations of two nodes within the same filesystem.
+    ///
+    /// Providers that cannot exchange entries keep this default
+    /// implementation, which returns an [`FsError::Io`] naming the
+    /// operation and node path.
+    async fn exchange_node(
+        &self,
+        a: NodeId<Self::Nid>,
+        _b: NodeId<Self::Nid>,
+    ) -> Result<()> {
+        let path = self.get_node(a)?.path().to_path_buf();
+        Err(FsError::Io {
+            operation: FsOperation::Exchange,
+            path,
+            message: format!(
+                "{} does not support exchanging entries",
+                self.label()
+            ),
+        })
+    }
 
     /// Copy a node into a different directory within the same filesystem.
     ///

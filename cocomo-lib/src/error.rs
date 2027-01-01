@@ -27,8 +27,12 @@ pub enum FsOperation {
     Remove,
     /// Renaming or moving a path.
     Rename,
+    /// Exchanging two entries.
+    Exchange,
     /// Moving a node to a different parent.
     Move,
+    /// Setting a modification time.
+    SetMtime,
     /// Copying a path.
     Copy,
     /// Creating a directory.
@@ -56,7 +60,9 @@ impl fmt::Display for FsOperation {
             FsOperation::Flush => write!(f, "flush"),
             FsOperation::Remove => write!(f, "remove"),
             FsOperation::Rename => write!(f, "rename"),
+            FsOperation::Exchange => write!(f, "exchange"),
             FsOperation::Move => write!(f, "move"),
+            FsOperation::SetMtime => write!(f, "set_mtime"),
             FsOperation::Copy => write!(f, "copy"),
             FsOperation::CreateDir => write!(f, "create_dir"),
             FsOperation::CreateFile => write!(f, "create_file"),
@@ -385,8 +391,32 @@ mod tests {
         assert_eq!(format!("{}", FsOperation::Read), "read");
         assert_eq!(format!("{}", FsOperation::CreateDir), "create_dir");
         assert_eq!(format!("{}", FsOperation::Flush), "flush");
+        assert_eq!(format!("{}", FsOperation::Exchange), "exchange");
         assert_eq!(format!("{}", FsOperation::Move), "move");
+        assert_eq!(format!("{}", FsOperation::SetMtime), "set_mtime");
         assert_eq!(format!("{}", FsOperation::Resolve), "resolve");
+    }
+
+    #[test]
+    fn new_mutation_operations_render_in_errors() {
+        let err = wrap(
+            io::Error::other("boom"),
+            FsOperation::SetMtime,
+            PathBuf::from("/data/a.txt"),
+        );
+        assert_eq!(
+            err.to_string(),
+            "I/O error during set_mtime on /data/a.txt: boom"
+        );
+        let err = wrap(
+            io::Error::other("boom"),
+            FsOperation::Exchange,
+            PathBuf::from("/data/b.txt"),
+        );
+        assert_eq!(
+            err.to_string(),
+            "I/O error during exchange on /data/b.txt: boom"
+        );
     }
 
     #[test]
