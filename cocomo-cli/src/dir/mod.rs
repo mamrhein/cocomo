@@ -94,7 +94,8 @@ pub(crate) async fn dir_compare<R: EndpointResolver>(
         &args.left,
         &args.right,
         args.profile.as_deref(),
-    )?;
+    )
+    .await?;
     let config = if args.content {
         CompareConfig::full()
     } else {
@@ -309,7 +310,8 @@ pub(crate) async fn dir_sync<R: EndpointResolver>(
         &args.left,
         &args.right,
         args.profile.as_deref(),
-    )?;
+    )
+    .await?;
 
     // Every operation destroys data on one side: the mirroring operations
     // and `--delete-orphans` remove entries, the copy and update

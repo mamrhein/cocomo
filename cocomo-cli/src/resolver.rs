@@ -9,6 +9,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use async_trait::async_trait;
 pub use cocomo_lib::resolver::EndpointPair;
 use cocomo_lib::{
     ProviderId, ResolvedEndpoint, WritableFileSystem,
@@ -29,7 +30,8 @@ use crate::error::CliError;
 /// via [`ProductionResolver`]; tests inject a resolver backed by
 /// `cocomo_lib::MockFs` to exercise the command logic against an in-memory
 /// tree with injected errors.
-pub trait EndpointResolver {
+#[async_trait]
+pub trait EndpointResolver: Send + Sync {
     /// The filesystem type this resolver produces. It must support the
     /// node-based scan, compare, and sync pipelines and the path
     /// conveniences of the text commands.
@@ -40,7 +42,7 @@ pub trait EndpointResolver {
     /// endpoint. Both sides of a pair command that resolve to the same
     /// identity receive the same instance, so one connection services
     /// both; sides backed by different profiles never share a provider.
-    fn resolve(
+    async fn resolve(
         &self,
         url: &Url,
         profile_id: Option<&str>,
@@ -56,15 +58,16 @@ pub trait EndpointResolver {
 /// the profile store, the environment, and the keychain do not supply.
 pub struct ProductionResolver;
 
+#[async_trait]
 impl EndpointResolver for ProductionResolver {
     type Fs = Provider;
 
-    fn resolve(
+    async fn resolve(
         &self,
         url: &Url,
         profile_id: Option<&str>,
     ) -> Result<ResolvedEndpoint<Provider>, CliError> {
-        Ok(resolve_provider(url, profile_id, &TtyPrompter::new())?)
+        Ok(resolve_provider(url, profile_id, &TtyPrompter::new()).await?)
     }
 
     fn provider_id(&self, fs: &Provider) -> ProviderId {
@@ -78,13 +81,13 @@ impl EndpointResolver for ProductionResolver {
 /// The in-provider path comes from the library's [`provider_path`], so a
 /// ZIP argument yields its location inside the archive rather than the
 /// archive file.
-pub(crate) fn resolve_endpoint<R: EndpointResolver>(
+pub(crate) async fn resolve_endpoint<R: EndpointResolver>(
     resolver: &R,
     arg: &str,
     profile_id: Option<&str>,
 ) -> Result<(Arc<R::Fs>, PathBuf), CliError> {
     let url = Url::parse(arg)?;
-    let resolved = resolver.resolve(&url, profile_id)?;
+    let resolved = resolver.resolve(&url, profile_id).await?;
     Ok((resolved.fs, provider_path(&url).to_path_buf()))
 }
 
@@ -100,7 +103,7 @@ pub(crate) fn resolve_endpoint<R: EndpointResolver>(
 /// Both the shared-or-separate decision and the in-provider paths come
 /// from the library (`endpoint_pair_with` and [`provider_path`]), so the
 /// CLI cannot drift from the behaviour of `Endpoint`.
-pub(crate) fn resolve_endpoint_pair<R: EndpointResolver>(
+pub(crate) async fn resolve_endpoint_pair<R: EndpointResolver>(
     resolver: &R,
     left_arg: &str,
     right_arg: &str,
@@ -110,7 +113,8 @@ pub(crate) fn resolve_endpoint_pair<R: EndpointResolver>(
     let right_url = Url::parse(right_arg)?;
     let pair = endpoint_pair_with(&left_url, &right_url, |url| {
         resolver.resolve(url, profile_id)
-    })?;
+    })
+    .await?;
     Ok((
         pair,
         provider_path(&left_url).to_path_buf(),

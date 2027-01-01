@@ -54,8 +54,7 @@ use crate::{
 
 /// Type-erased node filesystem, matching what [`Session`] accepts.
 #[allow(dead_code)]
-type AnyNodeFs =
-    dyn cocomo_lib::fs::NodeFileSystem<Nid = u64, FsId = u64>;
+type AnyNodeFs = dyn cocomo_lib::fs::NodeFileSystem<Nid = u64, FsId = u64>;
 
 /// A single open tab in the GUI.
 ///
@@ -714,13 +713,15 @@ impl SavedSessionStore {
             config.left.profile.as_deref(),
             config.left.path.clone(),
             &prompter,
-        )?;
+        )
+        .await?;
         let right = Endpoint::from_ref(
             &config.right.provider,
             config.right.profile.as_deref(),
             config.right.path.clone(),
             &prompter,
-        )?;
+        )
+        .await?;
 
         let left_fs: Arc<AnyNodeFs> = left.fs_arc();
         let right_fs: Arc<AnyNodeFs> = right.fs_arc();
@@ -731,7 +732,8 @@ impl SavedSessionStore {
                     center.profile.as_deref(),
                     center.path.clone(),
                     &prompter,
-                )?
+                )
+                .await?
                 .fs_arc(),
             ),
             None => None,
@@ -967,13 +969,14 @@ impl GuiSessionManager {
         // the same credential rule as the two main sides (the cache is
         // already warm when the sides came through the dialog).
         let center = config.center.as_ref().and_then(|center| {
-            Endpoint::from_ref(
-                &center.provider,
-                center.profile.as_deref(),
-                center.path.clone(),
-                &DialogPrompter,
-            )
-            .ok()
+            crate::runtime::handle()
+                .block_on(Endpoint::from_ref(
+                    &center.provider,
+                    center.profile.as_deref(),
+                    center.path.clone(),
+                    &DialogPrompter,
+                ))
+                .ok()
         });
 
         let state = cx.new(|cx| {

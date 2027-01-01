@@ -26,7 +26,9 @@
 
 use std::{
     fmt,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, OnceLock},
 };
 
@@ -178,7 +180,7 @@ pub fn provider_path(url: &Url) -> &Path {
 /// endpoint, including the profile the credentials came from (explicitly
 /// requested or auto-matched), so callers can tell two equal transport
 /// identities backed by different profiles apart.
-pub fn resolve_provider(
+pub async fn resolve_provider(
     url: &Url,
     profile_id: Option<&str>,
     prompter: &dyn Prompter,
@@ -192,13 +194,9 @@ pub fn resolve_provider(
             Some(ProfileStore::open_default()?)
         };
     let secrets = Secrets::new();
-    let provider = Provider::resolve(
-        url,
-        store.as_ref(),
-        profile_id,
-        &secrets,
-        prompter,
-    )?;
+    let provider =
+        Provider::resolve(url, store.as_ref(), profile_id, &secrets, prompter)
+            .await?;
     let identity =
         endpoint_identity(url, resolved_profile(&provider).as_deref());
     Ok(ResolvedEndpoint {
@@ -236,16 +234,20 @@ pub enum EndpointPair<N> {
 /// which injects a mock in tests) go through this function instead of
 /// repeating the identity check, so the shared-or-separate decision cannot
 /// diverge from [`resolve_endpoint_pair`].
-pub fn endpoint_pair_with<N, E, F>(
-    left_url: &Url,
-    right_url: &Url,
+pub async fn endpoint_pair_with<'a, N, E, F>(
+    left_url: &'a Url,
+    right_url: &'a Url,
     mut resolve: F,
 ) -> Result<EndpointPair<N>, E>
 where
-    F: FnMut(&Url) -> Result<ResolvedEndpoint<N>, E>,
+    F: FnMut(
+        &'a Url,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<ResolvedEndpoint<N>, E>> + 'a>,
+    >,
 {
-    let left = resolve(left_url)?;
-    let right = resolve(right_url)?;
+    let left = resolve(left_url).await?;
+    let right = resolve(right_url).await?;
     if left.identity == right.identity {
         return Ok(EndpointPair::Shared(left.fs));
     }
@@ -254,13 +256,13 @@ where
 
 /// Resolve one path-like argument into a filesystem instance and the path
 /// within it.
-pub fn resolve_endpoint(
+pub async fn resolve_endpoint(
     arg: &str,
     profile_id: Option<&str>,
     prompter: &dyn Prompter,
 ) -> Result<(Arc<Provider>, PathBuf), ResolverError> {
     let url = Url::parse(arg)?;
-    let resolved = resolve_provider(&url, profile_id, prompter)?;
+    let resolved = resolve_provider(&url, profile_id, prompter).await?;
     Ok((resolved.fs, provider_path(&url).to_path_buf()))
 }
 
@@ -272,7 +274,7 @@ pub fn resolve_endpoint(
 /// resolve to one instance per side, so a mixed pair such as
 /// `ftp://host/pub` vs. `./src` is accepted and each side runs against its
 /// own backend.
-pub fn resolve_endpoint_pair(
+pub async fn resolve_endpoint_pair(
     left_arg: &str,
     right_arg: &str,
     profile_id: Option<&str>,
@@ -281,8 +283,9 @@ pub fn resolve_endpoint_pair(
     let left_url = Url::parse(left_arg)?;
     let right_url = Url::parse(right_arg)?;
     let pair = endpoint_pair_with(&left_url, &right_url, |url| {
-        resolve_provider(url, profile_id, prompter)
-    })?;
+        Box::pin(resolve_provider(url, profile_id, prompter))
+    })
+    .await?;
     Ok((
         pair,
         provider_path(&left_url).to_path_buf(),
@@ -357,7 +360,7 @@ impl Endpoint {
     /// fails instead of silently matching another profile. Session files
     /// written before profiles existed pass `None`, keeping the legacy
     /// auto-matching behavior.
-    pub fn from_ref(
+    pub async fn from_ref(
         provider: &str,
         profile: Option<&str>,
         path: PathBuf,
@@ -374,7 +377,7 @@ impl Endpoint {
         } else {
             url.path = path;
         }
-        let resolved = resolve_provider(&url, profile, prompter)?;
+        let resolved = resolve_provider(&url, profile, prompter).await?;
         Ok(Self::new(resolved.fs, url))
     }
 
@@ -713,8 +716,8 @@ mod tests {
         assert_ne!(work, unprofiled);
     }
 
-    #[test]
-    fn equal_transport_identities_with_different_profiles_are_not_shared() {
+    #[tokio::test]
+    async fn equal_transport_identities_with_different_profiles_not_shared() {
         // Issue #147: auto-matching depends on the URL's *explicit*
         // port, so `ftp://host.example` and `ftp://host.example:21` can
         // resolve to different profiles even though their transport
@@ -728,7 +731,9 @@ mod tests {
             endpoint_identity(&right, None)
         );
         let resolutions = Cell::new(0usize);
-        let mut resolve = |url: &Url| {
+        let mut resolve = |url: &Url| -> Pin<
+            Box<dyn Future<Output = Result<_, Infallible>> + '_>,
+        > {
             // Stand in for a profile store whose auto-match selects a
             // profile by the URL's explicit port.
             let profile = match url.port {
@@ -736,12 +741,16 @@ mod tests {
                 None => "default-port-ftp",
             };
             resolutions.set(resolutions.get() + 1);
-            Ok::<_, Infallible>(ResolvedEndpoint {
-                fs: ftp_provider_from_profile(profile),
-                identity: endpoint_identity(url, Some(profile)),
-            })
+            Box::pin(std::future::ready(Ok::<_, Infallible>(
+                ResolvedEndpoint {
+                    fs: ftp_provider_from_profile(profile),
+                    identity: endpoint_identity(url, Some(profile)),
+                },
+            )))
         };
-        let pair = endpoint_pair_with(&left, &right, &mut resolve).unwrap();
+        let pair = endpoint_pair_with(&left, &right, &mut resolve)
+            .await
+            .unwrap();
         match pair {
             EndpointPair::Separate(l, r) => {
                 assert_eq!(l.label(), "default-port-ftp");
@@ -754,20 +763,26 @@ mod tests {
         assert_eq!(resolutions.get(), 2);
     }
 
-    #[test]
-    fn equal_resolved_identities_share_one_provider() {
+    #[tokio::test]
+    async fn equal_resolved_identities_share_one_provider() {
         // The sharing decision follows the *resolved* identity: when both
         // spellings resolve to the same profile, one provider serves the
         // pair.
         let left = Url::parse("ftp://host.example/pub").unwrap();
         let right = Url::parse("ftp://host.example:21/pub").unwrap();
-        let mut resolve = |url: &Url| {
-            Ok::<_, Infallible>(ResolvedEndpoint {
-                fs: ftp_provider_from_profile("work-ftp"),
-                identity: endpoint_identity(url, Some("work-ftp")),
-            })
+        let mut resolve = |url: &Url| -> Pin<
+            Box<dyn Future<Output = Result<_, Infallible>> + '_>,
+        > {
+            Box::pin(std::future::ready(Ok::<_, Infallible>(
+                ResolvedEndpoint {
+                    fs: ftp_provider_from_profile("work-ftp"),
+                    identity: endpoint_identity(url, Some("work-ftp")),
+                },
+            )))
         };
-        let pair = endpoint_pair_with(&left, &right, &mut resolve).unwrap();
+        let pair = endpoint_pair_with(&left, &right, &mut resolve)
+            .await
+            .unwrap();
         match pair {
             EndpointPair::Shared(fs) => assert_eq!(fs.label(), "work-ftp"),
             EndpointPair::Separate(..) => {
@@ -808,8 +823,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn two_archives_resolve_to_separate_providers() {
+    #[tokio::test]
+    async fn two_archives_resolve_to_separate_providers() {
         let dir = tempfile::tempdir().unwrap();
         let a = write_zip(dir.path(), "a.zip", "hello.txt", b"one");
         let b = write_zip(dir.path(), "b.zip", "hello.txt", b"two");
@@ -819,6 +834,7 @@ mod tests {
             None,
             &NullPrompter,
         )
+        .await
         .unwrap();
         let (left_fs, right_fs) = match pair {
             EndpointPair::Separate(l, r) => (l, r),
@@ -845,25 +861,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_local_path_resolves_to_the_local_provider() {
-        let (fs, path) =
-            resolve_endpoint("./some/dir", None, &NullPrompter).unwrap();
+    #[tokio::test]
+    async fn a_local_path_resolves_to_the_local_provider() {
+        let (fs, path) = resolve_endpoint("./some/dir", None, &NullPrompter)
+            .await
+            .unwrap();
         assert!(matches!(*fs, Provider::Local(_)));
         assert_eq!(path, PathBuf::from("./some/dir"));
     }
 
-    #[test]
-    fn a_local_pair_shares_one_provider_instance() {
+    #[tokio::test]
+    async fn a_local_pair_shares_one_provider_instance() {
         let (pair, left, right) =
-            resolve_endpoint_pair("./a", "./b", None, &NullPrompter).unwrap();
+            resolve_endpoint_pair("./a", "./b", None, &NullPrompter)
+                .await
+                .unwrap();
         assert!(matches!(pair, EndpointPair::Shared(_)));
         assert_eq!(left, PathBuf::from("./a"));
         assert_eq!(right, PathBuf::from("./b"));
     }
 
-    #[test]
-    fn a_zip_endpoint_resolves_to_its_entry() {
+    #[tokio::test]
+    async fn a_zip_endpoint_resolves_to_its_entry() {
         let dir = tempfile::tempdir().unwrap();
         let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
         let (fs, path) = resolve_endpoint(
@@ -871,6 +890,7 @@ mod tests {
             None,
             &NullPrompter,
         )
+        .await
         .unwrap();
         assert!(matches!(*fs, Provider::Zip(_)));
         // The provider addresses the archive, so the returned path is the
@@ -878,8 +898,8 @@ mod tests {
         assert_eq!(path, PathBuf::from("docs/file.txt"));
     }
 
-    #[test]
-    fn a_zip_archive_root_resolves_to_the_provider_root() {
+    #[tokio::test]
+    async fn a_zip_archive_root_resolves_to_the_provider_root() {
         let dir = tempfile::tempdir().unwrap();
         let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
         let (fs, path) = resolve_endpoint(
@@ -887,13 +907,14 @@ mod tests {
             None,
             &NullPrompter,
         )
+        .await
         .unwrap();
         assert!(matches!(*fs, Provider::Zip(_)));
         assert_eq!(path, PathBuf::from("/"));
     }
 
-    #[test]
-    fn a_zip_pair_resolves_to_the_entries_of_both_sides() {
+    #[tokio::test]
+    async fn a_zip_pair_resolves_to_the_entries_of_both_sides() {
         let dir = tempfile::tempdir().unwrap();
         let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
         let (pair, left, right) = resolve_endpoint_pair(
@@ -902,19 +923,21 @@ mod tests {
             None,
             &NullPrompter,
         )
+        .await
         .unwrap();
         assert!(matches!(pair, EndpointPair::Shared(_)));
         assert_eq!(left, PathBuf::from("docs/file.txt"));
         assert_eq!(right, PathBuf::from("docs"));
     }
 
-    #[test]
-    fn credentials_in_a_url_are_refused() {
+    #[tokio::test]
+    async fn credentials_in_a_url_are_refused() {
         let err = resolve_endpoint(
             "ftp://user:pw@host.example/p",
             None,
             &NullPrompter,
         )
+        .await
         .unwrap_err();
         assert!(matches!(
             err,
@@ -922,10 +945,11 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn an_unsupported_scheme_is_refused() {
+    #[tokio::test]
+    async fn an_unsupported_scheme_is_refused() {
         let err =
             resolve_endpoint("gopher://host.example/p", None, &NullPrompter)
+                .await
                 .unwrap_err();
         assert!(matches!(
             err,
@@ -956,8 +980,8 @@ mod tests {
         assert_eq!(no_port.provider_ref(), "sftp://[fe80::1]");
     }
 
-    #[test]
-    fn a_saved_local_ref_rebuilds_a_local_endpoint() {
+    #[tokio::test]
+    async fn a_saved_local_ref_rebuilds_a_local_endpoint() {
         for provider in ["local", "file"] {
             let endpoint = Endpoint::from_ref(
                 provider,
@@ -965,6 +989,7 @@ mod tests {
                 "/x/y".into(),
                 &NullPrompter,
             )
+            .await
             .unwrap();
             assert!(endpoint.is_local());
             assert_eq!(endpoint.path(), Path::new("/x/y"));
@@ -996,8 +1021,8 @@ mod tests {
         assert!(endpoint.with_path("/").parent().is_none());
     }
 
-    #[test]
-    fn a_saved_zip_ref_rebuilds_a_zip_endpoint() {
+    #[tokio::test]
+    async fn a_saved_zip_ref_rebuilds_a_zip_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("a.zip");
         {
@@ -1016,6 +1041,7 @@ mod tests {
             "docs/readme.md".into(),
             &NullPrompter,
         )
+        .await
         .unwrap();
         assert_eq!(endpoint.path(), Path::new("docs/readme.md"));
         assert_eq!(endpoint.provider_ref(), provider);

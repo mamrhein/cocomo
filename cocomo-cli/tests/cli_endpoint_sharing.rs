@@ -19,6 +19,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use clap::Parser;
 use cocomo_cli::{Cli, CliError, DiffResult, EndpointResolver, run};
 use cocomo_lib::{
@@ -53,10 +54,11 @@ impl RecordingResolver {
     }
 }
 
+#[async_trait]
 impl EndpointResolver for RecordingResolver {
     type Fs = MockFs;
 
-    fn resolve(
+    async fn resolve(
         &self,
         url: &Url,
         _profile_id: Option<&str>,

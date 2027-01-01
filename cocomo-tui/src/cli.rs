@@ -97,6 +97,7 @@ pub(crate) async fn resolve_startup_side<P: Prompter + Sync>(
         return Ok(Endpoint::local(path));
     }
     let resolved = resolve_provider(&url, profile_id, prompter)
+        .await
         .map_err(TuiError::Resolve)?;
     Ok(Endpoint::new(resolved.fs, url))
 }

@@ -131,7 +131,8 @@ pub(super) async fn text_compare<R: EndpointResolver>(
         &args.left,
         &args.right,
         args.profile.as_deref(),
-    )?;
+    )
+    .await?;
     let (left_fs, right_fs) = pair_sides(&pair);
     let left_content =
         read_text(left_fs, &left_path, &args.left, args.max_size).await?;
@@ -199,7 +200,8 @@ pub(super) async fn text_diff<R: EndpointResolver>(
         &args.left,
         &args.right,
         args.profile.as_deref(),
-    )?;
+    )
+    .await?;
     let (left_fs, right_fs) = pair_sides(&pair);
     let left_content =
         read_text(left_fs, &left_path, &args.left, args.max_size).await?;

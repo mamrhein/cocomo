@@ -434,13 +434,13 @@ async fn execute_sync_session(
 /// when the session recorded one; the running TUI must pass a
 /// [`NullPrompter`] because a terminal prompt would corrupt the alternate
 /// screen.
-fn resolve_endpoint_ref(
+async fn resolve_endpoint_ref(
     provider: &str,
     profile: Option<&str>,
     path: PathBuf,
     prompter: &dyn Prompter,
 ) -> Result<Endpoint> {
-    Ok(Endpoint::from_ref(provider, profile, path, prompter)?)
+    Ok(Endpoint::from_ref(provider, profile, path, prompter).await?)
 }
 
 /// Create a session from a saved config.
@@ -464,13 +464,15 @@ async fn create_session_from_config(
         config.left.profile.as_deref(),
         config.left.path.clone(),
         &prompter,
-    )?;
+    )
+    .await?;
     let right = resolve_endpoint_ref(
         &config.right.provider,
         config.right.profile.as_deref(),
         config.right.path.clone(),
         &prompter,
-    )?;
+    )
+    .await?;
 
     match config.session_type {
         LibSessionType::TextCompare | LibSessionType::TextPatch => {
@@ -1616,7 +1618,8 @@ pub(crate) fn process_session_action(action: SessionAction) {
                         snapshot.provider_id.profile.as_deref(),
                         snapshot.path.clone(),
                         &NullPrompter,
-                    )?;
+                    )
+                    .await?;
                     let live = capture_snapshot_node(
                         endpoint.fs(),
                         snapshot_provider_id(&endpoint),

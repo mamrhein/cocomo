@@ -129,11 +129,19 @@ fn keychain_lookup(service: &str, account: &str) -> Option<String> {
 }
 
 /// Interactive, one-time credential entry for a remote endpoint.
-pub trait Prompter {
+pub trait Prompter: Send + Sync {
     /// Return whether interactive credential entry is possible for
     /// `endpoint` (a terminal prompt attached to a TTY, or a GUI dialog
     /// that already has credentials ready for that endpoint).
     fn is_tty(&self, endpoint: &str) -> bool;
+
+    /// Return whether prompting blocks the calling thread, as a terminal
+    /// prompt does. Non-blocking prompters such as the GUI dialog answer
+    /// from already-entered credentials and must use the async reachability
+    /// probe.
+    fn is_terminal_prompt(&self) -> bool {
+        false
+    }
 
     /// Prompt for the username to log in at `endpoint`.
     fn prompt_user(&self, endpoint: &str) -> Option<String>;
@@ -176,6 +184,10 @@ impl Prompter for TtyPrompter {
     #[cfg(feature = "prompt")]
     fn is_tty(&self, _endpoint: &str) -> bool {
         io::stdin().is_terminal() && io::stderr().is_terminal()
+    }
+
+    fn is_terminal_prompt(&self) -> bool {
+        true
     }
 
     #[cfg(not(feature = "prompt"))]

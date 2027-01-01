@@ -48,7 +48,8 @@ pub(crate) async fn snapshot_capture<R: EndpointResolver>(
     resolver: &R,
 ) -> Result<DiffResult, CliError> {
     let (fs, in_path) =
-        resolve_endpoint(resolver, &args.path, args.profile.as_deref())?;
+        resolve_endpoint(resolver, &args.path, args.profile.as_deref())
+            .await?;
     let snapshot =
         capture_snapshot_node(&*fs, resolver.provider_id(&*fs), &in_path)
             .await

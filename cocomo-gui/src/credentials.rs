@@ -191,7 +191,13 @@ pub(crate) fn resolve_remote(
     retry: Rc<dyn Fn(&mut App)>,
     cx: &mut App,
 ) -> RemoteOpen {
-    match Endpoint::from_ref(provider, profile, path, &DialogPrompter) {
+    let resolved = crate::runtime::handle().block_on(Endpoint::from_ref(
+        provider,
+        profile,
+        path,
+        &DialogPrompter,
+    ));
+    match resolved {
         Ok(endpoint) => RemoteOpen::Resolved(endpoint),
         Err(ResolverError::Provider(ProviderError::AuthRequired {
             endpoint,

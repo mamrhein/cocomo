@@ -299,11 +299,9 @@ impl Provider {
             Self::Local(p) => Ok(p),
             Self::Ftp(p) => Ok(p),
             Self::Sftp(p) => Ok(p),
-            Self::Zip(p) => Err(FsError::read_only(
-                operation,
-                p.archive_path(),
-                p.label(),
-            )),
+            Self::Zip(p) => {
+                Err(FsError::read_only(operation, p.archive_path(), p.label()))
+            }
         }
     }
 
@@ -424,7 +422,7 @@ impl Provider {
     ///
     /// Returns a [`ProviderError`] if no provider can be resolved for
     /// `url`.
-    pub fn resolve(
+    pub async fn resolve(
         url: &Url,
         store: Option<&ProfileStore>,
         profile_id: Option<&str>,
@@ -451,9 +449,11 @@ impl Provider {
             ),
             "ftp" | "ftps" => {
                 Self::resolve_ftp(url, store, profile_id, secrets, prompter)
+                    .await
             }
             "sftp" => {
                 Self::resolve_sftp(url, store, profile_id, secrets, prompter)
+                    .await
             }
             scheme => Err(ProviderError::Unimplemented {
                 scheme: scheme.to_owned(),
@@ -463,7 +463,7 @@ impl Provider {
 
     /// Resolve an FTP/FTPS URL: profile store first, then secrets, then
     /// prompt (see [`Provider::resolve`]).
-    fn resolve_ftp(
+    async fn resolve_ftp(
         url: &Url,
         store: Option<&ProfileStore>,
         profile_id: Option<&str>,
@@ -524,7 +524,8 @@ impl Provider {
                 if let (Some(host), Some(port)) =
                     (&url.host, url.effective_port())
                 {
-                    probe_reachable(&endpoint, host, port)?;
+                    probe_before_prompt(&endpoint, host, port, prompter)
+                        .await?;
                 }
                 if user.is_none() {
                     user = prompter.prompt_user(&endpoint);
@@ -559,7 +560,7 @@ impl Provider {
     /// secret resolves, with a password fallback. When neither is available
     /// the resolution still succeeds: at connect time `SftpFs` falls back
     /// to ssh-agent identities and the default identity files in `~/.ssh`.
-    fn resolve_sftp(
+    async fn resolve_sftp(
         url: &Url,
         store: Option<&ProfileStore>,
         profile_id: Option<&str>,
@@ -623,7 +624,8 @@ impl Provider {
                 if let (Some(host), Some(port)) =
                     (&url.host, url.effective_port())
                 {
-                    probe_reachable(&endpoint, host, port)?;
+                    probe_before_prompt(&endpoint, host, port, prompter)
+                        .await?;
                 }
                 if user.is_none() {
                     user = prompter.prompt_user(&endpoint);
@@ -933,14 +935,62 @@ fn provider_type_for_url(url: &Url) -> Option<ProviderType> {
 /// How long the pre-prompt reachability probe waits for a TCP connection.
 const REACHABILITY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Probe whether `host` accepts TCP connections on `port`.
+/// Probe reachability using the path appropriate to `prompter`.
+///
+/// Terminal prompts already block the calling thread while reading input,
+/// so they may use the blocking probe. Non-blocking prompters such as the
+/// GUI dialog must use the async probe so resolution yields while waiting.
+async fn probe_before_prompt(
+    endpoint: &str,
+    host: &str,
+    port: u16,
+    prompter: &dyn Prompter,
+) -> std::result::Result<(), ProviderError> {
+    if prompter.is_terminal_prompt() {
+        probe_reachable_blocking(endpoint, host, port)
+    } else {
+        probe_reachable(endpoint, host, port).await
+    }
+}
+
+/// Async probe whether `host` accepts TCP connections on `port`.
 ///
 /// Prompting for credentials is pointless when the endpoint cannot be
 /// reached at all, so this runs right before any interactive prompt. The
 /// probe is a plain TCP connect: it verifies reachability only, not that
-/// the service on `port` speaks the expected protocol. It is deliberately
-/// blocking and bounded, like the terminal prompts it guards.
-fn probe_reachable(
+/// the service on `port` speaks the expected protocol. DNS resolution and
+/// the connection share one timeout budget.
+async fn probe_reachable(
+    endpoint: &str,
+    host: &str,
+    port: u16,
+) -> std::result::Result<(), ProviderError> {
+    let unreachable = |reason: String| ProviderError::Unreachable {
+        endpoint: endpoint.to_owned(),
+        reason,
+    };
+    let probe = async {
+        let mut addrs = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| unreachable(e.to_string()))?;
+        let addr = addrs
+            .next()
+            .ok_or_else(|| unreachable("no addresses found".to_owned()))?;
+        tokio::net::TcpStream::connect(addr)
+            .await
+            .map(|_| ())
+            .map_err(|e| unreachable(e.to_string()))
+    };
+    tokio::time::timeout(REACHABILITY_TIMEOUT, probe)
+        .await
+        .map_err(|_| unreachable("timed out".to_owned()))?
+}
+
+/// Blocking probe whether `host` accepts TCP connections on `port`.
+///
+/// Only the terminal-prompt path uses this, because the prompt itself
+/// already blocks the calling thread.
+fn probe_reachable_blocking(
     endpoint: &str,
     host: &str,
     port: u16,
@@ -1215,15 +1265,11 @@ impl WritableFileSystem for Provider {
     }
 
     async fn flush_node(&self, id: FileId<Self::Nid>) -> Result<()> {
-        self.writable(FsOperation::Flush)?
-            .flush_node(id)
-            .await
+        self.writable(FsOperation::Flush)?.flush_node(id).await
     }
 
     async fn remove_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
-        self.writable(FsOperation::Remove)?
-            .remove_node(id)
-            .await
+        self.writable(FsOperation::Remove)?.remove_node(id).await
     }
 
     async fn remove_all_node(&self, id: NodeId<Self::Nid>) -> Result<()> {
@@ -1258,9 +1304,7 @@ impl WritableFileSystem for Provider {
         src: NodeId<Self::Nid>,
         dst: DirId<Self::Nid>,
     ) -> Result<NodeId<Self::Nid>> {
-        self.writable(FsOperation::Move)?
-            .move_node(src, dst)
-            .await
+        self.writable(FsOperation::Move)?.move_node(src, dst).await
     }
 }
 
@@ -1363,7 +1407,7 @@ impl Default for ProviderRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tempfile::tempdir;
 
@@ -1374,6 +1418,14 @@ mod tests {
         secrets::{NullPrompter, Prompter, Secrets},
         url::Url,
     };
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(future)
+    }
 
     fn local_profile() -> PlainProfile {
         Profile::new("test-local", ProviderType::Local)
@@ -1563,8 +1615,10 @@ mod tests {
         }
         let err = provider.remove_node(root).await.unwrap_err();
         assert!(matches!(err, FsError::Io { .. }));
-        let hello =
-            provider.resolve_path(Path::new("/hello.txt")).await.unwrap();
+        let hello = provider
+            .resolve_path(Path::new("/hello.txt"))
+            .await
+            .unwrap();
         let err = provider
             .rename_node(hello, OsStr::new("x.txt"))
             .await
@@ -1695,8 +1749,8 @@ mod tests {
     /// A prompter that records how often it was asked for credentials.
     #[derive(Default)]
     struct RecordingPrompter {
-        user_prompts: Cell<usize>,
-        secret_prompts: Cell<usize>,
+        user_prompts: AtomicUsize,
+        secret_prompts: AtomicUsize,
     }
 
     impl Prompter for RecordingPrompter {
@@ -1704,14 +1758,36 @@ mod tests {
             true
         }
 
+        fn is_terminal_prompt(&self) -> bool {
+            true
+        }
+
         fn prompt_user(&self, _endpoint: &str) -> Option<String> {
-            self.user_prompts.set(self.user_prompts.get() + 1);
+            self.user_prompts.fetch_add(1, Ordering::SeqCst);
             None
         }
 
         fn prompt_secret(&self, _endpoint: &str) -> Option<String> {
-            self.secret_prompts.set(self.secret_prompts.get() + 1);
+            self.secret_prompts.fetch_add(1, Ordering::SeqCst);
             None
+        }
+    }
+
+    /// A prompter that answers immediately from fixed credentials, like
+    /// the GUI's dialog-backed prompter after the user has confirmed.
+    struct NonBlockingPrompter;
+
+    impl Prompter for NonBlockingPrompter {
+        fn is_tty(&self, _endpoint: &str) -> bool {
+            true
+        }
+
+        fn prompt_user(&self, _endpoint: &str) -> Option<String> {
+            Some("user".to_owned())
+        }
+
+        fn prompt_secret(&self, _endpoint: &str) -> Option<String> {
+            Some("secret".to_owned())
         }
     }
 
@@ -1738,8 +1814,10 @@ mod tests {
                 ("COCOMO_SFTP_PASSWORD", None),
             ],
             || {
-                Provider::resolve_sftp(&url, None, None, &secrets, prompter)
-                    .unwrap()
+                block_on(Provider::resolve_sftp(
+                    &url, None, None, &secrets, prompter,
+                ))
+                .unwrap()
             },
         )
     }
@@ -1752,8 +1830,8 @@ mod tests {
         let prompter = RecordingPrompter::default();
         let provider = resolve_sftp_controlled(home.path(), None, &prompter);
         assert!(matches!(provider, Provider::Sftp(_)));
-        assert_eq!(prompter.user_prompts.get(), 0);
-        assert_eq!(prompter.secret_prompts.get(), 0);
+        assert_eq!(prompter.user_prompts.load(Ordering::SeqCst), 0);
+        assert_eq!(prompter.secret_prompts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1766,8 +1844,8 @@ mod tests {
             &prompter,
         );
         assert!(matches!(provider, Provider::Sftp(_)));
-        assert_eq!(prompter.user_prompts.get(), 0);
-        assert_eq!(prompter.secret_prompts.get(), 0);
+        assert_eq!(prompter.user_prompts.load(Ordering::SeqCst), 0);
+        assert_eq!(prompter.secret_prompts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1776,8 +1854,8 @@ mod tests {
         let prompter = RecordingPrompter::default();
         let provider = resolve_sftp_controlled(home.path(), None, &prompter);
         assert!(matches!(provider, Provider::Sftp(_)));
-        assert_eq!(prompter.user_prompts.get(), 1);
-        assert_eq!(prompter.secret_prompts.get(), 1);
+        assert_eq!(prompter.user_prompts.load(Ordering::SeqCst), 1);
+        assert_eq!(prompter.secret_prompts.load(Ordering::SeqCst), 1);
     }
 
     /// Bind a loopback listener and return its port, keeping the listener
@@ -1812,20 +1890,20 @@ mod tests {
                 ("COCOMO_SFTP_PASSWORD", None),
             ],
             || {
-                Provider::resolve_sftp(
+                block_on(Provider::resolve_sftp(
                     &url,
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &prompter,
-                )
+                ))
                 .unwrap_err()
             },
         );
         assert!(matches!(error, ProviderError::Unreachable { .. }));
         // The probe must fail before any credential is asked.
-        assert_eq!(prompter.user_prompts.get(), 0);
-        assert_eq!(prompter.secret_prompts.get(), 0);
+        assert_eq!(prompter.user_prompts.load(Ordering::SeqCst), 0);
+        assert_eq!(prompter.secret_prompts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1839,20 +1917,20 @@ mod tests {
                 ("COCOMO_FTP_PASSWORD", None::<&str>),
             ],
             || {
-                Provider::resolve_ftp(
+                block_on(Provider::resolve_ftp(
                     &url,
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &prompter,
-                )
+                ))
                 .unwrap_err()
             },
         );
         assert!(matches!(error, ProviderError::Unreachable { .. }));
         // The probe must fail before any credential is asked.
-        assert_eq!(prompter.user_prompts.get(), 0);
-        assert_eq!(prompter.secret_prompts.get(), 0);
+        assert_eq!(prompter.user_prompts.load(Ordering::SeqCst), 0);
+        assert_eq!(prompter.secret_prompts.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1868,19 +1946,88 @@ mod tests {
                 ("COCOMO_FTP_PASSWORD", None::<&str>),
             ],
             || {
-                Provider::resolve_ftp(
+                block_on(Provider::resolve_ftp(
                     &url,
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &prompter,
-                )
+                ))
                 .unwrap_err()
             },
         );
         assert!(matches!(error, ProviderError::AuthRequired { .. }));
-        assert_eq!(prompter.user_prompts.get(), 1);
-        assert_eq!(prompter.secret_prompts.get(), 1);
+        assert_eq!(prompter.user_prompts.load(Ordering::SeqCst), 1);
+        assert_eq!(prompter.secret_prompts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn resolution_yields_while_probing_reachability() {
+        let listener = std::net::TcpListener::bind("localhost:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = Url::parse(&format!("ftps://localhost:{port}/pub")).unwrap();
+        let prompter = NonBlockingPrompter;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("tokio runtime");
+        temp_env::with_vars(
+            [
+                ("COCOMO_FTP_USER", None::<&str>),
+                ("COCOMO_FTP_PASSWORD", None::<&str>),
+            ],
+            || {
+                rt.block_on(async {
+                    // Occupy the sole blocking thread until another task
+                    // has been polled, so the probe's DNS lookup must queue
+                    // behind it and yield to the runtime.
+                    let (started_tx, started_rx) =
+                        tokio::sync::oneshot::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx
+                            .recv_timeout(Duration::from_millis(500));
+                    });
+                    started_rx.await.unwrap();
+
+                    // A tight task queued before resolution must get
+                    // polled while the async probe awaits DNS and TCP.
+                    let ticks = Arc::new(AtomicUsize::new(0));
+                    let ticks_task = Arc::clone(&ticks);
+                    let ticker = tokio::spawn(async move {
+                        let mut release = Some(release_tx);
+                        loop {
+                            ticks_task.fetch_add(1, Ordering::SeqCst);
+                            if let Some(tx) = release.take() {
+                                let _ = tx.send(());
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    });
+
+                    let provider = Provider::resolve_ftp(
+                        &url,
+                        None,
+                        None,
+                        &Secrets::with_keychain(false),
+                        &prompter,
+                    )
+                    .await
+                    .unwrap();
+                    let observed = ticks.load(Ordering::SeqCst);
+                    ticker.abort();
+                    blocker.await.unwrap();
+                    assert!(matches!(provider, Provider::Ftp(_)));
+                    assert!(
+                        observed > 0,
+                        "other task made no progress while probing \
+                         reachability"
+                    );
+                });
+            },
+        );
     }
 
     #[test]
@@ -2173,13 +2320,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let archive = write_test_zip(dir.path());
         let url = Url::parse(&format!("zip://{}", archive.display())).unwrap();
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &url,
             None,
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         assert!(matches!(provider, Provider::Zip(_)));
         assert_eq!(provider.provider_type(), ProviderType::Zip);
@@ -2207,13 +2354,13 @@ mod tests {
     /// Resolve `archive` as a zip provider.
     fn resolve_zip(archive: &std::path::Path) -> Provider {
         let url = Url::parse(&format!("zip://{}", archive.display())).unwrap();
-        Provider::resolve(
+        block_on(Provider::resolve(
             &url,
             None,
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap()
     }
 
@@ -2249,26 +2396,26 @@ mod tests {
     #[test]
     fn resolve_zip_missing_archive_fails() {
         let url = Url::parse("zip:///nonexistent/archive.zip").unwrap();
-        let err = Provider::resolve(
+        let err = block_on(Provider::resolve(
             &url,
             None,
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(matches!(err, ProviderError::Io(_)));
     }
 
     #[test]
     fn resolve_local_needs_no_credentials() {
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("file:///tmp/data"),
             None,
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         assert_eq!(provider.provider_type(), ProviderType::Local);
     }
@@ -2278,13 +2425,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = temp_store(dir.path());
         store.add(ftp_profile()).unwrap();
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             Some("test-ftp"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         let config = ftp_config(&provider);
         assert_eq!(config.username, "user");
@@ -2297,13 +2444,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = temp_store(dir.path());
         store.add(ftp_profile()).unwrap();
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         let config = ftp_config(&provider);
         assert_eq!(config.username, "user");
@@ -2328,13 +2475,13 @@ mod tests {
         corrupt.set_setting("host".into(), "other.example.com".into());
         corrupt.secrets.set("password".into(), "unrelated".into());
         foreign.add(corrupt).unwrap();
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         let config = ftp_config(&provider);
         assert_eq!(config.username, "user");
@@ -2353,13 +2500,13 @@ mod tests {
         let foreign = ProfileStore::new(path.clone(), vec![0x5Au8; 32]);
         foreign.add(ftp_profile()).unwrap();
         let store = ProfileStore::new(path, vec![0xA5u8; 32]);
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(
             matches!(
@@ -2396,13 +2543,13 @@ mod tests {
         // matches both profiles.
         store.add(ftp_profile_with("porty-ftp", "2121")).unwrap();
         store.add(ftp_profile()).unwrap();
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         match &error {
             ProviderError::AmbiguousProfile { profiles, .. } => {
@@ -2426,13 +2573,13 @@ mod tests {
         let store = temp_store(dir.path());
         store.add(ftp_profile_with("porty-ftp", "2121")).unwrap();
         store.add(ftp_profile()).unwrap();
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com:21/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         assert_eq!(provider.label(), "test-ftp");
     }
@@ -2449,13 +2596,13 @@ mod tests {
         porty.secrets.set("password".into(), "pass".into());
         store.add(porty).unwrap();
         store.add(sftp_profile()).unwrap();
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("sftp://sftp.example.com/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(
             matches!(error, ProviderError::AmbiguousProfile { .. }),
@@ -2466,13 +2613,13 @@ mod tests {
     fn resolve_missing_profile_fails() {
         let dir = tempdir().unwrap();
         let store = temp_store(dir.path());
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("ftp://ftp.example.com/pub/src"),
             Some(&store),
             Some("nope"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(matches!(
             error,
@@ -2486,13 +2633,13 @@ mod tests {
         let store = temp_store(dir.path());
         // `test-ftp` addresses ftp.example.com, not other.example.com.
         store.add(ftp_profile()).unwrap();
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("ftp://other.example.com/pub/src"),
             Some(&store),
             Some("test-ftp"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(matches!(error, ProviderError::ProfileMismatch { .. }));
     }
@@ -2506,13 +2653,13 @@ mod tests {
         let mut profile = ftp_profile();
         profile.set_setting("tls".into(), "false".into());
         store.add(profile).unwrap();
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
             Some("test-ftp"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(
             matches!(error, ProviderError::TlsDowngrade { .. }),
@@ -2529,13 +2676,13 @@ mod tests {
         let mut profile = ftp_profile();
         profile.set_setting("tls".into(), "false".into());
         store.add(profile).unwrap();
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("ftp://ftp.example.com/pub/src"),
             Some(&store),
             Some("test-ftp"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(
             matches!(error, ProviderError::PlaintextRefused { .. }),
@@ -2552,13 +2699,13 @@ mod tests {
         let mut profile = ftp_profile();
         profile.set_setting("allow_insecure".into(), "true".into());
         store.add(profile).unwrap();
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("ftp://ftp.example.com/pub/src"),
             Some(&store),
             Some("test-ftp"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         let config = ftp_config(&provider);
         assert!(!config.tls);
@@ -2575,13 +2722,13 @@ mod tests {
                 ("COCOMO_FTP_PASSWORD", Some("envpass")),
             ],
             || {
-                let error = Provider::resolve(
+                let error = block_on(Provider::resolve(
                     &ftp_url("ftp://ftp.example.com/pub/src"),
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &NullPrompter,
-                )
+                ))
                 .unwrap_err();
                 assert!(
                     matches!(error, ProviderError::PlaintextRefused { .. }),
@@ -2601,13 +2748,13 @@ mod tests {
                 ("COCOMO_FTP_PASSWORD", None::<&str>),
             ],
             || {
-                let error = Provider::resolve(
+                let error = block_on(Provider::resolve(
                     &ftp_url("ftps://ftp.example.com/pub/src"),
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &NullPrompter,
-                )
+                ))
                 .unwrap_err();
                 assert!(matches!(error, ProviderError::AuthRequired { .. }));
                 assert!(error.to_string().contains("authentication required"));
@@ -2625,13 +2772,13 @@ mod tests {
                 ("COCOMO_FTP_PASSWORD", Some("envpass")),
             ],
             || {
-                let provider = Provider::resolve(
+                let provider = block_on(Provider::resolve(
                     &ftp_url("ftps://ftp.example.com/pub/src"),
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &NullPrompter,
-                )
+                ))
                 .unwrap();
                 let config = ftp_config(&provider);
                 assert_eq!(config.username, "bob");
@@ -2645,13 +2792,13 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = temp_store(dir.path());
         store.add(sftp_profile()).unwrap();
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("sftp://sftp.example.com/pub/src"),
             Some(&store),
             Some("test-sftp"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         let config = sftp_config(&provider);
         assert_eq!(config.username, "user");
@@ -2673,13 +2820,13 @@ mod tests {
         store.add(profile).unwrap();
         // A key file alone satisfies the authentication requirement; no
         // password is needed.
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("sftp://sftp.example.com/pub/src"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         let config = sftp_config(&provider);
         assert_eq!(
@@ -2702,13 +2849,13 @@ mod tests {
                 // Without credentials the resolution still succeeds: the
                 // connection may authenticate at connect time via an
                 // ssh-agent or the default identity files in ~/.ssh.
-                let provider = Provider::resolve(
+                let provider = block_on(Provider::resolve(
                     &ftp_url("sftp://sftp.example.com/pub/src"),
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &NullPrompter,
-                )
+                ))
                 .unwrap();
                 let config = sftp_config(&provider);
                 assert_eq!(config.username, "");
@@ -2726,13 +2873,13 @@ mod tests {
                 ("COCOMO_SFTP_PASSWORD", Some("envpass")),
             ],
             || {
-                let provider = Provider::resolve(
+                let provider = block_on(Provider::resolve(
                     &ftp_url("sftp://sftp.example.com/pub/src"),
                     None,
                     None,
                     &Secrets::with_keychain(false),
                     &NullPrompter,
-                )
+                ))
                 .unwrap();
                 let config = sftp_config(&provider);
                 assert_eq!(config.username, "bob");
@@ -2747,13 +2894,13 @@ mod tests {
         let store = temp_store(dir.path());
         // `test-sftp` addresses sftp.example.com, not other.example.com.
         store.add(sftp_profile()).unwrap();
-        let error = Provider::resolve(
+        let error = block_on(Provider::resolve(
             &ftp_url("sftp://other.example.com/pub/src"),
             Some(&store),
             Some("test-sftp"),
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap_err();
         assert!(matches!(error, ProviderError::ProfileMismatch { .. }));
     }
@@ -2771,13 +2918,13 @@ mod tests {
         store.add(profile).unwrap();
         // An ftp URL defaults to plaintext, but a profile can raise it to
         // TLS without an insecure opt-in (overrides may only add security).
-        let provider = Provider::resolve(
+        let provider = block_on(Provider::resolve(
             &ftp_url("ftp://ftp.example.com/data"),
             Some(&store),
             None,
             &Secrets::with_keychain(false),
             &NullPrompter,
-        )
+        ))
         .unwrap();
         assert!(ftp_config(&provider).tls);
     }
