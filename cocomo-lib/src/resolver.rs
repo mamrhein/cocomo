@@ -23,13 +23,18 @@
 //!
 //! The profile store is only opened for remote endpoints, so local-only
 //! runs neither read nor create the profile configuration files.
+//!
+//! Local endpoints resolve through an explicit [`LocalEndpoints`] scope.
+//! Each scope owns one [`LocalFs`] instance and therefore one node cache,
+//! path index, and tombstone table, so independent applications, windows,
+//! and sessions never share local node state.
 
 use std::{
     fmt,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use thiserror::Error;
@@ -176,23 +181,33 @@ pub fn provider_path(url: &Url) -> &Path {
 /// password-safe. `prompter` supplies interactive credential entry where
 /// the frontend has a suitable input channel.
 ///
+/// Local URLs resolve on the provider owned by `local`, so every local
+/// endpoint sharing a scope shares one [`LocalFs`] cache. Remote and
+/// archive URLs construct their provider directly.
+///
 /// The returned [`ResolvedEndpoint`] carries the identity of the resolved
 /// endpoint, including the profile the credentials came from (explicitly
 /// requested or auto-matched), so callers can tell two equal transport
 /// identities backed by different profiles apart.
 pub async fn resolve_provider(
     url: &Url,
+    local: &LocalEndpoints,
     profile_id: Option<&str>,
     prompter: &dyn Prompter,
 ) -> Result<ResolvedEndpoint<Provider>, ResolverError> {
-    let store =
-        if url.scheme == Url::LOCAL_SCHEME || url.scheme == Url::ZIP_SCHEME {
-            // Local paths and local archives need no credentials, so the
-            // profile files are never touched for them.
-            None
-        } else {
-            Some(ProfileStore::open_default()?)
-        };
+    if url.scheme == Url::LOCAL_SCHEME {
+        return Ok(ResolvedEndpoint {
+            fs: local.provider(),
+            identity: endpoint_identity(url, None),
+        });
+    }
+    let store = if url.scheme == Url::ZIP_SCHEME {
+        // Local archives need no credentials, so the profile files are
+        // never touched for them.
+        None
+    } else {
+        Some(ProfileStore::open_default()?)
+    };
     let secrets = Secrets::new();
     let provider =
         Provider::resolve(url, store.as_ref(), profile_id, &secrets, prompter)
@@ -256,13 +271,18 @@ where
 
 /// Resolve one path-like argument into a filesystem instance and the path
 /// within it.
+///
+/// Local arguments resolve on the provider owned by `local`, so the
+/// returned instance shares the scope's cache with every other endpoint
+/// created from it.
 pub async fn resolve_endpoint(
     arg: &str,
+    local: &LocalEndpoints,
     profile_id: Option<&str>,
     prompter: &dyn Prompter,
 ) -> Result<(Arc<Provider>, PathBuf), ResolverError> {
     let url = Url::parse(arg)?;
-    let resolved = resolve_provider(&url, profile_id, prompter).await?;
+    let resolved = resolve_provider(&url, local, profile_id, prompter).await?;
     Ok((resolved.fs, provider_path(&url).to_path_buf()))
 }
 
@@ -273,17 +293,18 @@ pub async fn resolve_endpoint(
 /// label, aliasing the shared `ContentCache` keys. Different identities
 /// resolve to one instance per side, so a mixed pair such as
 /// `ftp://host/pub` vs. `./src` is accepted and each side runs against its
-/// own backend.
+/// own backend. Local arguments resolve on the provider owned by `local`.
 pub async fn resolve_endpoint_pair(
     left_arg: &str,
     right_arg: &str,
+    local: &LocalEndpoints,
     profile_id: Option<&str>,
     prompter: &dyn Prompter,
 ) -> Result<(EndpointPair<Provider>, PathBuf, PathBuf), ResolverError> {
     let left_url = Url::parse(left_arg)?;
     let right_url = Url::parse(right_arg)?;
     let pair = endpoint_pair_with(&left_url, &right_url, |url| {
-        Box::pin(resolve_provider(url, profile_id, prompter))
+        Box::pin(resolve_provider(url, local, profile_id, prompter))
     })
     .await?;
     Ok((
@@ -302,9 +323,11 @@ pub async fn resolve_endpoint_pair(
 ///
 /// An endpoint is a cheap handle: the provider is shared (`Arc`), so
 /// navigating into a subdirectory or up to the parent clones only the
-/// parsed [`Url`]. Local endpoints all share one process-wide [`LocalFs`],
-/// so two local sides of a comparison address the same provider instance
-/// and keep the same-provider fast paths of compare and sync.
+/// parsed [`Url`]. Local endpoints are created through a
+/// [`LocalEndpoints`] scope and share that scope's provider instance (and
+/// therefore its [`LocalFs`] cache), so two local sides of a comparison
+/// created from one scope keep the same-provider fast paths of compare and
+/// sync while separate scopes stay isolated.
 #[derive(Clone)]
 pub struct Endpoint {
     fs: Arc<Provider>,
@@ -316,23 +339,6 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// The provider instance shared by every local endpoint.
-    fn local_provider() -> Arc<Provider> {
-        static LOCAL: OnceLock<Arc<Provider>> = OnceLock::new();
-        LOCAL
-            .get_or_init(|| Arc::new(Provider::Local(LocalFs::new("local"))))
-            .clone()
-    }
-
-    /// A local endpoint at `path`.
-    pub fn local(path: impl Into<PathBuf>) -> Self {
-        Self {
-            fs: Self::local_provider(),
-            url: Url::from_path(path.into()),
-            profile: None,
-        }
-    }
-
     /// An endpoint on an already-resolved provider, located by `url`.
     ///
     /// Remote providers resolved from a profile carry the profile id as
@@ -347,38 +353,23 @@ impl Endpoint {
         }
     }
 
-    /// Rebuild an endpoint from the provider reference, profile, and path
-    /// recorded in a saved session.
+    /// Rebuild a remote endpoint from the provider reference, profile,
+    /// and path recorded in a saved session.
     ///
-    /// The reference is the bare `file` scheme (or the legacy `local`
-    /// label) for local endpoints, otherwise the URL authority without the
-    /// path. Remote refs re-resolve their credentials through `prompter`
-    /// for whatever the profile store, the environment, and the keychain
-    /// do not supply. A saved `profile` is passed to the resolver, so the
+    /// Remote refs re-resolve their credentials through `prompter` for
+    /// whatever the profile store, the environment, and the keychain do
+    /// not supply. A saved `profile` is passed to the resolver, so the
     /// session reconnects with the same credentials it was saved with; a
     /// profile that no longer exists or no longer describes the endpoint
     /// fails instead of silently matching another profile. Session files
     /// written before profiles existed pass `None`, keeping the legacy
     /// auto-matching behavior.
-    pub async fn from_ref(
-        provider: &str,
-        profile: Option<&str>,
-        path: PathBuf,
-        prompter: &dyn Prompter,
-    ) -> Result<Self, ResolverError> {
-        if provider == Url::LOCAL_SCHEME || provider == "local" {
-            return Ok(Self::local(path));
-        }
-        Self::from_remote_ref(provider, profile, path, prompter).await
-    }
-
-    /// Rebuild a remote endpoint from the provider reference, profile,
-    /// and path recorded in a saved session.
     async fn from_remote_ref(
         provider: &str,
         profile: Option<&str>,
         path: PathBuf,
         prompter: &dyn Prompter,
+        local: &LocalEndpoints,
     ) -> Result<Self, ResolverError> {
         let mut url = Url::parse(provider)?;
         if url.scheme == Url::ZIP_SCHEME {
@@ -388,7 +379,8 @@ impl Endpoint {
         } else {
             url.path = path;
         }
-        let resolved = resolve_provider(&url, profile, prompter).await?;
+        let resolved =
+            resolve_provider(&url, local, profile, prompter).await?;
         Ok(Self::new(resolved.fs, url))
     }
 
@@ -539,8 +531,8 @@ impl Endpoint {
 
     /// The provider reference recorded in saved sessions: the provider
     /// identity, the path within it, and the profile the credentials were
-    /// resolved from. Rebuilt through [`Endpoint::from_ref`], the endpoint
-    /// reconnects with the same profile it was saved with.
+    /// resolved from. Rebuilt through [`LocalEndpoints::from_ref`], the
+    /// endpoint reconnects with the same profile it was saved with.
     pub fn to_provider_ref(&self) -> ProviderRef {
         ProviderRef {
             provider: self.provider_ref(),
@@ -586,6 +578,11 @@ impl LocalEndpoints {
         }
     }
 
+    /// A shared handle to this scope's local provider.
+    pub fn provider(&self) -> Arc<Provider> {
+        self.fs.clone()
+    }
+
     /// A local endpoint at `path` on this scope's provider.
     pub fn endpoint(&self, path: impl Into<PathBuf>) -> Endpoint {
         Endpoint {
@@ -599,8 +596,8 @@ impl LocalEndpoints {
     /// recorded in a saved session.
     ///
     /// Local references resolve on this scope's provider; remote
-    /// references resolve credentials through `prompter` exactly like
-    /// [`Endpoint::from_ref`].
+    /// references resolve credentials through `prompter` for whatever the
+    /// profile store, the environment, and the keychain do not supply.
     pub async fn from_ref(
         &self,
         provider: &str,
@@ -611,7 +608,8 @@ impl LocalEndpoints {
         if provider == Url::LOCAL_SCHEME || provider == "local" {
             return Ok(self.endpoint(path));
         }
-        Endpoint::from_remote_ref(provider, profile, path, prompter).await
+        Endpoint::from_remote_ref(provider, profile, path, prompter, self)
+            .await
     }
 }
 
@@ -654,22 +652,25 @@ mod tests {
 
     #[test]
     fn pair_title_joins_the_entry_names() {
-        let left = Endpoint::local("/a/b");
-        let right = Endpoint::local("/x/y");
+        let local = LocalEndpoints::new();
+        let left = local.endpoint("/a/b");
+        let right = local.endpoint("/x/y");
         assert_eq!(left.pair_title(&right), "b vs y");
     }
 
     #[test]
     fn pair_title_shortens_when_names_are_equal() {
-        let left = Endpoint::local("/a/b");
-        let right = Endpoint::local("/x/b");
+        let local = LocalEndpoints::new();
+        let left = local.endpoint("/a/b");
+        let right = local.endpoint("/x/b");
         assert_eq!(left.pair_title(&right), "b");
     }
 
     #[test]
     fn pair_title_falls_back_for_paths_without_a_file_name() {
-        let left = Endpoint::local("/");
-        let right = Endpoint::local("/x/y");
+        let local = LocalEndpoints::new();
+        let left = local.endpoint("/");
+        let right = local.endpoint("/x/y");
         assert_eq!(left.pair_title(&right), "… vs y");
     }
 
@@ -905,6 +906,7 @@ mod tests {
         let (pair, ..) = resolve_endpoint_pair(
             &format!("zip://{}", a.display()),
             &format!("zip://{}", b.display()),
+            &LocalEndpoints::new(),
             None,
             &NullPrompter,
         )
@@ -937,19 +939,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_local_path_resolves_to_the_local_provider() {
-        let (fs, path) = resolve_endpoint("./some/dir", None, &NullPrompter)
-            .await
-            .unwrap();
+        let local = LocalEndpoints::new();
+        let (fs, path) =
+            resolve_endpoint("./some/dir", &local, None, &NullPrompter)
+                .await
+                .unwrap();
         assert!(matches!(*fs, Provider::Local(_)));
+        assert!(Arc::ptr_eq(&fs, &local.provider()));
         assert_eq!(path, PathBuf::from("./some/dir"));
     }
 
     #[tokio::test]
     async fn a_local_pair_shares_one_provider_instance() {
-        let (pair, left, right) =
-            resolve_endpoint_pair("./a", "./b", None, &NullPrompter)
-                .await
-                .unwrap();
+        let (pair, left, right) = resolve_endpoint_pair(
+            "./a",
+            "./b",
+            &LocalEndpoints::new(),
+            None,
+            &NullPrompter,
+        )
+        .await
+        .unwrap();
         assert!(matches!(pair, EndpointPair::Shared(_)));
         assert_eq!(left, PathBuf::from("./a"));
         assert_eq!(right, PathBuf::from("./b"));
@@ -961,6 +971,7 @@ mod tests {
         let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
         let (fs, path) = resolve_endpoint(
             &format!("zip://{}!/docs/file.txt", archive.display()),
+            &LocalEndpoints::new(),
             None,
             &NullPrompter,
         )
@@ -978,6 +989,7 @@ mod tests {
         let archive = write_zip(dir.path(), "a.zip", "docs/file.txt", b"one");
         let (fs, path) = resolve_endpoint(
             &format!("zip://{}", archive.display()),
+            &LocalEndpoints::new(),
             None,
             &NullPrompter,
         )
@@ -994,6 +1006,7 @@ mod tests {
         let (pair, left, right) = resolve_endpoint_pair(
             &format!("zip://{}!/docs/file.txt", archive.display()),
             &format!("zip://{}!/docs", archive.display()),
+            &LocalEndpoints::new(),
             None,
             &NullPrompter,
         )
@@ -1008,6 +1021,7 @@ mod tests {
     async fn credentials_in_a_url_are_refused() {
         let err = resolve_endpoint(
             "ftp://user:pw@host.example/p",
+            &LocalEndpoints::new(),
             None,
             &NullPrompter,
         )
@@ -1021,10 +1035,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsupported_scheme_is_refused() {
-        let err =
-            resolve_endpoint("gopher://host.example/p", None, &NullPrompter)
-                .await
-                .unwrap_err();
+        let err = resolve_endpoint(
+            "gopher://host.example/p",
+            &LocalEndpoints::new(),
+            None,
+            &NullPrompter,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             err,
             ResolverError::Url(UrlError::UnsupportedScheme { .. })
@@ -1033,8 +1051,9 @@ mod tests {
 
     #[test]
     fn local_endpoints_share_one_provider_instance() {
-        let left = Endpoint::local("/a");
-        let right = Endpoint::local("/b");
+        let local = LocalEndpoints::new();
+        let left = local.endpoint("/a");
+        let right = local.endpoint("/b");
         assert!(left.same_provider(&right));
         assert!(left.is_local());
         assert_eq!(left.provider_ref(), Url::LOCAL_SCHEME);
@@ -1042,13 +1061,14 @@ mod tests {
 
     #[test]
     fn a_remote_ref_brackets_ipv6_hosts() {
+        let local = LocalEndpoints::new();
         let endpoint = Endpoint::new(
-            Endpoint::local("/").fs_arc(),
+            local.provider(),
             Url::parse("ftp://[fe80::1]:2121/pub").unwrap(),
         );
         assert_eq!(endpoint.provider_ref(), "ftp://[fe80::1]:2121");
         let no_port = Endpoint::new(
-            Endpoint::local("/").fs_arc(),
+            local.provider(),
             Url::parse("sftp://[fe80::1]/pub").unwrap(),
         );
         assert_eq!(no_port.provider_ref(), "sftp://[fe80::1]");
@@ -1057,14 +1077,11 @@ mod tests {
     #[tokio::test]
     async fn a_saved_local_ref_rebuilds_a_local_endpoint() {
         for provider in ["local", "file"] {
-            let endpoint = Endpoint::from_ref(
-                provider,
-                None,
-                "/x/y".into(),
-                &NullPrompter,
-            )
-            .await
-            .unwrap();
+            let local = LocalEndpoints::new();
+            let endpoint = local
+                .from_ref(provider, None, "/x/y".into(), &NullPrompter)
+                .await
+                .unwrap();
             assert!(endpoint.is_local());
             assert_eq!(endpoint.path(), Path::new("/x/y"));
         }
@@ -1073,7 +1090,7 @@ mod tests {
     #[test]
     fn a_remote_ref_records_scheme_host_and_port() {
         let endpoint = Endpoint::new(
-            Endpoint::local("/").fs_arc(),
+            LocalEndpoints::new().provider(),
             Url::parse("ftp://host.example:2121/pub").unwrap(),
         );
         assert_eq!(endpoint.provider_ref(), "ftp://host.example:2121");
@@ -1083,7 +1100,7 @@ mod tests {
     #[test]
     fn a_zip_endpoint_addresses_the_archive_and_its_entries() {
         let url = Url::parse("zip:///a/b.zip!/docs/readme.md").unwrap();
-        let endpoint = Endpoint::new(Endpoint::local("/").fs_arc(), url);
+        let endpoint = Endpoint::new(LocalEndpoints::new().provider(), url);
         assert_eq!(endpoint.path(), Path::new("docs/readme.md"));
         assert_eq!(endpoint.provider_ref(), "zip:///a/b.zip");
         assert_eq!(endpoint.parent().unwrap().path(), Path::new("docs"));
@@ -1109,14 +1126,11 @@ mod tests {
             writer.finish().unwrap();
         }
         let provider = format!("zip://{}", archive.display());
-        let endpoint = Endpoint::from_ref(
-            &provider,
-            None,
-            "docs/readme.md".into(),
-            &NullPrompter,
-        )
-        .await
-        .unwrap();
+        let local = LocalEndpoints::new();
+        let endpoint = local
+            .from_ref(&provider, None, "docs/readme.md".into(), &NullPrompter)
+            .await
+            .unwrap();
         assert_eq!(endpoint.path(), Path::new("docs/readme.md"));
         assert_eq!(endpoint.provider_ref(), provider);
     }
@@ -1124,7 +1138,7 @@ mod tests {
     #[test]
     fn joining_a_zip_entry_appends_to_the_entry_not_the_archive() {
         let url = Url::parse("zip:///a/b.zip!/docs").unwrap();
-        let endpoint = Endpoint::new(Endpoint::local("/").fs_arc(), url);
+        let endpoint = Endpoint::new(LocalEndpoints::new().provider(), url);
         let child = endpoint.join("readme.md");
         assert!(endpoint.same_provider(&child));
         assert_eq!(child.path(), Path::new("docs/readme.md"));
@@ -1137,7 +1151,7 @@ mod tests {
     #[test]
     fn joining_a_zip_archive_root_yields_a_top_level_entry() {
         let url = Url::parse("zip:///a/b.zip").unwrap();
-        let root = Endpoint::new(Endpoint::local("/").fs_arc(), url);
+        let root = Endpoint::new(LocalEndpoints::new().provider(), url);
         assert_eq!(root.path(), Path::new("/"));
         let child = root.join("docs");
         assert_eq!(child.path(), Path::new("docs"));
@@ -1150,7 +1164,7 @@ mod tests {
 
     #[test]
     fn navigation_keeps_the_provider_and_updates_the_path() {
-        let root = Endpoint::local("/a/b");
+        let root = LocalEndpoints::new().endpoint("/a/b");
         let child = root.join("c");
         assert!(root.same_provider(&child));
         assert_eq!(child.path(), Path::new("/a/b/c"));

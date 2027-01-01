@@ -21,7 +21,8 @@ use cocomo_cli::{Cli, DiffResult, ProductionResolver, run};
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    match run(&cli.command, &ProductionResolver).await {
+    let resolver = ProductionResolver::new();
+    match run(&cli.command, &resolver).await {
         Ok(DiffResult::NoDiffs) => ExitCode::SUCCESS,
         Ok(DiffResult::HasDiffs) => ExitCode::from(1),
         Err(e) => {

@@ -140,7 +140,8 @@ async fn resolve_startup_side(
         let path = fs_err::tokio::canonicalize(&url.path).await?;
         return Ok(local.endpoint(path));
     }
-    let resolved = resolve_provider(&url, profile_id, &NullPrompter).await?;
+    let resolved =
+        resolve_provider(&url, local, profile_id, &NullPrompter).await?;
     Ok(Endpoint::new(resolved.fs, url))
 }
 

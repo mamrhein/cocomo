@@ -154,12 +154,13 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::{LocalFs, Url};
+    use crate::{LocalEndpoints, LocalFs, Url};
 
     #[tokio::test]
     async fn create_folder_picks_unique_names() {
         let dir = tempdir().unwrap();
-        let endpoint = Endpoint::local(dir.path().to_path_buf());
+        let endpoint =
+            LocalEndpoints::new().endpoint(dir.path().to_path_buf());
 
         assert_eq!(create_folder(&endpoint).await.unwrap(), "New Folder");
         assert_eq!(create_folder(&endpoint).await.unwrap(), "New Folder (1)");
@@ -172,7 +173,8 @@ mod tests {
     #[tokio::test]
     async fn create_folder_named_rejects_a_taken_name() {
         let dir = tempdir().unwrap();
-        let endpoint = Endpoint::local(dir.path().to_path_buf());
+        let local = LocalEndpoints::new();
+        let endpoint = local.endpoint(dir.path().to_path_buf());
         create_folder_named(&endpoint, "docs").await.unwrap();
         assert!(dir.path().join("docs").is_dir());
 
@@ -202,7 +204,7 @@ mod tests {
         assert!(matches!(err, FsError::InvalidArgument { .. }));
 
         // The parent endpoint itself must be a directory.
-        let file_endpoint = Endpoint::local(file_path);
+        let file_endpoint = local.endpoint(file_path);
         let err = create_folder_named(&file_endpoint, "child")
             .await
             .unwrap_err();
@@ -220,7 +222,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let old_path = dir.path().join("old.txt");
         std::fs::write(&old_path, b"payload").unwrap();
-        let endpoint = Endpoint::local(old_path.clone());
+        let local = LocalEndpoints::new();
+        let endpoint = local.endpoint(old_path.clone());
 
         rename(&endpoint, OsStr::new("new.txt")).await.unwrap();
 
@@ -233,7 +236,7 @@ mod tests {
             Err(FsError::NotFound { .. })
         ));
 
-        let missing = Endpoint::local(dir.path().join("missing.txt"));
+        let missing = local.endpoint(dir.path().join("missing.txt"));
         let err = rename(&missing, OsStr::new("other.txt")).await.unwrap_err();
         assert!(matches!(err, FsError::NotFound { .. }));
     }
@@ -249,8 +252,9 @@ mod tests {
         let old_system =
             SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         let old = chrono::DateTime::<Utc>::from(old_system);
+        let local = LocalEndpoints::new();
         for path in [&file, &sub] {
-            let endpoint = Endpoint::local(path.clone());
+            let endpoint = local.endpoint(path.clone());
             let id =
                 endpoint.fs().resolve_path(endpoint.path()).await.unwrap();
             endpoint.fs().set_mtime(id, old).await.unwrap();
@@ -274,8 +278,9 @@ mod tests {
         let b_path = dir.path().join("b.txt");
         std::fs::write(&a_path, b"alpha").unwrap();
         std::fs::write(&b_path, b"bravo").unwrap();
-        let left = Endpoint::local(a_path.clone());
-        let right = Endpoint::local(b_path.clone());
+        let local = LocalEndpoints::new();
+        let left = local.endpoint(a_path.clone());
+        let right = local.endpoint(b_path.clone());
 
         exchange(&left, &right).await.unwrap();
         assert_eq!(std::fs::read(&a_path).unwrap(), b"bravo");
@@ -311,7 +316,7 @@ mod tests {
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
 
-        let missing = Endpoint::local(dir.path().join("missing.txt"));
+        let missing = local.endpoint(dir.path().join("missing.txt"));
         let err = exchange(&left, &missing).await.unwrap_err();
         assert!(matches!(err, FsError::NotFound { .. }));
     }

@@ -275,7 +275,9 @@ fn collect_transfer_items(
 /// address the wrong tree. Provider identity (`NodeFileSystem::id`)
 /// cannot express this distinction — two `LocalFs` instances on the
 /// same volume share a device-id `FileSystemId` while their node
-/// caches stay per-instance — so the caller states it explicitly.
+/// caches, path indexes, and tombstones stay per-instance, one cache
+/// per [`LocalEndpoints`](crate::LocalEndpoints) scope — so the caller
+/// states it explicitly.
 ///
 /// `Clone`/`Copy` are implemented manually (instead of derived) so they
 /// do not constrain `L` and `R`: a pair is a pair of *references*, and

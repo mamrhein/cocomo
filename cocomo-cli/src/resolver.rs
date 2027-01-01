@@ -12,7 +12,7 @@ use std::{path::PathBuf, sync::Arc};
 use async_trait::async_trait;
 pub use cocomo_lib::resolver::EndpointPair;
 use cocomo_lib::{
-    ProviderId, ResolvedEndpoint, WritableFileSystem,
+    LocalEndpoints, ProviderId, ResolvedEndpoint, WritableFileSystem,
     provider::Provider,
     resolver::{endpoint_pair_with, provider_path, resolve_provider},
     secrets::TtyPrompter,
@@ -56,7 +56,27 @@ pub trait EndpointResolver: Send + Sync {
 /// The production [`EndpointResolver`]: resolves endpoints to live
 /// [`Provider`] instances, prompting on the terminal for credentials that
 /// the profile store, the environment, and the keychain do not supply.
-pub struct ProductionResolver;
+///
+/// One resolver owns one [`LocalEndpoints`] scope, so all local endpoints
+/// resolved during a CLI invocation share one local provider and cache.
+pub struct ProductionResolver {
+    local: LocalEndpoints,
+}
+
+impl ProductionResolver {
+    /// Create a production resolver with a fresh local endpoint scope.
+    pub fn new() -> Self {
+        Self {
+            local: LocalEndpoints::new(),
+        }
+    }
+}
+
+impl Default for ProductionResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait]
 impl EndpointResolver for ProductionResolver {
@@ -67,7 +87,15 @@ impl EndpointResolver for ProductionResolver {
         url: &Url,
         profile_id: Option<&str>,
     ) -> Result<ResolvedEndpoint<Provider>, CliError> {
-        Ok(resolve_provider(url, profile_id, &TtyPrompter::new()).await?)
+        Ok(
+            resolve_provider(
+                url,
+                &self.local,
+                profile_id,
+                &TtyPrompter::new(),
+            )
+            .await?,
+        )
     }
 
     fn provider_id(&self, fs: &Provider) -> ProviderId {

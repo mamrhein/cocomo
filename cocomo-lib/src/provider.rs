@@ -419,6 +419,13 @@ impl Provider {
     /// are resolved; the archive is opened eagerly and a missing or
     /// unreadable archive fails with [`ProviderError::Io`].
     ///
+    /// The `local` scheme constructs a fresh, directly owned [`LocalFs`]
+    /// instance with its own node cache. That is only appropriate for
+    /// callers that own the provider in isolation; endpoints that must
+    /// share local node state resolve through
+    /// [`LocalEndpoints`](crate::LocalEndpoints) and
+    /// [`resolve_provider`](crate::resolve_provider) instead.
+    ///
     /// # Errors
     ///
     /// Returns a [`ProviderError`] if no provider can be resolved for
@@ -431,13 +438,17 @@ impl Provider {
         prompter: &dyn Prompter,
     ) -> std::result::Result<Self, ProviderError> {
         match url.scheme.as_str() {
-            Url::LOCAL_SCHEME => Self::build(
-                url,
-                &Credentials::default(),
-                false,
-                ProviderKey::default_provider(ProviderType::Local),
-                String::from(Url::LOCAL_SCHEME),
-            ),
+            Url::LOCAL_SCHEME => {
+                // A directly owned LocalFs; scoped resolution reuses the
+                // scope's provider instead.
+                Self::build(
+                    url,
+                    &Credentials::default(),
+                    false,
+                    ProviderKey::default_provider(ProviderType::Local),
+                    String::from(Url::LOCAL_SCHEME),
+                )
+            }
             // A zip provider keys by its archive (the label names the
             // archive too), so nothing about this URL needs to be passed
             // down beyond the archive path.
@@ -2510,10 +2521,8 @@ mod tests {
     fn resolve_auto_match_skips_corrupt_unrelated_profile() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("profiles.toml");
-        let store = ProfileStore::new(
-            path.clone(),
-            Zeroizing::new(vec![0xA5u8; 32]),
-        );
+        let store =
+            ProfileStore::new(path.clone(), Zeroizing::new(vec![0xA5u8; 32]));
         store.add(ftp_profile()).unwrap();
         // A store with a foreign master key writes a profile whose secrets
         // `store` cannot decrypt. Its host differs from the resolved
@@ -2546,13 +2555,10 @@ mod tests {
         let path = dir.path().join("profiles.toml");
         // Write the profile with a foreign master key so that the store
         // used for resolution cannot decrypt its secrets.
-        let foreign = ProfileStore::new(
-            path.clone(),
-            Zeroizing::new(vec![0x5Au8; 32]),
-        );
+        let foreign =
+            ProfileStore::new(path.clone(), Zeroizing::new(vec![0x5Au8; 32]));
         foreign.add(ftp_profile()).unwrap();
-        let store =
-            ProfileStore::new(path, Zeroizing::new(vec![0xA5u8; 32]));
+        let store = ProfileStore::new(path, Zeroizing::new(vec![0xA5u8; 32]));
         let error = block_on(Provider::resolve(
             &ftp_url("ftps://ftp.example.com/pub/src"),
             Some(&store),
