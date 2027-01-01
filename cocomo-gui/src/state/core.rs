@@ -13,6 +13,7 @@
 use cocomo_lib::{
     CopyOptions, DirComparison, DirEntry, DirEntryStatus, Endpoint,
     SessionConfig, SessionSettings, SessionType, filter::compile_name_filters,
+    format_size,
 };
 use gpui::{App, Context, FocusHandle, SharedString};
 
@@ -377,7 +378,7 @@ impl AppState {
                     if i.is_dir {
                         "directory".to_string()
                     } else {
-                        format_size_display(i.size)
+                        format_size(i.size)
                     },
                     if i.modified.is_empty() {
                         "no date".to_string()
@@ -735,11 +736,6 @@ impl gpui::Focusable for AppState {
 // ---------------------------------------------------------------------------
 // Status summary helpers
 // ---------------------------------------------------------------------------
-
-/// Format a file size in human-readable form for metadata displays.
-fn format_size_display(bytes: u64) -> String {
-    crate::folder_table::format_size(bytes)
-}
 
 /// Metadata of the selected entry, rendered by the Attributes modal.
 pub struct AttributesDetail {

@@ -26,7 +26,7 @@
 //! the modal is open.
 
 use chrono::{DateTime, Utc};
-use cocomo_lib::{MergedRowStatus, filter::FileTypeFilter};
+use cocomo_lib::{MergedRowStatus, filter::FileTypeFilter, format_size};
 use ratatui_kit::{
     crossterm::event::{Event, KeyEventKind},
     prelude::*,
@@ -261,25 +261,6 @@ fn row(text: &str) -> Line<'static> {
     let trimmed: String =
         text.chars().take(INNER_WIDTH - 1).collect::<String>();
     Line::from(format!("{trimmed}\u{2026}"))
-}
-
-/// Renders a size bound with a binary unit suffix, mirroring the panel's
-/// size field (`K` = 1024 bytes).
-fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes}B")
-    } else if value == value.trunc() {
-        format!("{value:.0}{}", UNITS[unit])
-    } else {
-        format!("{value:.1}{}", UNITS[unit])
-    }
 }
 
 /// Renders the size criterion as an inclusive `min..max` range; open

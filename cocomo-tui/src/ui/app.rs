@@ -1750,7 +1750,7 @@ mod render_tests {
         assert!(screen.contains("Hidden items: hidden"), "{screen}");
         assert!(screen.contains("Name: re:^log"), "{screen}");
         assert!(screen.contains("Type: files"), "{screen}");
-        assert!(screen.contains("Size: 1K.."), "{screen}");
+        assert!(screen.contains("Size: 1.0K.."), "{screen}");
         assert!(screen.contains("Content: /TODO/"), "{screen}");
     }
 

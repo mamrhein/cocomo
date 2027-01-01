@@ -23,7 +23,8 @@
 use std::fmt::Write as _;
 
 use cocomo_lib::{
-    ColorOverrides, DirComparison, DirEntry, DirEntryStatus, sanitize_name,
+    ColorOverrides, DirComparison, DirEntry, DirEntryStatus, format_size,
+    sanitize_name,
 };
 use gpui::{
     AnyElement, App, Context, Div, ElementId, FontWeight, IntoElement, Pixels,
@@ -692,8 +693,7 @@ impl TableDelegate for ReportTableDelegate {
 /// The size cell text: the human-readable size, or `-` when the entry
 /// has no data on that side, as in the text report.
 fn size_label(size: Option<u64>) -> String {
-    size.map(folder_table::format_size)
-        .unwrap_or_else(|| "-".to_string())
+    size.map(format_size).unwrap_or_else(|| "-".to_string())
 }
 
 /// The path header bar above the report table: the two compared paths

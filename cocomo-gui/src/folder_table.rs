@@ -25,7 +25,7 @@
 //! [`FolderTableDelegate`] is a thin view over it and stores no data of
 //! its own.
 
-use cocomo_lib::{DirEntry, DirEntryStatus, Endpoint};
+use cocomo_lib::{DirEntry, DirEntryStatus, Endpoint, format_size};
 use gpui::{
     AnyElement, App, Bounds, Edges, Element, ElementId, Entity, ExternalPaths,
     Font, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement,
@@ -1821,19 +1821,6 @@ impl Element for Connector {
             ConnectorSpan::LeftOnly => segment(leading, center - half_gap),
             ConnectorSpan::RightOnly => segment(center + half_gap, trailing),
         }
-    }
-}
-
-/// Format a file size in human-readable form.
-pub(crate) fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes}B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1}K", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1}M", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.1}G", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }
 

@@ -157,6 +157,7 @@ pub use profile::{
 pub use provider::{
     Credentials, Provider, ProviderError, ProviderKey, ProviderRegistry,
 };
+pub use report::entry_to_json;
 pub use resolver::{
     Endpoint, EndpointIdentity, EndpointPair, ResolvedEndpoint, ResolverError,
     endpoint_identity, endpoint_pair_with, provider_path, resolve_endpoint,

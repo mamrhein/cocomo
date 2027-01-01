@@ -426,7 +426,7 @@ fn generate_json_report(
 
     let json_entries: Vec<serde_json::Value> = entries
         .iter()
-        .map(|entry| entry_to_json(entry, config))
+        .map(|entry| entry_to_json(entry, config.include_file_details))
         .collect();
 
     let json_warnings: Vec<serde_json::Value> = comparison
@@ -454,9 +454,15 @@ fn generate_json_report(
     serde_json::to_string_pretty(&output).unwrap_or_default()
 }
 
-fn entry_to_json(
+/// Serialize one comparison entry to its JSON object form.
+///
+/// When `include_file_details` is set, the `left` and `right` side objects
+/// (size, modification time, path and optional hash) are included. `is_dir`
+/// is derived from either side and the common center, so an orphan
+/// directory that only exists on one side is still reported as a directory.
+pub fn entry_to_json(
     entry: &DirEntry,
-    config: &ReportConfig,
+    include_file_details: bool,
 ) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert(
@@ -467,16 +473,13 @@ fn entry_to_json(
     obj.insert(
         "is_dir".into(),
         serde_json::json!(
-            entry
-                .left
-                .as_ref()
-                .map(|l| l.is_dir)
-                .or_else(|| entry.right.as_ref().map(|r| r.is_dir))
-                .unwrap_or(false)
+            entry.left.as_ref().map(|l| l.is_dir).unwrap_or(false)
+                || entry.right.as_ref().map(|r| r.is_dir).unwrap_or(false)
+                || entry.center.as_ref().map(|c| c.is_dir).unwrap_or(false)
         ),
     );
 
-    if config.include_file_details {
+    if include_file_details {
         if let Some(ref left) = entry.left {
             let mut lo = serde_json::Map::new();
             lo.insert("size".into(), serde_json::json!(left.size));
@@ -845,5 +848,66 @@ mod tests {
         // Filtered-out entries must not appear in either output.
         assert!(!text.contains("a.txt"));
         assert!(!entries.iter().any(|e| e.name == "a.txt"));
+    }
+
+    #[test]
+    fn json_report_entries_match_entry_to_json() {
+        let mut both =
+            make_entry("both.txt", DirEntryStatus::LeftNewer, 100, Some(200));
+        both.left.as_mut().unwrap().hash = Some("left-hash".to_string());
+        both.right.as_mut().unwrap().hash = Some("right-hash".to_string());
+        let left_only =
+            make_entry("left.txt", DirEntryStatus::LeftOrphan, 50, None);
+        let right_dir = DirEntry {
+            name: "dir".to_string(),
+            status: DirEntryStatus::RightOrphan,
+            left: None,
+            right: Some(crate::compare::EntryInfo {
+                name: "dir".to_string(),
+                path: "/right/dir".to_string(),
+                size: 0,
+                modified: "2026-01-01T00:00:00Z".to_string(),
+                is_dir: true,
+                is_symlink: false,
+                hash: None,
+            }),
+            center: None,
+            sub_entries: None,
+            name_conflict: false,
+        };
+
+        let comparison = make_comparison(vec![both, left_only, right_dir]);
+
+        let report = generate_report(
+            &comparison,
+            ReportFormat::Json,
+            &ReportConfig::all(),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let expected: Vec<serde_json::Value> = comparison
+            .entries
+            .iter()
+            .map(|entry| entry_to_json(entry, true))
+            .collect();
+        assert_eq!(parsed["entries"], serde_json::Value::Array(expected));
+
+        let no_details = ReportConfig {
+            include_file_details: false,
+            ..ReportConfig::all()
+        };
+        let report =
+            generate_report(&comparison, ReportFormat::Json, &no_details);
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        for (i, entry) in comparison.entries.iter().enumerate() {
+            assert_eq!(parsed["entries"][i], entry_to_json(entry, false));
+            assert!(parsed["entries"][i].get("left").is_none());
+            assert!(parsed["entries"][i].get("right").is_none());
+        }
+
+        // A right-only directory still serializes as a directory.
+        assert_eq!(
+            entry_to_json(&comparison.entries[2], true)["is_dir"],
+            serde_json::json!(true)
+        );
     }
 }
