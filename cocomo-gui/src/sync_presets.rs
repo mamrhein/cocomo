@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     options::{AppOptions, save_options},
+    paths::AppPaths,
     state::SyncKind,
 };
 
@@ -67,7 +68,8 @@ pub(crate) fn sync_preset_action(kind: SyncKind) -> Box<dyn gpui::Action> {
 fn store_presets(presets: Vec<SyncPreset>, cx: &mut App) {
     let mut options = cx.global::<AppOptions>().clone();
     options.sync_presets = presets;
-    if let Err(e) = save_options(&options) {
+    let paths = cx.global::<AppPaths>().clone();
+    if let Err(e) = save_options(&paths, &options) {
         crate::log::push(
             crate::log::LogLevel::Error,
             format!("Couldn't save the sync presets. {e}"),

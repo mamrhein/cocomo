@@ -27,6 +27,7 @@ use gpui::{
 use crate::{
     log::{self, LogLevel},
     options::AppOptions,
+    paths::AppPaths,
     session_manager::{GuiSessionManager, create_window_manager},
     tabview::WindowRoot,
     workspace::{self, WindowWorkspace, Workspace},
@@ -361,7 +362,8 @@ pub fn collect_workspace(cx: &App) -> Workspace {
 /// auto-save runs unobtrusively and must not interrupt the user.
 pub fn save_workspace_now(cx: &mut App) {
     let snapshot = collect_workspace(cx);
-    if let Err(e) = workspace::save_workspace(&snapshot) {
+    let path = cx.global::<AppPaths>().workspace_path();
+    if let Err(e) = workspace::save_workspace_to(&snapshot, &path) {
         log::push(
             LogLevel::Warning,
             format!("Couldn't save the workspace. {e}"),
@@ -428,6 +430,8 @@ pub fn auto_save(cx: &mut App) {
         return;
     }
     AutoSaveBusy::set_busy(cx, true);
+    let workspace_path = cx.global::<AppPaths>().workspace_path();
+    let autosave_dir = cx.global::<AppPaths>().autosave_dir();
 
     cx.spawn(|cx: &mut AsyncApp| {
         // Clone before the async block: an `async move` over the
@@ -436,11 +440,15 @@ pub fn auto_save(cx: &mut App) {
         async move {
             let (workspace_result, sessions_result) = cx
                 .background_spawn(async move {
-                    let workspace =
-                        snapshot.as_ref().map(workspace::save_workspace);
-                    let sessions = configs
-                        .as_ref()
-                        .map(|configs| workspace::snapshot_sessions(configs));
+                    let workspace = snapshot.as_ref().map(|workspace| {
+                        workspace::save_workspace_to(
+                            workspace,
+                            &workspace_path,
+                        )
+                    });
+                    let sessions = configs.as_ref().map(|configs| {
+                        workspace::snapshot_sessions_to(&autosave_dir, configs)
+                    });
                     (workspace, sessions)
                 })
                 .await;
@@ -481,7 +489,8 @@ fn auto_save_blocking(cx: &mut App) {
     }
     if snapshot_sessions && WindowRegistry::has_dirty(cx) {
         let configs = WindowRegistry::dirty_configs(cx);
-        if let Err(e) = workspace::snapshot_sessions(&configs) {
+        let paths = cx.global::<AppPaths>().clone();
+        if let Err(e) = workspace::snapshot_sessions(&paths, &configs) {
             log::push(
                 LogLevel::Warning,
                 format!("Couldn't snapshot the sessions. {e}"),
@@ -519,17 +528,10 @@ pub fn restore_workspace(workspace: &Workspace, cx: &mut App) -> usize {
 
 /// Restore the persisted workspace, if one exists.
 pub fn restore_saved_workspace(cx: &mut App) -> usize {
-    match workspace::load_workspace() {
-        Ok(Some(snapshot)) => restore_workspace(&snapshot, cx),
-        Ok(None) => 0,
-        Err(err) => {
-            log::push(
-                LogLevel::Warning,
-                format!("Couldn't load the workspace. {err}"),
-                cx,
-            );
-            0
-        }
+    let path = cx.global::<AppPaths>().workspace_path();
+    match workspace::load_workspace_from(&path) {
+        Some(snapshot) => restore_workspace(&snapshot, cx),
+        None => 0,
     }
 }
 
@@ -538,17 +540,8 @@ pub fn restore_saved_workspace(cx: &mut App) -> usize {
 /// The snapshots are plain session configs, so they open in a single
 /// window; that is enough to get the user's work back in front of them.
 pub fn restore_crash_snapshot(cx: &mut App) -> usize {
-    let configs = match workspace::load_snapshot_sessions() {
-        Ok(configs) => configs,
-        Err(err) => {
-            log::push(
-                LogLevel::Warning,
-                format!("Couldn't load the crash-recovery snapshots. {err}"),
-                cx,
-            );
-            return 0;
-        }
-    };
+    let paths = cx.global::<AppPaths>().clone();
+    let configs = workspace::load_snapshot_sessions(&paths);
     if configs.is_empty() {
         return 0;
     }
@@ -589,7 +582,8 @@ pub fn handle_window_closed(id: WindowId, cx: &mut App) {
         // process is about to exit, so the last pass must write
         // synchronously.
         auto_save_blocking(cx);
-        workspace::clear_running_marker();
+        let paths = cx.global::<AppPaths>().clone();
+        workspace::clear_running_marker(&paths);
     } else {
         auto_save(cx);
     }
@@ -601,7 +595,8 @@ pub fn handle_window_closed(id: WindowId, cx: &mut App) {
 /// the process, so this runs before the windows go away.
 pub fn quit_application(cx: &mut App) {
     auto_save_blocking(cx);
-    workspace::clear_running_marker();
+    let paths = cx.global::<AppPaths>().clone();
+    workspace::clear_running_marker(&paths);
     close_all_windows(cx);
     cx.quit();
 }
@@ -682,27 +677,16 @@ mod tests {
         rt
     }
 
-    /// Redirect the cocomo config dir into `dir`, so auto-save writes
-    /// land in a temp dir instead of the user's real config.
-    fn redirect_config_dir(dir: &std::path::Path) {
-        // SAFETY: nextest runs every test in its own process, and no
-        // other thread reads the environment at this point.
-        unsafe {
-            std::env::set_var("HOME", dir);
-            std::env::set_var("XDG_CONFIG_HOME", dir);
-            std::env::set_var("APPDATA", dir);
-            std::env::set_var("USERPROFILE", dir);
-        }
-    }
-
-    /// The globals every auto-save path reads.
-    fn init_auto_save_globals(cx: &mut TestAppContext) {
+    /// The globals every auto-save path reads, with `dir` as the temporary
+    /// application state directory.
+    fn init_auto_save_globals(cx: &mut TestAppContext, dir: &std::path::Path) {
         cx.update(|cx| {
             gpui::init(cx);
             cx.set_global(log::LogBuffer::default());
             cx.set_global(AppOptions::default());
             WindowRegistry::init_global(cx);
             AutoSaveBusy::init_global(cx);
+            AppPaths::init_temp(cx, dir);
         });
     }
 
@@ -773,8 +757,7 @@ mod tests {
     fn auto_save_skips_while_a_pass_is_in_flight(cx: &mut TestAppContext) {
         let _rt = init_tokio_handle();
         let dir = tempfile::tempdir().unwrap();
-        redirect_config_dir(dir.path());
-        init_auto_save_globals(cx);
+        init_auto_save_globals(cx, dir.path());
         open_dirty_test_window(cx);
 
         cx.update(|cx| {
@@ -792,7 +775,7 @@ mod tests {
             );
         });
         assert!(
-            !workspace::workspace_path().unwrap().exists(),
+            !dir.path().join("workspace.json").exists(),
             "the skipped pass must not write to disk"
         );
     }
@@ -804,18 +787,18 @@ mod tests {
     fn auto_save_blocking_writes_immediately(cx: &mut TestAppContext) {
         let _rt = init_tokio_handle();
         let dir = tempfile::tempdir().unwrap();
-        redirect_config_dir(dir.path());
-        init_auto_save_globals(cx);
+        init_auto_save_globals(cx, dir.path());
         open_dirty_test_window(cx);
 
         cx.update(auto_save_blocking);
         // No executor pumping: the bytes are on disk before the call
         // returned.
         assert!(
-            workspace::workspace_path().unwrap().exists(),
+            dir.path().join("workspace.json").exists(),
             "the workspace file must be written synchronously"
         );
-        let snapshots = workspace::load_snapshot_sessions().unwrap();
+        let paths = AppPaths::temp(dir.path());
+        let snapshots = workspace::load_snapshot_sessions(&paths);
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].name, "untitled");
     }
@@ -825,8 +808,7 @@ mod tests {
     #[gpui::test]
     fn auto_save_without_dirty_state_is_a_no_op(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        redirect_config_dir(dir.path());
-        init_auto_save_globals(cx);
+        init_auto_save_globals(cx, dir.path());
 
         cx.update(auto_save);
         cx.run_until_parked();
@@ -837,7 +819,7 @@ mod tests {
             );
         });
         assert!(
-            !workspace::workspace_path().unwrap().exists(),
+            !dir.path().join("workspace.json").exists(),
             "a no-op pass must not write to disk"
         );
     }

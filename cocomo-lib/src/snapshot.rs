@@ -37,8 +37,7 @@ use uuid::Uuid;
 use crate::{
     FsError, FsOperation, Result,
     atomic::{self, FilePermissions},
-    config::ConfigDirResult,
-    config_dir,
+    config::{ConfigDirResult, ConfigPaths},
     error::wrap,
     fs::NodeFileSystem,
     node::Node,
@@ -450,9 +449,9 @@ fn collect_scan_entry(
 // ---------------------------------------------------------------------------
 
 /// Return the default directory for saved snapshot files, `snapshots`
-/// inside [`config_dir`].
+/// inside [`ConfigPaths::config_dir`].
 pub fn default_snapshot_dir() -> ConfigDirResult<PathBuf> {
-    Ok(config_dir()?.join("snapshots"))
+    Ok(ConfigPaths::platform_default()?.snapshots_dir())
 }
 
 // ---------------------------------------------------------------------------

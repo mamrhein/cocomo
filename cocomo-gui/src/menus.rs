@@ -1603,7 +1603,8 @@ pub fn register_menu_handlers(cx: &mut App) {
             options.single_row_toolbar = enabled;
         });
         let options = cx.global::<crate::options::AppOptions>().clone();
-        if let Err(e) = crate::options::save_options(&options) {
+        let paths = cx.global::<crate::paths::AppPaths>().clone();
+        if let Err(e) = crate::options::save_options(&paths, &options) {
             log::push(
                 LogLevel::Error,
                 format!("Failed to save the toolbar layout option: {e}"),

@@ -68,7 +68,7 @@ use zeroize::Zeroizing;
 use crate::{
     CompareConfig,
     atomic::{self, FilePermissions, create_private_dir},
-    config::{ConfigDirError, config_dir},
+    config::{ConfigDirError, ConfigPaths},
     fs::CopyOptions,
     provider::{Provider, ProviderError},
     secrets::{
@@ -404,10 +404,7 @@ impl EncryptedSecrets {
                     reason: "decrypted secret is not valid UTF-8".into(),
                 }
             })?;
-            decrypted.insert(
-                k.clone(),
-                Zeroizing::new(decoded.to_owned()),
-            );
+            decrypted.insert(k.clone(), Zeroizing::new(decoded.to_owned()));
         }
 
         Ok(PlainSecrets(decrypted))
@@ -829,10 +826,8 @@ impl ProfileStore {
 
     /// Derive a per-profile encryption key using HKDF-SHA256.
     fn derive_key(&self, profile_id: &str) -> Zeroizing<[u8; 32]> {
-        let hkdf = Hkdf::<Sha256>::new(
-            Some(KEY_DERIVATION_SALT),
-            &self.master_key,
-        );
+        let hkdf =
+            Hkdf::<Sha256>::new(Some(KEY_DERIVATION_SALT), &self.master_key);
         let mut key = Zeroizing::new([0u8; 32]);
         hkdf.expand(profile_id.as_bytes(), &mut *key)
             .expect("32 bytes is a valid HKDF output length");
@@ -988,15 +983,15 @@ fn write_private_file(path: &Path, content: &str) -> io::Result<()> {
 }
 
 /// Return the default profile store path, `profiles.toml` inside
-/// [`config_dir`].
+/// [`ConfigPaths::config_dir`].
 pub fn default_store_path() -> Result<PathBuf, ConfigDirError> {
-    Ok(config_dir()?.join("profiles.toml"))
+    Ok(ConfigPaths::platform_default()?.store_path())
 }
 
 /// Return the default config file path (`cocomo/config.toml` next to
 /// `profiles.toml`).
 pub fn default_config_path() -> Result<PathBuf, ConfigDirError> {
-    Ok(default_store_path()?.with_file_name("config.toml"))
+    Ok(ConfigPaths::platform_default()?.config_path())
 }
 
 /// Serialized form of `config.toml`.
@@ -1114,14 +1109,12 @@ impl CompareFile {
 /// (with owner-only permissions) so encrypted secrets stay decryptable on
 /// the next run.
 pub fn default_master_key() -> ProfileResult<Zeroizing<Vec<u8>>> {
-    read_master_key(&default_config_path()?)
+    master_key(&default_config_path()?)
 }
 
-/// Read the master key from one specific config file using the system
-/// keychain backend.
-fn read_master_key(
-    config_path: &Path,
-) -> ProfileResult<Zeroizing<Vec<u8>>> {
+/// Read the master key for a profile store from the explicit config
+/// file `config_path`, using the system keychain backend.
+pub fn master_key(config_path: &Path) -> ProfileResult<Zeroizing<Vec<u8>>> {
     read_master_key_with(config_path, &SystemKeyStorage::new())
 }
 
@@ -1247,11 +1240,14 @@ fn remove_master_key(config_path: &Path) -> ProfileResult<()> {
 /// [`CopyOptions::default`]; a partially written section resolves its
 /// absent entries to the built-in defaults.
 pub fn copy_defaults() -> ProfileResult<CopyOptions> {
-    read_copy_defaults(&default_config_path()?)
+    copy_defaults_at(&default_config_path()?)
 }
 
-/// Path-taking variant of [`copy_defaults`] for tests.
-fn read_copy_defaults(config_path: &Path) -> ProfileResult<CopyOptions> {
+/// Read the global copy defaults from the explicit config file
+/// `config_path`.
+///
+/// This is the path-taking variant of [`copy_defaults`].
+pub fn copy_defaults_at(config_path: &Path) -> ProfileResult<CopyOptions> {
     let config = read_config(config_path)?;
     Ok(match config.copy {
         Some(copy) => copy.to_options(),
@@ -1264,11 +1260,14 @@ fn read_copy_defaults(config_path: &Path) -> ProfileResult<CopyOptions> {
 /// Writes an explicit `[copy]` section with all four options, preserving
 /// the other entries of the file (notably the master key).
 pub fn set_copy_defaults(options: &CopyOptions) -> ProfileResult<()> {
-    write_copy_defaults(&default_config_path()?, options)
+    set_copy_defaults_at(&default_config_path()?, options)
 }
 
-/// Path-taking variant of [`set_copy_defaults`] for tests.
-fn write_copy_defaults(
+/// Write the global copy defaults to the explicit config file
+/// `config_path`.
+///
+/// This is the path-taking variant of [`set_copy_defaults`].
+pub fn set_copy_defaults_at(
     config_path: &Path,
     options: &CopyOptions,
 ) -> ProfileResult<()> {
@@ -1284,11 +1283,14 @@ fn write_copy_defaults(
 /// yields [`CompareConfig::default`]'s `follow_links`; a partially
 /// written section resolves its absent entries to the built-in defaults.
 pub fn compare_defaults() -> ProfileResult<bool> {
-    read_compare_defaults(&default_config_path()?)
+    compare_defaults_at(&default_config_path()?)
 }
 
-/// Path-taking variant of [`compare_defaults`] for tests.
-fn read_compare_defaults(config_path: &Path) -> ProfileResult<bool> {
+/// Read the global "Follow links" comparison default from the explicit
+/// config file `config_path`.
+///
+/// This is the path-taking variant of [`compare_defaults`].
+pub fn compare_defaults_at(config_path: &Path) -> ProfileResult<bool> {
     let config = read_config(config_path)?;
     Ok(match config.compare {
         Some(compare) => compare.to_follow_links(),
@@ -1302,11 +1304,14 @@ fn read_compare_defaults(config_path: &Path) -> ProfileResult<bool> {
 /// Writes an explicit `[compare]` section, preserving the other entries
 /// of the file (notably the master key and the `[copy]` section).
 pub fn set_compare_defaults(follow_links: bool) -> ProfileResult<()> {
-    write_compare_defaults(&default_config_path()?, follow_links)
+    set_compare_defaults_at(&default_config_path()?, follow_links)
 }
 
-/// Path-taking variant of [`set_compare_defaults`] for tests.
-fn write_compare_defaults(
+/// Write the global "Follow links" comparison default to the explicit
+/// config file `config_path`.
+///
+/// This is the path-taking variant of [`set_compare_defaults`].
+pub fn set_compare_defaults_at(
     config_path: &Path,
     follow_links: bool,
 ) -> ProfileResult<()> {
@@ -1497,10 +1502,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::{
-        fs::NodeFileSystem,
-        secrets::KeyStorageError,
-    };
+    use crate::{fs::NodeFileSystem, secrets::KeyStorageError};
 
     fn make_test_store() -> (ProfileStore, PathBuf) {
         let dir = std::env::temp_dir()
@@ -1545,7 +1547,10 @@ mod tests {
         }
 
         fn entry(&self, service: &str, account: &str) -> Option<String> {
-            self.entries.borrow().get(&(service.into(), account.into())).cloned()
+            self.entries
+                .borrow()
+                .get(&(service.into(), account.into()))
+                .cloned()
         }
     }
 
@@ -1561,14 +1566,11 @@ mod tests {
             secret: &str,
         ) -> Result<(), KeyStorageError> {
             if self.fail_writes {
-                return Err(KeyStorageError::new(
-                    "injected keychain failure",
-                ));
+                return Err(KeyStorageError::new("injected keychain failure"));
             }
-            self.entries.borrow_mut().insert(
-                (service.into(), account.into()),
-                secret.into(),
-            );
+            self.entries
+                .borrow_mut()
+                .insert((service.into(), account.into()), secret.into());
             Ok(())
         }
 
@@ -2267,8 +2269,7 @@ mod tests {
             || {
                 let keychain = FakeKeyStorage::failing();
                 let path = default_config_path().unwrap();
-                let first =
-                    read_master_key_with(&path, &keychain).unwrap();
+                let first = read_master_key_with(&path, &keychain).unwrap();
                 assert_eq!(first.len(), 32);
                 // A second lookup must return the persisted key, not a
                 // fresh random one, otherwise secrets encrypted in the
@@ -2320,10 +2321,7 @@ mod tests {
             assert_eq!(first.len(), 32);
             // A second read must find the persisted key, not a fresh one
             // (otherwise encrypted secrets would be unreadable next run).
-            assert_eq!(
-                read_master_key_with(&path, &keychain).unwrap(),
-                first
-            );
+            assert_eq!(read_master_key_with(&path, &keychain).unwrap(), first);
             let content = fs_err::read_to_string(&path).unwrap();
             assert!(content.contains("master_key"));
         });
@@ -2373,12 +2371,16 @@ mod tests {
             );
         });
 
-        temp_env::with_var(MASTER_KEY_ENV, Some(&hex::encode(env_key)), || {
-            assert_eq!(
-                read_master_key_with(&path, &keychain).unwrap().as_slice(),
-                &env_key
-            );
-        });
+        temp_env::with_var(
+            MASTER_KEY_ENV,
+            Some(&hex::encode(env_key)),
+            || {
+                assert_eq!(
+                    read_master_key_with(&path, &keychain).unwrap().as_slice(),
+                    &env_key
+                );
+            },
+        );
     }
 
     #[test]
@@ -2389,8 +2391,8 @@ mod tests {
         fs_err::write(
             &path,
             format!(
-                "master_key = \"{}\"\n[copy]\npreserve_mode = true\n\
-                 [compare]\nfollow_links = true\n",
+                "master_key = \"{}\"\n[copy]\npreserve_mode = \
+                 true\n[compare]\nfollow_links = true\n",
                 hex::encode(key)
             ),
         )
@@ -2413,13 +2415,13 @@ mod tests {
         let content = fs_err::read_to_string(&path).unwrap();
         assert!(!content.contains("master_key"), "{content}");
         assert_eq!(
-            read_copy_defaults(&path).unwrap(),
+            copy_defaults_at(&path).unwrap(),
             CopyOptions {
                 preserve_mode: true,
                 ..CopyOptions::default()
             }
         );
-        assert!(read_compare_defaults(&path).unwrap());
+        assert!(compare_defaults_at(&path).unwrap());
     }
 
     #[test]
@@ -2430,8 +2432,8 @@ mod tests {
         fs_err::write(
             &path,
             format!(
-                "master_key = \"{}\"\n[copy]\npreserve_mode = true\n\
-                 [compare]\nfollow_links = true\n",
+                "master_key = \"{}\"\n[copy]\npreserve_mode = \
+                 true\n[compare]\nfollow_links = true\n",
                 hex::encode(key)
             ),
         )
@@ -2451,13 +2453,13 @@ mod tests {
             "config key must remain after migration failure: {content}"
         );
         assert_eq!(
-            read_copy_defaults(&path).unwrap(),
+            copy_defaults_at(&path).unwrap(),
             CopyOptions {
                 preserve_mode: true,
                 ..CopyOptions::default()
             }
         );
-        assert!(read_compare_defaults(&path).unwrap());
+        assert!(compare_defaults_at(&path).unwrap());
     }
 
     #[test]
@@ -2514,24 +2516,24 @@ mod tests {
         let content = fs_err::read_to_string(&path).unwrap();
         assert!(content.contains("master_key"), "{content}");
         assert_eq!(
-            read_copy_defaults(&path).unwrap(),
+            copy_defaults_at(&path).unwrap(),
             CopyOptions {
                 preserve_mode: true,
                 ..CopyOptions::default()
             }
         );
-        assert!(read_compare_defaults(&path).unwrap());
+        assert!(compare_defaults_at(&path).unwrap());
     }
 
     #[test]
     fn copy_defaults_absent_file_is_default() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert_eq!(read_copy_defaults(&path).unwrap(), CopyOptions::default());
+        assert_eq!(copy_defaults_at(&path).unwrap(), CopyOptions::default());
 
         // A config without a `[copy]` section behaves the same.
         fs_err::write(&path, "master_key = \"00\"").unwrap();
-        assert_eq!(read_copy_defaults(&path).unwrap(), CopyOptions::default());
+        assert_eq!(copy_defaults_at(&path).unwrap(), CopyOptions::default());
     }
 
     #[test]
@@ -2540,7 +2542,7 @@ mod tests {
         let path = dir.path().join("config.toml");
 
         fs_err::write(&path, "[copy]\npreserve_mode = true\n").unwrap();
-        let options = read_copy_defaults(&path).unwrap();
+        let options = copy_defaults_at(&path).unwrap();
         assert!(options.preserve_links, "absent entry uses the built-in");
         assert!(options.preserve_mode, "explicit entry is honored");
         assert!(
@@ -2549,7 +2551,7 @@ mod tests {
         );
 
         fs_err::write(&path, "[copy]\npreserve_timestamps = false\n").unwrap();
-        let options = read_copy_defaults(&path).unwrap();
+        let options = copy_defaults_at(&path).unwrap();
         assert!(options.preserve_links);
         assert!(!options.preserve_mode);
         assert!(!options.preserve_timestamps);
@@ -2568,8 +2570,8 @@ mod tests {
             max_transfer_size: 4096,
         };
 
-        write_copy_defaults(&path, &options).unwrap();
-        assert_eq!(read_copy_defaults(&path).unwrap(), options);
+        set_copy_defaults_at(&path, &options).unwrap();
+        assert_eq!(copy_defaults_at(&path).unwrap(), options);
         let content = fs_err::read_to_string(&path).unwrap();
         assert!(content.contains("[copy]"));
         assert!(content.contains("preserve_links = false"));
@@ -2589,14 +2591,14 @@ mod tests {
             preserve_mode: true,
             ..CopyOptions::default()
         };
-        write_copy_defaults(&path, &options).unwrap();
+        set_copy_defaults_at(&path, &options).unwrap();
 
         let content = fs_err::read_to_string(&path).unwrap();
         assert!(
             content.contains(&key),
             "the master key must survive: {content}"
         );
-        assert_eq!(read_copy_defaults(&path).unwrap(), options);
+        assert_eq!(copy_defaults_at(&path).unwrap(), options);
     }
 
     #[test]
@@ -2604,11 +2606,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let builtin = CompareConfig::default().follow_links;
-        assert_eq!(read_compare_defaults(&path).unwrap(), builtin);
+        assert_eq!(compare_defaults_at(&path).unwrap(), builtin);
 
         // A config without a `[compare]` section behaves the same.
         fs_err::write(&path, "master_key = \"00\"").unwrap();
-        assert_eq!(read_compare_defaults(&path).unwrap(), builtin);
+        assert_eq!(compare_defaults_at(&path).unwrap(), builtin);
     }
 
     #[test]
@@ -2619,12 +2621,12 @@ mod tests {
         // An empty section falls back to the built-in default.
         fs_err::write(&path, "[compare]\n").unwrap();
         assert_eq!(
-            read_compare_defaults(&path).unwrap(),
+            compare_defaults_at(&path).unwrap(),
             CompareConfig::default().follow_links
         );
 
         fs_err::write(&path, "[compare]\nfollow_links = true\n").unwrap();
-        assert!(read_compare_defaults(&path).unwrap());
+        assert!(compare_defaults_at(&path).unwrap());
     }
 
     #[test]
@@ -2632,14 +2634,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
 
-        write_compare_defaults(&path, true).unwrap();
-        assert!(read_compare_defaults(&path).unwrap());
+        set_compare_defaults_at(&path, true).unwrap();
+        assert!(compare_defaults_at(&path).unwrap());
         let content = fs_err::read_to_string(&path).unwrap();
         assert!(content.contains("[compare]"));
         assert!(content.contains("follow_links = true"));
 
-        write_compare_defaults(&path, false).unwrap();
-        assert!(!read_compare_defaults(&path).unwrap());
+        set_compare_defaults_at(&path, false).unwrap();
+        assert!(!compare_defaults_at(&path).unwrap());
     }
 
     #[test]
@@ -2653,16 +2655,16 @@ mod tests {
         )
         .unwrap();
 
-        write_compare_defaults(&path, true).unwrap();
+        set_compare_defaults_at(&path, true).unwrap();
 
         let content = fs_err::read_to_string(&path).unwrap();
         assert!(
             content.contains(&key),
             "the master key must survive: {content}"
         );
-        assert!(read_compare_defaults(&path).unwrap());
+        assert!(compare_defaults_at(&path).unwrap());
         assert_eq!(
-            read_copy_defaults(&path).unwrap(),
+            copy_defaults_at(&path).unwrap(),
             CopyOptions {
                 preserve_mode: true,
                 ..CopyOptions::default()
@@ -2677,10 +2679,10 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs_err::write(&path, "[compare]\nfollow_links = true\n").unwrap();
 
-        write_copy_defaults(&path, &CopyOptions::default()).unwrap();
+        set_copy_defaults_at(&path, &CopyOptions::default()).unwrap();
 
         assert!(
-            read_compare_defaults(&path).unwrap(),
+            compare_defaults_at(&path).unwrap(),
             "the `[compare]` section must survive"
         );
     }
@@ -2694,7 +2696,7 @@ mod tests {
         write_master_key(&path, &[0xAB; 32]).unwrap();
 
         assert_eq!(
-            read_copy_defaults(&path).unwrap(),
+            copy_defaults_at(&path).unwrap(),
             CopyOptions {
                 preserve_mode: true,
                 ..CopyOptions::default()
@@ -2804,8 +2806,7 @@ mod tests {
         let key_path = locked.join("config.toml");
         let keychain = FakeKeyStorage::failing();
         temp_env::with_var_unset(MASTER_KEY_ENV, || {
-            let err =
-                read_master_key_with(&key_path, &keychain).unwrap_err();
+            let err = read_master_key_with(&key_path, &keychain).unwrap_err();
             assert!(
                 matches!(err, ProfileError::Io(_)),
                 "expected an I/O error, got {err:?}"
@@ -3033,9 +3034,7 @@ mod tests {
             format!("{V2_PREFIX}{raw}"),
         )]));
 
-        let err = secrets
-            .decrypt("non-utf8", &cipher, &legacy)
-            .unwrap_err();
+        let err = secrets.decrypt("non-utf8", &cipher, &legacy).unwrap_err();
         assert!(
             matches!(err, ProfileError::DecryptionFailed { .. }),
             "non-UTF-8 plaintext must fail decryption, got {err:?}"
@@ -3047,10 +3046,8 @@ mod tests {
     #[test]
     fn derive_key_uses_hkdf_sha256() {
         let (store, dir) = make_test_store();
-        let hkdf = Hkdf::<Sha256>::new(
-            Some(b"cocomo-profile-v1"),
-            &store.master_key,
-        );
+        let hkdf =
+            Hkdf::<Sha256>::new(Some(b"cocomo-profile-v1"), &store.master_key);
         let mut expected = [0u8; 32];
         hkdf.expand(b"my-profile", &mut expected).unwrap();
         assert_eq!(*store.derive_key("my-profile"), expected);
@@ -3088,8 +3085,7 @@ mod tests {
         let (store, dir) = make_test_store();
         let profile = Profile::new("legacy-profile", ProviderType::Ftp);
         let legacy = store.legacy_cipher(&profile.id);
-        let legacy_value =
-            encrypt_raw(&legacy, "password", b"old-secret");
+        let legacy_value = encrypt_raw(&legacy, "password", b"old-secret");
         assert!(!legacy_value.starts_with(V2_PREFIX));
 
         let stored = StoredProfile {

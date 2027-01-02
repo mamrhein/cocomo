@@ -19,8 +19,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
-    ColorOverrides, CopyOptions, compare_defaults, copy_defaults,
-    create_private_dir, set_compare_defaults, set_copy_defaults,
+    ColorOverrides, CopyOptions, compare_defaults_at, copy_defaults_at,
+    create_private_dir, set_compare_defaults_at, set_copy_defaults_at,
 };
 use gpui::{
     AnyElement, App, AppContext as _, ElementId, Entity, FontWeight, Rgba,
@@ -41,7 +41,7 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{commands, log, menus};
+use crate::{commands, log, menus, paths::AppPaths};
 
 // ---------------------------------------------------------------------------
 // Options model
@@ -208,30 +208,16 @@ impl gpui::Global for AppOptions {}
 // ---------------------------------------------------------------------------
 
 /// Path of the options file, next to the workspace file.
-///
-/// # Errors
-///
-/// Returns an error when the configuration directory cannot be resolved to
-/// a safe path.
-pub fn options_path() -> Result<PathBuf> {
-    let workspace_path = crate::workspace::workspace_path()?;
-    let dir = workspace_path.parent().with_context(|| {
-        format!(
-            "workspace path {} has no parent directory",
-            workspace_path.display()
-        )
-    })?;
-    Ok(dir.join("options.json"))
+pub fn options_path(paths: &AppPaths) -> PathBuf {
+    paths.options_path()
 }
 
 /// Load the persisted options, falling back to the defaults.
 ///
 /// A corrupt file is treated as absent: preferences must never prevent
 /// the application from starting.
-pub fn load_options() -> AppOptions {
-    let Ok(path) = options_path() else {
-        return AppOptions::default();
-    };
+pub fn load_options(paths: &AppPaths) -> AppOptions {
+    let path = options_path(paths);
     fs_err::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -239,8 +225,8 @@ pub fn load_options() -> AppOptions {
 }
 
 /// Persist `options`, creating the config directory as needed.
-pub fn save_options(options: &AppOptions) -> Result<()> {
-    let path = options_path()?;
+pub fn save_options(paths: &AppPaths, options: &AppOptions) -> Result<()> {
+    let path = options_path(paths);
     if let Some(parent) = path.parent() {
         create_private_dir(parent).with_context(|| {
             format!("failed to create config directory: {:?}", parent)
@@ -255,7 +241,8 @@ pub fn save_options(options: &AppOptions) -> Result<()> {
 
 /// Install the options global, loading it from disk.
 pub fn init_global(cx: &mut App) {
-    cx.set_global(load_options());
+    let options = load_options(cx.global::<AppPaths>());
+    cx.set_global(options);
 }
 
 /// Whether the command is shown, reading the options global.
@@ -319,8 +306,9 @@ pub fn open_options_dialog(window: &mut Window, cx: &mut App) {
     let working = cx.global::<AppOptions>().clone();
     // An unreadable `config.toml` starts the draft from the built-in
     // defaults; saving still reports a write failure.
-    let copy = copy_defaults().unwrap_or_default();
-    let follow_links = compare_defaults().unwrap_or_default();
+    let config_path = cx.global::<AppPaths>().config_path();
+    let copy = copy_defaults_at(&config_path).unwrap_or_default();
+    let follow_links = compare_defaults_at(&config_path).unwrap_or_default();
     let draft = cx.new(|_| OptionsDraft {
         page: 0,
         working,
@@ -959,13 +947,14 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) -> bool {
         return false;
     }
 
-    if let Err(e) = save_options(&options) {
+    let paths = cx.global::<AppPaths>().clone();
+    if let Err(e) = save_options(&paths, &options) {
         set_message(&draft, format!("Couldn't save the options. {e}"), cx);
         return false;
     }
     // The copy defaults go to the lib's shared `config.toml`; a failed
     // write keeps the dialog open so the change is not silently lost.
-    if let Err(e) = set_copy_defaults(&copy) {
+    if let Err(e) = set_copy_defaults_at(&paths.config_path(), &copy) {
         set_message(
             &draft,
             format!("Couldn't save the copy defaults. {e}"),
@@ -974,7 +963,8 @@ fn apply_options(draft: Entity<OptionsDraft>, cx: &mut App) -> bool {
         return false;
     }
     // The "Follow links" default shares the same `config.toml`.
-    if let Err(e) = set_compare_defaults(follow_links) {
+    if let Err(e) = set_compare_defaults_at(&paths.config_path(), follow_links)
+    {
         set_message(
             &draft,
             format!("Couldn't save the comparison defaults. {e}"),
@@ -1070,7 +1060,8 @@ mod tests {
     /// Opens a headless window with the Options dialog already up.
     fn open_test_dialog(
         cx: &mut gpui::TestAppContext,
-    ) -> gpui::AnyWindowHandle {
+    ) -> (gpui::AnyWindowHandle, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             gpui::init(cx);
             // Key dispatch reads the framework binding snapshot, so it
@@ -1078,6 +1069,7 @@ mod tests {
             crate::commands::capture_framework_bindings(cx);
             cx.set_global(AppOptions::default());
             cx.set_global(crate::log::LogBuffer::default());
+            AppPaths::init_temp(cx, dir.path());
         });
         let window = crate::test_support::open_window(
             cx,
@@ -1091,7 +1083,7 @@ mod tests {
         })
         .expect("window is gone");
         cx.run_until_parked();
-        window
+        (window, dir)
     }
 
     /// Regression test for issue #66: a rejected color must be reported
@@ -1101,7 +1093,7 @@ mod tests {
     fn an_invalid_color_is_reported_under_its_own_row(
         cx: &mut gpui::TestAppContext,
     ) {
-        let window = open_test_dialog(cx);
+        let (window, _dir) = open_test_dialog(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click(("options_page", 1usize), cx);
@@ -1152,7 +1144,7 @@ mod tests {
     fn an_invalid_binding_is_reported_under_its_own_row(
         cx: &mut gpui::TestAppContext,
     ) {
-        let window = open_test_dialog(cx);
+        let (window, _dir) = open_test_dialog(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click(("options_page", 2usize), cx);
@@ -1204,7 +1196,7 @@ mod tests {
     fn the_auto_save_help_sits_directly_under_its_switch(
         cx: &mut gpui::TestAppContext,
     ) {
-        let window = open_test_dialog(cx);
+        let (window, _dir) = open_test_dialog(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let restore = window.find("options_restore_workspace");
@@ -1298,35 +1290,24 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().display().to_string();
-        // The options file lives in the platform config directory, so the
-        // test redirects every environment variable that could name it.
-        temp_env::with_vars(
-            [
-                ("HOME", Some(base.as_str())),
-                ("XDG_CONFIG_HOME", Some(base.as_str())),
-                ("APPDATA", Some(base.as_str())),
-            ],
-            || {
-                let path = options_path().unwrap();
-                let config_dir = path.parent().unwrap().to_path_buf();
-                assert!(
-                    !config_dir.exists(),
-                    "the config directory must be created by the save"
-                );
-
-                save_options(&AppOptions::default()).unwrap();
-
-                // The directory holds the workspace and the options, which
-                // name local paths, so it must be owner-only, regardless of
-                // the process umask.
-                let mode = fs_err::metadata(&config_dir)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                assert_eq!(mode, 0o700);
-            },
+        // A directory below the temporary root, so it starts out absent
+        // and must be created by the save.
+        let config_dir = dir.path().join("state");
+        let paths = AppPaths::temp(&config_dir);
+        let path = options_path(&paths);
+        assert_eq!(path, config_dir.join("options.json"));
+        assert!(
+            !config_dir.exists(),
+            "the config directory must be created by the save"
         );
+
+        save_options(&paths, &AppOptions::default()).unwrap();
+
+        // The directory holds the workspace and the options, which
+        // name local paths, so it must be owner-only, regardless of
+        // the process umask.
+        let mode = fs_err::metadata(&config_dir).unwrap().permissions().mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

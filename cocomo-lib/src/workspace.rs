@@ -83,9 +83,10 @@ impl WindowWorkspace {
     }
 }
 
-/// Path of the workspace file, `workspace.json` inside [`config_dir`].
+/// Path of the workspace file, `workspace.json` inside
+/// [`crate::config::ConfigPaths::config_dir`].
 pub fn workspace_path() -> Result<PathBuf, ConfigDirError> {
-    Ok(config_dir()?.join("workspace.json"))
+    Ok(crate::config::ConfigPaths::platform_default()?.workspace_path())
 }
 
 /// Load the persisted workspace, if any.

@@ -40,8 +40,9 @@ use std::{
 use thiserror::Error;
 
 use crate::{
+    config::ConfigPaths,
     local::LocalFs,
-    profile::{ProfileError, ProfileStore, ProviderType},
+    profile::{ProfileError, ProfileStore, ProviderType, master_key},
     provider::{Provider, ProviderError},
     secrets::{Prompter, Secrets},
     session::ProviderRef,
@@ -195,19 +196,54 @@ pub async fn resolve_provider(
     profile_id: Option<&str>,
     prompter: &dyn Prompter,
 ) -> Result<ResolvedEndpoint<Provider>, ResolverError> {
+    if url.scheme == Url::LOCAL_SCHEME || url.scheme == Url::ZIP_SCHEME {
+        // Local paths and archives need no credentials, so the profile
+        // files (and the config directory) are never touched for them.
+        return resolve_with_store(url, local, profile_id, prompter, None)
+            .await;
+    }
+    let paths = ConfigPaths::platform_default().map_err(ProfileError::from)?;
+    resolve_provider_with_paths(url, local, profile_id, prompter, &paths).await
+}
+
+/// Resolve the provider that services `url` against the explicit
+/// configuration paths `paths`, opening the profile store from their
+/// profile path and resolving its master key from their config path.
+///
+/// This is the injectable entry point behind [`resolve_provider`], which
+/// delegates here with [`ConfigPaths::platform_default`].
+pub async fn resolve_provider_with_paths(
+    url: &Url,
+    local: &LocalEndpoints,
+    profile_id: Option<&str>,
+    prompter: &dyn Prompter,
+    paths: &ConfigPaths,
+) -> Result<ResolvedEndpoint<Provider>, ResolverError> {
+    if url.scheme == Url::LOCAL_SCHEME || url.scheme == Url::ZIP_SCHEME {
+        return resolve_with_store(url, local, profile_id, prompter, None)
+            .await;
+    }
+    let store = ProfileStore::new(
+        paths.store_path(),
+        master_key(&paths.config_path())?,
+    )?;
+    resolve_with_store(url, local, profile_id, prompter, Some(store)).await
+}
+
+/// Resolve `url` with an already-opened profile store, if one is needed.
+async fn resolve_with_store(
+    url: &Url,
+    local: &LocalEndpoints,
+    profile_id: Option<&str>,
+    prompter: &dyn Prompter,
+    store: Option<ProfileStore>,
+) -> Result<ResolvedEndpoint<Provider>, ResolverError> {
     if url.scheme == Url::LOCAL_SCHEME {
         return Ok(ResolvedEndpoint {
             fs: local.provider(),
             identity: endpoint_identity(url, None),
         });
     }
-    let store = if url.scheme == Url::ZIP_SCHEME {
-        // Local archives need no credentials, so the profile files are
-        // never touched for them.
-        None
-    } else {
-        Some(ProfileStore::open_default()?)
-    };
     let secrets = Secrets::new();
     let provider =
         Provider::resolve(url, store.as_ref(), profile_id, &secrets, prompter)

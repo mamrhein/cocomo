@@ -52,6 +52,30 @@ const APP_DIR_NAME: &str = "cocomo";
 /// Fallback name used below the home and temporary directories.
 const DOT_APP_DIR_NAME: &str = ".cocomo";
 
+/// File name of the connection profile store.
+const PROFILE_STORE_FILE: &str = "profiles.toml";
+
+/// File name of the shared configuration file.
+const CONFIG_FILE: &str = "config.toml";
+
+/// File name of the persisted window workspace.
+const WORKSPACE_FILE: &str = "workspace.json";
+
+/// Subdirectory holding saved session files.
+const SESSIONS_DIR: &str = "sessions";
+
+/// Subdirectory holding saved snapshot files.
+const SNAPSHOTS_DIR: &str = "snapshots";
+
+/// Subdirectory holding crash-recovery autosave snapshots.
+const AUTOSAVE_DIR: &str = "autosave";
+
+/// File name of the marker recording a live run.
+const RUNNING_MARKER_FILE: &str = ".running";
+
+/// File name of the persisted GUI options.
+const OPTIONS_FILE: &str = "options.json";
+
 /// Result type alias for configuration-directory resolution.
 pub type ConfigDirResult<T> = Result<T, ConfigDirError>;
 
@@ -164,6 +188,77 @@ pub fn config_dir() -> Result<PathBuf, ConfigDirError> {
     let resolved = resolve_config_dir()?;
     emit_fallback_warning_once(&resolved);
     Ok(resolved.path)
+}
+
+/// The directory holding the application's state files and the paths
+/// derived from it.
+///
+/// Carrying the base directory in a value instead of resolving it on
+/// every access makes the storage location injectable: tests can build
+/// one from a temporary directory and never touch the user's real
+/// configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigPaths {
+    /// Base directory holding all application state files.
+    dir: PathBuf,
+}
+
+impl ConfigPaths {
+    /// Paths rooted at the explicit configuration directory `dir`.
+    pub fn from_dir(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Paths rooted at the platform default configuration directory, as
+    /// resolved by [`config_dir`].
+    pub fn platform_default() -> Result<Self, ConfigDirError> {
+        Ok(Self::from_dir(config_dir()?))
+    }
+
+    /// The base configuration directory.
+    pub fn config_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Path of the connection profile store (`profiles.toml`).
+    pub fn store_path(&self) -> PathBuf {
+        self.dir.join(PROFILE_STORE_FILE)
+    }
+
+    /// Path of the shared `config.toml`.
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.join(CONFIG_FILE)
+    }
+
+    /// Path of the persisted workspace (`workspace.json`).
+    pub fn workspace_path(&self) -> PathBuf {
+        self.dir.join(WORKSPACE_FILE)
+    }
+
+    /// Directory holding saved session files.
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.dir.join(SESSIONS_DIR)
+    }
+
+    /// Directory holding saved snapshot files.
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.dir.join(SNAPSHOTS_DIR)
+    }
+
+    /// Directory holding crash-recovery autosave snapshots.
+    pub fn autosave_dir(&self) -> PathBuf {
+        self.dir.join(AUTOSAVE_DIR)
+    }
+
+    /// Path of the marker file that records a live (or crashed) run.
+    pub fn running_marker_path(&self) -> PathBuf {
+        self.dir.join(RUNNING_MARKER_FILE)
+    }
+
+    /// Path of the persisted application options (`options.json`).
+    pub fn options_path(&self) -> PathBuf {
+        self.dir.join(OPTIONS_FILE)
+    }
 }
 
 /// Resolve the configuration directory and report any fallback used.
@@ -601,6 +696,52 @@ mod tests {
         // directory, so the default must be absolute.
         if dirs::config_dir().is_some() {
             assert!(config_dir().unwrap().is_absolute());
+        }
+    }
+
+    #[test]
+    fn config_paths_derives_every_state_path_from_the_base_dir() {
+        let paths = ConfigPaths::from_dir("/tmp/cocomo-state");
+        assert_eq!(paths.config_dir(), Path::new("/tmp/cocomo-state"));
+        assert_eq!(
+            paths.store_path(),
+            PathBuf::from("/tmp/cocomo-state/profiles.toml")
+        );
+        assert_eq!(
+            paths.config_path(),
+            PathBuf::from("/tmp/cocomo-state/config.toml")
+        );
+        assert_eq!(
+            paths.workspace_path(),
+            PathBuf::from("/tmp/cocomo-state/workspace.json")
+        );
+        assert_eq!(
+            paths.sessions_dir(),
+            PathBuf::from("/tmp/cocomo-state/sessions")
+        );
+        assert_eq!(
+            paths.snapshots_dir(),
+            PathBuf::from("/tmp/cocomo-state/snapshots")
+        );
+        assert_eq!(
+            paths.autosave_dir(),
+            PathBuf::from("/tmp/cocomo-state/autosave")
+        );
+        assert_eq!(
+            paths.running_marker_path(),
+            PathBuf::from("/tmp/cocomo-state/.running")
+        );
+        assert_eq!(
+            paths.options_path(),
+            PathBuf::from("/tmp/cocomo-state/options.json")
+        );
+    }
+
+    #[test]
+    fn config_paths_platform_default_uses_the_platform_config_dir() {
+        if dirs::config_dir().is_some() {
+            let paths = ConfigPaths::platform_default().unwrap();
+            assert_eq!(paths.config_dir(), config_dir().unwrap());
         }
     }
 }

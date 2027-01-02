@@ -37,8 +37,7 @@ use anyhow::{Context as _, Result};
 use cocomo_lib::{
     ConfigDirResult, Endpoint, LocalEndpoints, ProviderRef, Session,
     SessionConfig, SessionSettings, SessionType, Url,
-    create_private_dir_async, default_session_dir, ensure_session_dir,
-    sanitize_session_file_name,
+    create_private_dir_async, ensure_session_dir, sanitize_session_file_name,
 };
 use gpui::{
     App, AppContext as _, Context, Entity, Global, SharedString, Task,
@@ -766,7 +765,7 @@ pub fn shared_store(
     if let Some(global) = cx.try_global::<SharedStoreGlobal>() {
         return Ok(global.0.clone());
     }
-    let session_dir = default_session_dir()?;
+    let session_dir = crate::paths::AppPaths::try_get(cx)?.sessions_dir();
     let store = cx.new(|_| SavedSessionStore::new(session_dir));
     store.update(cx, |s, cx| {
         s.load_recent_sessions(cx);

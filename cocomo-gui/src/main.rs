@@ -28,6 +28,7 @@ mod home;
 mod log;
 mod menus;
 mod options;
+mod paths;
 mod picture_diff;
 mod profiles;
 mod runtime;
@@ -103,17 +104,18 @@ fn main() -> Result<()> {
     // or any state writes: an unresolvable or unsafe config directory must
     // end the process instead of letting secrets land in the working
     // directory.
-    cocomo_lib::config_dir()?;
+    let paths = paths::AppPaths::platform_default()?;
 
     // Record that a run is live and learn whether the last one ended
     // cleanly. The check happens inside `mark_running`, before the marker
     // is written, so a fresh launch never mistakes its own marker for a
     // crash.
-    let crashed = workspace::mark_running()?;
+    let crashed = workspace::mark_running(&paths);
 
     create_application().with_assets(assets::AppAssets).run(
         move |cx: &mut App| {
             gpui::init(cx);
+            paths::AppPaths::init_global(cx, paths);
 
             // Snapshot the component layer's bindings before this application
             // adds any, so a keymap rebuild can restore them.
@@ -476,23 +478,10 @@ mod tests {
         rt
     }
 
-    /// Redirect the cocomo config dir into `dir`, so nothing lands in the
-    /// user's real config.
-    fn redirect_config_dir(dir: &std::path::Path) {
-        // SAFETY: nextest runs every test in its own process, and no
-        // other thread reads the environment at this point.
-        unsafe {
-            std::env::set_var("HOME", dir);
-            std::env::set_var("XDG_CONFIG_HOME", dir);
-            std::env::set_var("APPDATA", dir);
-            std::env::set_var("USERPROFILE", dir);
-        }
-    }
-
     /// Give the FTPS test credentials, so a stalled FTP endpoint reaches
     /// the network stage instead of failing on authentication first. The
     /// variables are never restored: nextest runs every test in its own
-    /// process (see [`redirect_config_dir`]).
+    /// process.
     fn set_ftp_test_credentials() {
         // SAFETY: nextest runs every test in its own process, and no
         // other thread reads the environment at this point.
@@ -502,14 +491,16 @@ mod tests {
         }
     }
 
-    /// The globals the startup path reads or writes.
-    fn init_startup_globals(cx: &mut TestAppContext) {
+    /// Initialize the globals the startup path reads or writes, with `dir`
+    /// as the temporary application state directory.
+    fn init_startup_globals(cx: &mut TestAppContext, dir: &std::path::Path) {
         cx.update(|cx| {
             gpui::init(cx);
             cx.set_global(log::LogBuffer::default());
             cx.set_global(log::LogPaneOpen(false));
             cx.set_global(AppOptions::default());
             windows::WindowRegistry::init_global(cx);
+            paths::AppPaths::init_temp(cx, dir);
         });
     }
 
@@ -533,8 +524,7 @@ mod tests {
     ) {
         let _rt = init_tokio_handle();
         let dir = tempfile::tempdir().unwrap();
-        redirect_config_dir(dir.path());
-        init_startup_globals(cx);
+        init_startup_globals(cx, dir.path());
         let left = tempfile::tempdir().unwrap();
         let right = tempfile::tempdir().unwrap();
 
@@ -591,9 +581,8 @@ mod tests {
     ) {
         let _rt = init_tokio_handle();
         let dir = tempfile::tempdir().unwrap();
-        redirect_config_dir(dir.path());
         set_ftp_test_credentials();
-        init_startup_globals(cx);
+        init_startup_globals(cx, dir.path());
 
         // A listener that never accepts: the kernel completes the TCP
         // handshake from the backlog, but the server never sends its

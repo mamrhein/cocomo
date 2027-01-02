@@ -39,7 +39,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     atomic::{self, FilePermissions},
-    config::{ConfigDirResult, config_dir},
+    config::{ConfigDirResult, ConfigPaths},
     error::FsOperation,
     fs::{CopyOptions, NodeFileSystem},
     identity::NodeId,
@@ -403,9 +403,9 @@ impl SessionConfig {
 // ---------------------------------------------------------------------------
 
 /// Return the default directory for saved session files, `sessions` inside
-/// [`config_dir`].
+/// [`ConfigPaths::config_dir`].
 pub fn default_session_dir() -> ConfigDirResult<PathBuf> {
-    Ok(config_dir()?.join("sessions"))
+    Ok(ConfigPaths::platform_default()?.sessions_dir())
 }
 
 /// Create the session directory (and its parents) owner-only.
@@ -1495,7 +1495,9 @@ path = "/y"
             .await
             .unwrap();
         assert!(
-            !session_file_exists_in(&sessions, "../escape").await.unwrap()
+            !session_file_exists_in(&sessions, "../escape")
+                .await
+                .unwrap()
         );
         // The sanitized stem, with every traversal character replaced, is
         // found inside the session directory.
@@ -1504,7 +1506,11 @@ path = "/y"
         fs_err::tokio::write(sessions.join(format!("{stem}.toml")), "")
             .await
             .unwrap();
-        assert!(session_file_exists_in(&sessions, "../escape").await.unwrap());
+        assert!(
+            session_file_exists_in(&sessions, "../escape")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 pub use cocomo_lib::workspace::{
-    WindowWorkspace, Workspace, load_workspace, save_workspace, workspace_path,
+    WindowWorkspace, Workspace, load_workspace_from, save_workspace_to,
 };
-use cocomo_lib::{SessionConfig, create_private_dir, workspace::config_dir};
+use cocomo_lib::{ConfigPaths, SessionConfig, create_private_dir};
 
 /// Record that a cocomo run is live and report whether the previous run
 /// left its marker behind.
@@ -33,13 +33,8 @@ use cocomo_lib::{SessionConfig, create_private_dir, workspace::config_dir};
 /// the previous run crashed. Checking and writing happen in one step on
 /// purpose: a launch that wrote the marker first would mistake its own
 /// marker for a crash and offer recovery on every start.
-///
-/// # Errors
-///
-/// Returns an error when the configuration directory cannot be resolved to
-/// a safe path.
-pub fn mark_running() -> Result<bool> {
-    Ok(mark_running_in(&config_dir()?))
+pub fn mark_running(paths: &ConfigPaths) -> bool {
+    mark_running_in(paths.config_dir())
 }
 
 fn mark_running_in(dir: &Path) -> bool {
@@ -51,16 +46,8 @@ fn mark_running_in(dir: &Path) -> bool {
 }
 
 /// Remove the running marker after a clean shutdown.
-pub fn clear_running_marker() {
-    let Ok(path) = running_marker_path() else {
-        return;
-    };
-    let _ = fs_err::remove_file(path);
-}
-
-/// Path of the marker file that records a live (or crashed) session.
-fn running_marker_path() -> Result<PathBuf> {
-    Ok(config_dir()?.join(".running"))
+pub fn clear_running_marker(paths: &ConfigPaths) {
+    let _ = fs_err::remove_file(paths.running_marker_path());
 }
 
 /// Path of the auto-saved session snapshots used for crash recovery.
@@ -68,21 +55,20 @@ fn running_marker_path() -> Result<PathBuf> {
 /// Snapshots are plain `.bcs` configs, so the history machinery of the
 /// session store can read them; the directory lives next to the workspace
 /// file rather than inside the user's session directory.
-///
-/// # Errors
-///
-/// Returns an error when the configuration directory cannot be resolved to
-/// a safe path.
-pub fn autosave_dir() -> Result<PathBuf> {
-    Ok(config_dir()?.join("autosave"))
+pub fn autosave_dir(paths: &ConfigPaths) -> PathBuf {
+    paths.autosave_dir()
 }
 
-/// Write a snapshot of every dirty session config into [`autosave_dir`].
+/// Write a snapshot of every dirty session config into the configured
+/// autosave directory.
 ///
 /// Called periodically and on window close while unsaved work is open, so
 /// a crash loses at most one interval of edits.
-pub fn snapshot_sessions(configs: &[SessionConfig]) -> Result<()> {
-    snapshot_sessions_to(&autosave_dir()?, configs)
+pub fn snapshot_sessions(
+    paths: &ConfigPaths,
+    configs: &[SessionConfig],
+) -> Result<()> {
+    snapshot_sessions_to(&autosave_dir(paths), configs)
 }
 
 /// Write a snapshot of `configs` into `dir`, replacing its contents.
@@ -114,13 +100,8 @@ pub fn snapshot_sessions_to(
 }
 
 /// Read back the auto-saved session snapshots, newest file first.
-///
-/// # Errors
-///
-/// Returns an error when the configuration directory cannot be resolved to
-/// a safe path.
-pub fn load_snapshot_sessions() -> Result<Vec<SessionConfig>> {
-    Ok(load_snapshot_sessions_from(&autosave_dir()?))
+pub fn load_snapshot_sessions(paths: &ConfigPaths) -> Vec<SessionConfig> {
+    load_snapshot_sessions_from(&autosave_dir(paths))
 }
 
 /// Read every `.bcs` snapshot in `dir`, newest file first.
@@ -259,5 +240,22 @@ mod tests {
         let mode =
             fs_err::metadata(&config).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn configured_paths_drive_marker_and_autosave() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_dir(dir.path());
+
+        assert!(!mark_running(&paths));
+        assert!(dir.path().join(".running").exists());
+        clear_running_marker(&paths);
+        assert!(!dir.path().join(".running").exists());
+
+        snapshot_sessions(&paths, &[config_named("alpha")]).unwrap();
+        assert_eq!(autosave_dir(&paths), dir.path().join("autosave"));
+        let loaded = load_snapshot_sessions(&paths);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "alpha");
     }
 }

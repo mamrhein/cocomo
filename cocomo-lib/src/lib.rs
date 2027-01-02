@@ -33,8 +33,8 @@
 //! - [`ftp`] — [`FtpFs`], the FTP/FTPS provider.
 //! - [`sftp`] — [`SftpFs`], the SFTP (SSH file transfer) provider.
 //! - [`zip`] — [`ZipFs`], the read-only ZIP archive provider.
-//! - [`provider`] — [`Provider`] enum and [`ProviderKey`] for unified
-//!   access to all backends.
+//! - [`provider`] — [`Provider`] enum and [`ProviderKey`] for unified access
+//!   to all backends.
 //! - [`resolver`] — Shared endpoint resolution: turns frontend path/URL
 //!   arguments into live [`Provider`] instances.
 //! - [`hash`] — Content hashing (blake3) and LRU [`ContentCache`].
@@ -125,8 +125,8 @@ pub use compare::{
     compare_directories_node, compare_directories_pair_node,
 };
 pub use config::{
-    ConfigDirError, ConfigDirResult, FallbackKind, PlatformDirUnavailable,
-    ResolvedConfigDir, config_dir, resolve_config_dir,
+    ConfigDirError, ConfigDirResult, ConfigPaths, FallbackKind,
+    PlatformDirUnavailable, ResolvedConfigDir, config_dir, resolve_config_dir,
 };
 pub use error::{FsError, FsOperation, Result};
 pub use file::FsFile;
@@ -161,9 +161,11 @@ pub use patch::{
 pub use profile::{
     EncryptedSecrets, FieldKind, FieldSpec, KINDS, PlainProfile, PlainSecrets,
     Profile, ProfileError, ProfileStore, ProviderType, SecretState,
-    StoredProfile, compare_defaults, copy_defaults, default_config_path,
-    default_master_key, default_store_path, fields_for, has_secret,
-    profile_summary, set_compare_defaults, set_copy_defaults,
+    StoredProfile, compare_defaults, compare_defaults_at, copy_defaults,
+    copy_defaults_at, default_config_path, default_master_key,
+    default_store_path, fields_for, has_secret, master_key, profile_summary,
+    set_compare_defaults, set_compare_defaults_at, set_copy_defaults,
+    set_copy_defaults_at,
 };
 pub use provider::{Credentials, Provider, ProviderError, ProviderKey};
 pub use report::entry_to_json;
@@ -171,6 +173,7 @@ pub use resolver::{
     Endpoint, EndpointIdentity, EndpointPair, LocalEndpoints,
     ResolvedEndpoint, ResolverError, endpoint_identity, endpoint_pair_with,
     provider_path, resolve_endpoint, resolve_endpoint_pair, resolve_provider,
+    resolve_provider_with_paths,
 };
 pub use scan::{
     ScanConfig, ScanEntry, ScanResult, ScanWarning, resolve_final_target,
