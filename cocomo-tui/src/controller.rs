@@ -1784,7 +1784,7 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 move |app| app.session(id)?.dir()?.comparison.clone(),
                 move |comparison| async move {
                     let report =
-                        generate_report(&comparison, format, &config.0);
+                        generate_report(&comparison, format, &config.0)?;
                     fs_err::tokio::write(&destination, report)
                         .await
                         .map_err(|e| TuiError::io(&destination, e))?;

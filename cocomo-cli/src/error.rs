@@ -9,7 +9,8 @@
 
 use cocomo_lib::{
     TransferFailure, error::FsError, profile::ProfileError,
-    provider::ProviderError, resolver::ResolverError, url::UrlError,
+    provider::ProviderError, report::ReportError, resolver::ResolverError,
+    url::UrlError,
 };
 
 // ---------------------------------------------------------------------------
@@ -35,6 +36,8 @@ pub enum CliError {
     Provider(#[from] ProviderError),
     #[error(transparent)]
     Profile(#[from] ProfileError),
+    #[error(transparent)]
+    Report(#[from] ReportError),
     /// Invalid argument combination that clap could not reject while
     /// parsing, reported like a clap usage error (exit code 2).
     #[error("{0}")]

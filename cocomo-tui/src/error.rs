@@ -17,7 +17,7 @@
 
 use std::{io, path::PathBuf, result};
 
-use cocomo_lib::{FsError, ResolverError};
+use cocomo_lib::{FsError, ResolverError, report::ReportError};
 use thiserror::Error;
 
 /// Result alias for the TUI service layer.
@@ -39,6 +39,10 @@ pub(crate) enum TuiError {
     /// missing.
     #[error(transparent)]
     Resolve(#[from] ResolverError),
+
+    /// A report could not be generated or serialized.
+    #[error(transparent)]
+    Report(#[from] ReportError),
 
     /// The targeted path does not exist.
     #[error("not found: {path}")]

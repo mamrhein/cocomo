@@ -152,7 +152,7 @@ pub(crate) async fn dir_compare<R: EndpointResolver>(
         let report_format: ReportFormat = args.report_format.clone().into();
         let report_config = build_report_config(args);
         let report =
-            generate_report(&comparison, report_format, &report_config);
+            generate_report(&comparison, report_format, &report_config)?;
         write_file_atomic(
             report_path,
             report.as_bytes(),

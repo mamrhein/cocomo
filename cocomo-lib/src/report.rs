@@ -19,6 +19,17 @@ use crate::{
     human::{format_size, sanitize_name},
 };
 
+/// Errors that can occur while generating a report.
+#[derive(Debug, thiserror::Error)]
+pub enum ReportError {
+    /// JSON serialization of the report payload failed.
+    #[error("failed to serialize JSON report: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Result alias for report generation.
+pub type ReportResult<T> = Result<T, ReportError>;
+
 /// Supported report output formats.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReportFormat {
@@ -109,11 +120,16 @@ fn entry_matches(entry: &DirEntry, config: &ReportConfig) -> bool {
 ///
 /// The format and filtering are controlled by [`ReportFormat`] and
 /// [`ReportConfig`].
+///
+/// # Errors
+///
+/// Returns [`ReportError::Json`] when the JSON format is requested and the
+/// payload cannot be serialized.
 pub fn generate_report(
     comparison: &DirComparison,
     format: ReportFormat,
     config: &ReportConfig,
-) -> String {
+) -> ReportResult<String> {
     // A depth limit restricts the listed entries; truncate a copy of the
     // comparison so that the summary counts match the truncated listing.
     let comparison = match config.max_depth {
@@ -123,8 +139,8 @@ pub fn generate_report(
         None => Cow::Borrowed(comparison),
     };
     match format {
-        ReportFormat::Text => generate_text_report(&comparison, config),
-        ReportFormat::Csv => generate_csv_report(&comparison, config),
+        ReportFormat::Text => Ok(generate_text_report(&comparison, config)),
+        ReportFormat::Csv => Ok(generate_csv_report(&comparison, config)),
         ReportFormat::Json => generate_json_report(&comparison, config),
     }
 }
@@ -420,7 +436,7 @@ fn writeln_entry_csv(
 fn generate_json_report(
     comparison: &DirComparison,
     config: &ReportConfig,
-) -> String {
+) -> ReportResult<String> {
     let mut entries: Vec<&DirEntry> = Vec::new();
     collect_matching_entries(&comparison.entries, config, &mut entries);
 
@@ -451,7 +467,12 @@ fn generate_json_report(
         "warnings": json_warnings,
     });
 
-    serde_json::to_string_pretty(&output).unwrap_or_default()
+    serialize_json(&output)
+}
+
+/// Serialize `value` as pretty-printed JSON.
+fn serialize_json<T: serde::Serialize>(value: &T) -> ReportResult<String> {
+    serde_json::to_string_pretty(value).map_err(ReportError::Json)
 }
 
 /// Serialize one comparison entry to its JSON object form.
@@ -613,7 +634,8 @@ mod tests {
             make_entry("c.txt", DirEntryStatus::LeftOrphan, 50, None),
         ]);
 
-        let report = generate_report(&comparison, ReportFormat::Csv, &config);
+        let report =
+            generate_report(&comparison, ReportFormat::Csv, &config).unwrap();
         assert!(report.contains("a.txt"));
         assert!(report.contains("b.txt"));
         assert!(report.contains("c.txt"));
@@ -628,10 +650,43 @@ mod tests {
             make_entry("c.txt", DirEntryStatus::RightOrphan, 0, Some(50)),
         ]);
 
-        let report = generate_report(&comparison, ReportFormat::Csv, &config);
+        let report =
+            generate_report(&comparison, ReportFormat::Csv, &config).unwrap();
         assert!(!report.contains("a.txt"));
         assert!(report.contains("b.txt"));
         assert!(report.contains("c.txt"));
+    }
+
+    /// A value whose serialization always fails, used to prove that
+    /// serialization errors are propagated instead of swallowed.
+    struct FailingSerialize;
+
+    impl serde::Serialize for FailingSerialize {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            _serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("intentional failure"))
+        }
+    }
+
+    #[test]
+    fn json_serialization_failure_is_propagated() {
+        let err = serialize_json(&FailingSerialize).unwrap_err();
+        assert!(matches!(err, ReportError::Json(_)));
+    }
+
+    #[test]
+    fn json_report_returns_ok() {
+        let comparison = make_comparison(vec![
+            make_entry("a.txt", DirEntryStatus::Equal, 100, Some(100)),
+            make_entry("b.txt", DirEntryStatus::LeftNewer, 100, Some(200)),
+        ]);
+        let config = ReportConfig::all();
+
+        let report =
+            generate_report(&comparison, ReportFormat::Json, &config).unwrap();
+        assert!(report.contains("\"total\": 2"));
     }
 
     #[test]
@@ -642,7 +697,8 @@ mod tests {
         ]);
         let config = ReportConfig::all();
 
-        let report = generate_report(&comparison, ReportFormat::Json, &config);
+        let report =
+            generate_report(&comparison, ReportFormat::Json, &config).unwrap();
         assert!(report.contains("\"total\": 2"));
         assert!(report.contains("\"same\": 0"));
         assert!(report.contains("\"warnings\": []"));
@@ -664,7 +720,8 @@ mod tests {
             &comparison,
             ReportFormat::Text,
             &ReportConfig::all(),
-        );
+        )
+        .unwrap();
         assert!(report.contains("Warnings: 1"));
         assert!(report.contains(
             "provider `zip:/tmp/archive.zip` skipped rejected entry \
@@ -676,7 +733,8 @@ mod tests {
             &comparison,
             ReportFormat::Csv,
             &ReportConfig::all(),
-        );
+        )
+        .unwrap();
         assert!(!csv.contains("Warnings"));
         assert!(!csv.contains("evil"));
     }
@@ -693,9 +751,9 @@ mod tests {
             &comparison,
             ReportFormat::Json,
             &ReportConfig::all(),
-        );
-        let parsed: serde_json::Value =
-            serde_json::from_str(&report).unwrap();
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
         assert_eq!(
             parsed["warnings"],
             serde_json::json!([{
@@ -722,7 +780,8 @@ mod tests {
         let comparison = make_comparison(vec![entry]);
         let config = ReportConfig::all();
 
-        let report = generate_report(&comparison, ReportFormat::Csv, &config);
+        let report =
+            generate_report(&comparison, ReportFormat::Csv, &config).unwrap();
         assert!(report.contains("\"file,with,commas.txt\""));
     }
 
@@ -738,7 +797,8 @@ mod tests {
         )]);
         let config = ReportConfig::all();
 
-        let report = generate_report(&comparison, ReportFormat::Csv, &config);
+        let report =
+            generate_report(&comparison, ReportFormat::Csv, &config).unwrap();
         assert!(report.contains("'=1+1"));
 
         for marker in ['+', '-', '@', '\t'] {
@@ -764,14 +824,16 @@ mod tests {
         )]);
         let config = ReportConfig::all();
 
-        let report = generate_report(&comparison, ReportFormat::Text, &config);
+        let report =
+            generate_report(&comparison, ReportFormat::Text, &config).unwrap();
         assert!(report.contains("\\e[31mred\\e[0m\\r\\n\\x9bq"));
         assert!(!report.contains('\u{1b}'));
         assert!(!report.contains('\r'));
 
         // Machine-readable output stays verbatim: CSV only quotes and
         // neutralizes, JSON is untouched.
-        let csv = generate_report(&comparison, ReportFormat::Csv, &config);
+        let csv =
+            generate_report(&comparison, ReportFormat::Csv, &config).unwrap();
         assert!(csv.contains(name));
     }
 
@@ -835,7 +897,8 @@ mod tests {
         ]);
         let config = ReportConfig::differences_only();
 
-        let text = generate_report(&comparison, ReportFormat::Text, &config);
+        let text =
+            generate_report(&comparison, ReportFormat::Text, &config).unwrap();
         let entries = report_entries(&comparison, &config);
         assert!(!entries.is_empty());
         for entry in &entries {
@@ -882,7 +945,8 @@ mod tests {
             &comparison,
             ReportFormat::Json,
             &ReportConfig::all(),
-        );
+        )
+        .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
         let expected: Vec<serde_json::Value> = comparison
             .entries
@@ -896,7 +960,8 @@ mod tests {
             ..ReportConfig::all()
         };
         let report =
-            generate_report(&comparison, ReportFormat::Json, &no_details);
+            generate_report(&comparison, ReportFormat::Json, &no_details)
+                .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
         for (i, entry) in comparison.entries.iter().enumerate() {
             assert_eq!(parsed["entries"][i], entry_to_json(entry, false));
