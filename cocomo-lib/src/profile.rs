@@ -42,7 +42,17 @@
 //! when possible and removed from the file only after the write succeeds.
 //! [`ProfileStore::open_default`] loads both files from the default config
 //! directory.
+//!
+//! Mutations of the store are serialized by an exclusive advisory lock on a
+//! sidecar `profiles.toml.lock` next to it, which is created owner-read/write
+//! only. The lock file is never renamed or replaced, so every process and
+//! every window locks the same inode, and a writer re-reads the store inside
+//! the lock before saving it atomically. Reads stay lock-free: the store is
+//! always replaced in full, so a reader sees either the previous or the new
+//! content, never a mixture of the two.
 
+#[cfg(unix)]
+use std::fs;
 use std::{
     collections::BTreeMap,
     env, fmt, io,
@@ -644,6 +654,56 @@ fn validate_profile_id(id: &str) -> ProfileResult<()> {
     Ok(())
 }
 
+/// Exclusive advisory lock on the sidecar lock file of a profile store.
+///
+/// The lock is held for the whole read-modify-write cycle of a mutation: it
+/// is acquired before the store is re-read and released only when the guard
+/// drops after the atomic save. It lives on a separate file that is never
+/// renamed or removed, so every process and window locks the same inode; a
+/// lock on the store itself would not survive its atomic replacement.
+struct StoreLock {
+    /// Handle whose closing releases the lock.
+    _file: fs_err::File,
+}
+
+impl StoreLock {
+    /// Take the exclusive lock on the lock file at `path`, blocking until a
+    /// concurrent holder releases it.
+    fn acquire(path: &Path) -> ProfileResult<Self> {
+        let dir = path.parent().ok_or_else(|| {
+            ProfileError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lock path has no parent directory",
+            ))
+        })?;
+        // The lock file sits in the state directory, which holds private
+        // files only and may not exist yet before the first save.
+        create_private_dir(dir).map_err(ProfileError::Io)?;
+
+        let mut opts = fs_err::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use fs_err::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path).map_err(ProfileError::Io)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // `open` masks the mode with the umask, and a lock file left
+            // behind by someone else could be more permissive, so set the
+            // mode explicitly.
+            fs_err::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(ProfileError::Io)?;
+        }
+
+        file.file().lock().map_err(ProfileError::Io)?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Persists profiles to disk with encrypted secrets.
 ///
 /// Profiles are stored in a single TOML file. Secrets are encrypted with
@@ -654,6 +714,20 @@ fn validate_profile_id(id: &str) -> ProfileResult<()> {
 /// This type is neither `Send` nor `Sync` because it holds a raw master
 /// key. It is designed for single-threaded use during profile management
 /// (add, list, remove). The encrypted data can be read from any thread.
+///
+/// # Concurrency
+///
+/// Mutations ([`ProfileStore::add`], [`ProfileStore::update`], and
+/// [`ProfileStore::remove`]) are serialized across processes and across
+/// windows by an exclusive advisory lock on the `profiles.toml.lock` sidecar
+/// file. Each mutation re-reads the store after taking the lock and holds it
+/// through the atomic save, so concurrent writers cannot overwrite each
+/// other's changes. The lock file is created owner-read/write only. The
+/// read-only operations ([`ProfileStore::list`], [`ProfileStore::get`], and
+/// their decrypted variants) take no lock and rely on the atomic replacement
+/// for a consistent snapshot.
+///
+/// A mutation blocks until a concurrent writer releases the lock.
 pub struct ProfileStore {
     /// Path to the profiles TOML file.
     pub(crate) store_path: PathBuf,
@@ -730,6 +804,29 @@ impl ProfileStore {
             .map_err(ProfileError::Io)
     }
 
+    /// Path of the sidecar lock file guarding mutations of this store.
+    ///
+    /// `profiles.toml` becomes `profiles.toml.lock`. The lock file is never
+    /// renamed or removed, so every writer locks the same inode.
+    fn lock_path(&self) -> PathBuf {
+        let mut path = self.store_path.clone().into_os_string();
+        path.push(".lock");
+        PathBuf::from(path)
+    }
+
+    /// Run `mutation` while holding the store's exclusive write lock.
+    ///
+    /// The lock is taken before the store is read back, so a mutation
+    /// always starts from the state the previous writer left behind, and it
+    /// is held until the closure has saved its own result.
+    fn with_write_lock<T>(
+        &self,
+        mutation: impl FnOnce(&Self) -> ProfileResult<T>,
+    ) -> ProfileResult<T> {
+        let _lock = StoreLock::acquire(&self.lock_path())?;
+        mutation(self)
+    }
+
     // ── CRUD operations ──
 
     /// List all profiles (without decrypted secrets).
@@ -751,20 +848,22 @@ impl ProfileStore {
     /// [`ProfileError::InvalidId`]).
     pub fn add(&self, profile: PlainProfile) -> ProfileResult<StoredProfile> {
         validate_profile_id(&profile.id)?;
-        // Check for duplicates.
-        let existing = self.load_profiles()?;
-        if existing.iter().any(|p| p.id == profile.id) {
-            return Err(ProfileError::AlreadyExists(profile.id.clone()));
-        }
+        self.with_write_lock(|store| {
+            // Check for duplicates.
+            let existing = store.load_profiles()?;
+            if existing.iter().any(|p| p.id == profile.id) {
+                return Err(ProfileError::AlreadyExists(profile.id.clone()));
+            }
 
-        // Encrypt secrets before storage.
-        let stored = self.encrypt_profile(&profile)?;
+            // Encrypt secrets before storage.
+            let stored = store.encrypt_profile(&profile)?;
 
-        let mut profiles = existing;
-        profiles.push(stored.clone());
-        self.save_profiles(&profiles)?;
+            let mut profiles = existing;
+            profiles.push(stored.clone());
+            store.save_profiles(&profiles)?;
 
-        Ok(stored)
+            Ok(stored)
+        })
     }
 
     /// Update an existing profile.
@@ -776,31 +875,37 @@ impl ProfileStore {
         profile: PlainProfile,
     ) -> ProfileResult<StoredProfile> {
         validate_profile_id(&profile.id)?;
-        let mut profiles = self.load_profiles()?;
-        let target = profiles
-            .iter_mut()
-            .find(|p| p.id == profile.id)
-            .ok_or_else(|| ProfileError::NotFound(profile.id.clone()))?;
+        self.with_write_lock(|store| {
+            let mut profiles = store.load_profiles()?;
+            let target = profiles
+                .iter_mut()
+                .find(|p| p.id == profile.id)
+                .ok_or_else(|| ProfileError::NotFound(profile.id.clone()))?;
 
-        // Encrypt secrets before storage.
-        let stored = self.encrypt_profile(&profile)?;
+            // Encrypt secrets before storage.
+            let stored = store.encrypt_profile(&profile)?;
 
-        *target = stored.clone();
-        self.save_profiles(&profiles)?;
+            *target = stored.clone();
+            store.save_profiles(&profiles)?;
 
-        Ok(stored)
+            Ok(stored)
+        })
     }
 
     /// Remove a profile by ID.
     pub fn remove(&self, id: &str) -> ProfileResult<Option<PlainProfile>> {
-        let mut profiles = self.load_profiles()?;
-        let removed = profiles.iter().find(|p| p.id == id).cloned();
-        if removed.is_some() {
+        let removed = self.with_write_lock(|store| {
+            let mut profiles = store.load_profiles()?;
+            let Some(removed) = profiles.iter().find(|p| p.id == id).cloned()
+            else {
+                return Ok(None);
+            };
             profiles.retain(|p| p.id != id);
-            self.save_profiles(&profiles)?;
-        }
+            store.save_profiles(&profiles)?;
+            Ok(Some(removed))
+        })?;
 
-        // Decrypt secrets before returning.
+        // Decrypt secrets before returning, after the lock is released.
         removed.map(|p| self.decrypt_profile(&p)).transpose()
     }
 
@@ -1497,7 +1602,13 @@ pub fn profile_summary<S: SecretState>(profile: &Profile<S>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{
+        fs,
+        path::Path,
+        sync::{Barrier, mpsc},
+        thread,
+        time::Duration,
+    };
 
     use tempfile::tempdir;
 
@@ -1515,6 +1626,64 @@ mod tests {
 
     fn cleanup(dir: &Path) {
         let _ = fs_err::remove_dir_all(dir);
+    }
+
+    /// Path of the sidecar file the store must lock for its mutations.
+    ///
+    /// Derived here rather than through the store so the test pins the path
+    /// the store has to use instead of agreeing with whatever it picks.
+    fn sidecar_lock_path(store_path: &Path) -> PathBuf {
+        let mut path = store_path.as_os_str().to_os_string();
+        path.push(".lock");
+        PathBuf::from(path)
+    }
+
+    /// Open an independent [`ProfileStore`] at `store_path`.
+    fn store_at(path: &Path, key: &Zeroizing<Vec<u8>>) -> ProfileStore {
+        ProfileStore::new(path.to_path_buf(), key.clone()).unwrap()
+    }
+
+    /// Run `mutate` while a competing writer holds the store's write lock.
+    ///
+    /// Asserts that the mutation blocks until the lock is released, then
+    /// returns its result.
+    fn mutate_while_lock_held(
+        store_path: &Path,
+        mutate: impl FnOnce() -> ProfileResult<()> + Send,
+    ) -> ProfileResult<()> {
+        // A competing writer: a separate handle on the sidecar lock file,
+        // whose lock conflicts with the one the store has to take.
+        let held = fs_err::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(sidecar_lock_path(store_path))
+            .unwrap();
+        held.file().lock().unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let result = mutate();
+                done_tx.send(()).unwrap();
+                result
+            });
+
+            // Nothing may come back while we hold the lock: a mutation that
+            // gets past it ignores the lock the store is supposed to take.
+            match done_rx.recv_timeout(Duration::from_millis(300)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) => {
+                    panic!("the mutation ran while the write lock was held")
+                }
+                Err(e) => panic!("unexpected channel failure: {e}"),
+            }
+
+            // Closing our handle releases the lock, so the mutation the
+            // wait above held back can now finish.
+            drop(held);
+            worker.join().unwrap()
+        })
     }
 
     struct FakeKeyStorage {
@@ -1831,6 +2000,89 @@ mod tests {
         assert!(removed.is_none());
 
         cleanup(&dir);
+    }
+
+    #[test]
+    fn profile_store_mutations_wait_for_the_write_lock() {
+        // Issue #201: the read-modify-write cycle must be serialized by an
+        // advisory lock on the sidecar file beside the store, so no other
+        // process or window can save over the changes made under it.
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("profiles.toml");
+        let store = store_at(&store_path, &Zeroizing::new(vec![0xAB; 32]));
+        store.add(Profile::new("seed", ProviderType::S3)).unwrap();
+
+        mutate_while_lock_held(&store_path, || {
+            store
+                .add(Profile::new("added", ProviderType::Local))
+                .map(|_| ())
+        })
+        .unwrap();
+
+        mutate_while_lock_held(&store_path, || {
+            store
+                .update(Profile::new("seed", ProviderType::Local))
+                .map(|_| ())
+        })
+        .unwrap();
+
+        mutate_while_lock_held(&store_path, || {
+            store.remove("seed").map(|_| ())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn concurrent_adds_do_not_lose_updates() {
+        // Issue #201: two writers that both read the store before either
+        // has saved overwrite each other's profile. Enough aligned rounds
+        // make that overlap certain unless the mutations are serialized.
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 16;
+
+        for round in 0..ROUNDS {
+            let dir = tempdir().unwrap();
+            let store_path = dir.path().join("profiles.toml");
+            let key = Zeroizing::new(vec![0xAB; 32]);
+            store_at(&store_path, &key)
+                .add(Profile::new("seed", ProviderType::Local))
+                .unwrap();
+
+            let barrier = Barrier::new(WRITERS);
+            thread::scope(|scope| {
+                for n in 0..WRITERS {
+                    let store = store_at(&store_path, &key);
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        // Release all writers at once so their
+                        // read-modify-write cycles overlap.
+                        barrier.wait();
+                        store
+                            .add(Profile::new(
+                                format!("writer-{n}"),
+                                ProviderType::Local,
+                            ))
+                            .unwrap();
+                    });
+                }
+            });
+
+            let store = store_at(&store_path, &key);
+            let ids: Vec<String> =
+                store.list().unwrap().into_iter().map(|p| p.id).collect();
+            assert_eq!(
+                ids.len(),
+                WRITERS + 1,
+                "round {round} lost a profile: {ids:?}"
+            );
+            for n in 0..WRITERS {
+                let id = format!("writer-{n}");
+                assert!(
+                    ids.contains(&id),
+                    "round {round} lost profile {id}: {ids:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2748,6 +3000,25 @@ mod tests {
             "permissions should remain owner-read/write only after update"
         );
         cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_store_lock_file_is_owner_only() {
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("profiles.toml");
+        let store = store_at(&store_path, &Zeroizing::new(vec![0xAB; 32]));
+        store
+            .add(Profile::new("lock-perm", ProviderType::Local))
+            .unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs_err::metadata(sidecar_lock_path(&store_path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "lock file should be owner-read/write only");
     }
 
     #[cfg(unix)]
