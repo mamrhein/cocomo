@@ -103,6 +103,12 @@ impl Drop for KeyboardEnhancementGuard {
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
 
+    // Resolve and validate the configuration directory before reading any
+    // defaults, sessions, or profiles: an unresolvable or unsafe location
+    // must end the process instead of writing state into the working
+    // directory.
+    cocomo_lib::config_dir()?;
+
     let mut app = AppState::new();
     // Load the global copy defaults (the `[copy]` section of the shared
     // config, common with the GUI) and the global comparison defaults (the

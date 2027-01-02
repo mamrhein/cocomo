@@ -33,8 +33,13 @@ use cocomo_lib::{SessionConfig, workspace::config_dir};
 /// the previous run crashed. Checking and writing happen in one step on
 /// purpose: a launch that wrote the marker first would mistake its own
 /// marker for a crash and offer recovery on every start.
-pub fn mark_running() -> bool {
-    mark_running_in(&config_dir())
+///
+/// # Errors
+///
+/// Returns an error when the configuration directory cannot be resolved to
+/// a safe path.
+pub fn mark_running() -> Result<bool> {
+    Ok(mark_running_in(&config_dir()?))
 }
 
 fn mark_running_in(dir: &Path) -> bool {
@@ -47,12 +52,15 @@ fn mark_running_in(dir: &Path) -> bool {
 
 /// Remove the running marker after a clean shutdown.
 pub fn clear_running_marker() {
-    let _ = fs_err::remove_file(running_marker_path());
+    let Ok(path) = running_marker_path() else {
+        return;
+    };
+    let _ = fs_err::remove_file(path);
 }
 
 /// Path of the marker file that records a live (or crashed) session.
-fn running_marker_path() -> PathBuf {
-    config_dir().join(".running")
+fn running_marker_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join(".running"))
 }
 
 /// Path of the auto-saved session snapshots used for crash recovery.
@@ -60,8 +68,13 @@ fn running_marker_path() -> PathBuf {
 /// Snapshots are plain `.bcs` configs, so the history machinery of the
 /// session store can read them; the directory lives next to the workspace
 /// file rather than inside the user's session directory.
-pub fn autosave_dir() -> PathBuf {
-    config_dir().join("autosave")
+///
+/// # Errors
+///
+/// Returns an error when the configuration directory cannot be resolved to
+/// a safe path.
+pub fn autosave_dir() -> Result<PathBuf> {
+    Ok(config_dir()?.join("autosave"))
 }
 
 /// Write a snapshot of every dirty session config into [`autosave_dir`].
@@ -69,7 +82,7 @@ pub fn autosave_dir() -> PathBuf {
 /// Called periodically and on window close while unsaved work is open, so
 /// a crash loses at most one interval of edits.
 pub fn snapshot_sessions(configs: &[SessionConfig]) -> Result<()> {
-    snapshot_sessions_to(&autosave_dir(), configs)
+    snapshot_sessions_to(&autosave_dir()?, configs)
 }
 
 /// Write a snapshot of `configs` into `dir`, replacing its contents.
@@ -101,8 +114,13 @@ pub fn snapshot_sessions_to(
 }
 
 /// Read back the auto-saved session snapshots, newest file first.
-pub fn load_snapshot_sessions() -> Vec<SessionConfig> {
-    load_snapshot_sessions_from(&autosave_dir())
+///
+/// # Errors
+///
+/// Returns an error when the configuration directory cannot be resolved to
+/// a safe path.
+pub fn load_snapshot_sessions() -> Result<Vec<SessionConfig>> {
+    Ok(load_snapshot_sessions_from(&autosave_dir()?))
 }
 
 /// Read every `.bcs` snapshot in `dir`, newest file first.

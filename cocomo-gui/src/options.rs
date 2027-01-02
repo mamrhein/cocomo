@@ -207,12 +207,21 @@ impl gpui::Global for AppOptions {}
 // Persistence
 // ---------------------------------------------------------------------------
 
-/// Path of the options file.
-pub fn options_path() -> PathBuf {
-    crate::workspace::workspace_path()
-        .parent()
-        .map(|dir| dir.join("options.json"))
-        .unwrap_or_else(|| PathBuf::from("cocomo-options.json"))
+/// Path of the options file, next to the workspace file.
+///
+/// # Errors
+///
+/// Returns an error when the configuration directory cannot be resolved to
+/// a safe path.
+pub fn options_path() -> Result<PathBuf> {
+    let workspace_path = crate::workspace::workspace_path()?;
+    let dir = workspace_path.parent().with_context(|| {
+        format!(
+            "workspace path {} has no parent directory",
+            workspace_path.display()
+        )
+    })?;
+    Ok(dir.join("options.json"))
 }
 
 /// Load the persisted options, falling back to the defaults.
@@ -220,7 +229,10 @@ pub fn options_path() -> PathBuf {
 /// A corrupt file is treated as absent: preferences must never prevent
 /// the application from starting.
 pub fn load_options() -> AppOptions {
-    fs_err::read_to_string(options_path())
+    let Ok(path) = options_path() else {
+        return AppOptions::default();
+    };
+    fs_err::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -228,7 +240,7 @@ pub fn load_options() -> AppOptions {
 
 /// Persist `options`, creating the config directory as needed.
 pub fn save_options(options: &AppOptions) -> Result<()> {
-    let path = options_path();
+    let path = options_path()?;
     if let Some(parent) = path.parent() {
         fs_err::create_dir_all(parent).with_context(|| {
             format!("failed to create config directory: {:?}", parent)

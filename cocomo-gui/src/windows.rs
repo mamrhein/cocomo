@@ -176,7 +176,17 @@ impl WindowRegistry {
 /// Open a new, empty cocomo window and return its manager.
 pub fn open_new_window(cx: &mut App) -> Option<Entity<GuiSessionManager>> {
     let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-    let manager = create_window_manager(cx);
+    let manager = match create_window_manager(cx) {
+        Ok(manager) => manager,
+        Err(err) => {
+            log::push(
+                LogLevel::Error,
+                format!("Couldn't determine the session directory. {err}"),
+                cx,
+            );
+            return None;
+        }
+    };
     let manager_for_build = manager.clone();
     gpui::open_window(
         WindowOptions {
@@ -510,8 +520,16 @@ pub fn restore_workspace(workspace: &Workspace, cx: &mut App) -> usize {
 /// Restore the persisted workspace, if one exists.
 pub fn restore_saved_workspace(cx: &mut App) -> usize {
     match workspace::load_workspace() {
-        Some(snapshot) => restore_workspace(&snapshot, cx),
-        None => 0,
+        Ok(Some(snapshot)) => restore_workspace(&snapshot, cx),
+        Ok(None) => 0,
+        Err(err) => {
+            log::push(
+                LogLevel::Warning,
+                format!("Couldn't load the workspace. {err}"),
+                cx,
+            );
+            0
+        }
     }
 }
 
@@ -520,7 +538,17 @@ pub fn restore_saved_workspace(cx: &mut App) -> usize {
 /// The snapshots are plain session configs, so they open in a single
 /// window; that is enough to get the user's work back in front of them.
 pub fn restore_crash_snapshot(cx: &mut App) -> usize {
-    let configs = workspace::load_snapshot_sessions();
+    let configs = match workspace::load_snapshot_sessions() {
+        Ok(configs) => configs,
+        Err(err) => {
+            log::push(
+                LogLevel::Warning,
+                format!("Couldn't load the crash-recovery snapshots. {err}"),
+                cx,
+            );
+            return 0;
+        }
+    };
     if configs.is_empty() {
         return 0;
     }
@@ -662,6 +690,8 @@ mod tests {
         unsafe {
             std::env::set_var("HOME", dir);
             std::env::set_var("XDG_CONFIG_HOME", dir);
+            std::env::set_var("APPDATA", dir);
+            std::env::set_var("USERPROFILE", dir);
         }
     }
 
@@ -762,7 +792,7 @@ mod tests {
             );
         });
         assert!(
-            !workspace::workspace_path().exists(),
+            !workspace::workspace_path().unwrap().exists(),
             "the skipped pass must not write to disk"
         );
     }
@@ -782,10 +812,10 @@ mod tests {
         // No executor pumping: the bytes are on disk before the call
         // returned.
         assert!(
-            workspace::workspace_path().exists(),
+            workspace::workspace_path().unwrap().exists(),
             "the workspace file must be written synchronously"
         );
-        let snapshots = workspace::load_snapshot_sessions();
+        let snapshots = workspace::load_snapshot_sessions().unwrap();
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].name, "untitled");
     }
@@ -807,7 +837,7 @@ mod tests {
             );
         });
         assert!(
-            !workspace::workspace_path().exists(),
+            !workspace::workspace_path().unwrap().exists(),
             "a no-op pass must not write to disk"
         );
     }

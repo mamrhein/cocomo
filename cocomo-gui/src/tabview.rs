@@ -597,7 +597,7 @@ pub struct WindowRoot {
     _log_subscriptions: Vec<Subscription>,
     /// Observer of the shared saved-session store, so the Sessions
     /// dropdown reflects saves and deletes made from any window.
-    _store_subscription: Subscription,
+    _store_subscription: Option<Subscription>,
     /// Observer of the OS light/dark appearance, so a "Follow system"
     /// preference tracks OS switches (and, on Linux, learns the real
     /// appearance once the portal's first reply lands after window
@@ -639,8 +639,21 @@ impl WindowRoot {
 
         // The saved-session list is shared across windows; observing it
         // keeps this window's toolbar current when another window saves.
-        let store = crate::session_manager::shared_store(cx);
-        let _store_subscription = cx.observe(&store, |_, _, cx| cx.notify());
+        let _store_subscription =
+            match crate::session_manager::shared_store(cx) {
+                Ok(store) => Some(cx.observe(&store, |_, _, cx| cx.notify())),
+                Err(err) => {
+                    crate::log::push(
+                        LogLevel::Error,
+                        format!(
+                            "Couldn't determine the session directory. \
+                             {err}"
+                        ),
+                        cx,
+                    );
+                    None
+                }
+            };
 
         // OS light/dark changes are reported per window; sync the
         // component theme while the preference tracks the system.

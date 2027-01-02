@@ -35,8 +35,8 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
-    Endpoint, LocalEndpoints, ProviderRef, Session, SessionConfig,
-    SessionSettings, SessionType, Url, default_session_dir,
+    ConfigDirResult, Endpoint, LocalEndpoints, ProviderRef, Session,
+    SessionConfig, SessionSettings, SessionType, Url, default_session_dir,
     sanitize_session_file_name,
 };
 use gpui::{
@@ -758,18 +758,25 @@ struct SharedStoreGlobal(Entity<SavedSessionStore>);
 impl Global for SharedStoreGlobal {}
 
 /// Return the application's shared session store, creating it on first use.
-pub fn shared_store(cx: &mut App) -> Entity<SavedSessionStore> {
+///
+/// # Errors
+///
+/// Returns an error when the configuration directory cannot be resolved to
+/// a safe path, which is required to derive the session directory.
+pub fn shared_store(
+    cx: &mut App,
+) -> ConfigDirResult<Entity<SavedSessionStore>> {
     if let Some(global) = cx.try_global::<SharedStoreGlobal>() {
-        return global.0.clone();
+        return Ok(global.0.clone());
     }
-    let session_dir = default_session_dir();
+    let session_dir = default_session_dir()?;
     let store = cx.new(|_| SavedSessionStore::new(session_dir));
     store.update(cx, |s, cx| {
         s.load_recent_sessions(cx);
         s.load_history(cx);
     });
     cx.set_global(SharedStoreGlobal(store.clone()));
-    store
+    Ok(store)
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,9 +2051,16 @@ impl GuiSessionManager {
 }
 
 /// Create a session manager for a new window, backed by the shared store.
-pub fn create_window_manager(cx: &mut App) -> Entity<GuiSessionManager> {
-    let store = shared_store(cx);
-    cx.new(|_| GuiSessionManager::new(store))
+///
+/// # Errors
+///
+/// Returns an error when the configuration directory cannot be resolved to
+/// a safe path.
+pub fn create_window_manager(
+    cx: &mut App,
+) -> ConfigDirResult<Entity<GuiSessionManager>> {
+    let store = shared_store(cx)?;
+    Ok(cx.new(|_| GuiSessionManager::new(store)))
 }
 
 /// Current wall-clock seconds since the Unix epoch, used to keep history

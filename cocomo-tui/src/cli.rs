@@ -25,8 +25,8 @@
 
 use clap::Parser;
 use cocomo_lib::{
-    Endpoint, LocalEndpoints, NodeFileSystem, Prompter, Url, resolve_provider,
-    secrets::TtyPrompter,
+    Endpoint, LocalEndpoints, NodeFileSystem, ProfileError, Prompter, Url,
+    resolve_provider, secrets::TtyPrompter,
 };
 
 use crate::{
@@ -150,11 +150,19 @@ impl Cli {
         }
 
         // A fresh startup session has no overrides yet, so it follows the
-        // on-disk global link-handling defaults.
-        let follow_links = cocomo_lib::compare_defaults().unwrap_or_default();
-        let preserve_links = cocomo_lib::copy_defaults()
-            .unwrap_or_default()
-            .preserve_links;
+        // on-disk global link-handling defaults. An unreadable config
+        // falls back to the built-in defaults, but a configuration
+        // directory that cannot be resolved is fatal.
+        let follow_links = match cocomo_lib::compare_defaults() {
+            Ok(follow_links) => follow_links,
+            Err(ProfileError::ConfigDir(err)) => return Err(err.into()),
+            Err(_) => false,
+        };
+        let preserve_links = match cocomo_lib::copy_defaults() {
+            Ok(options) => options.preserve_links,
+            Err(ProfileError::ConfigDir(err)) => return Err(err.into()),
+            Err(_) => true,
+        };
         match compare(
             &left,
             &right,

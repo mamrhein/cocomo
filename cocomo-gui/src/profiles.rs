@@ -606,8 +606,18 @@ impl Render for ProfilesBody {
 
 /// Open the Profiles dialog (Options menu).
 pub(crate) fn open_profiles_dialog(window: &mut Window, cx: &mut App) {
-    let body =
-        cx.new(|cx| ProfilesBody::new(default_store_path(), window, cx));
+    let store_path = match default_store_path() {
+        Ok(path) => path,
+        Err(err) => {
+            log::push(
+                LogLevel::Error,
+                format!("Couldn't determine the profile store path. {err}"),
+                cx,
+            );
+            return;
+        }
+    };
+    let body = cx.new(|cx| ProfilesBody::new(store_path, window, cx));
     window.open_dialog(cx, move |dialog, window, _| {
         // `Dialog::w` takes `Pixels`, so resolve the rem width against
         // the current rem size; the builder re-runs on every layer

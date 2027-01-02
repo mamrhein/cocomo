@@ -1339,7 +1339,9 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 },
                 move |(name, left, right)| async move {
                     let endpoints = endpoints_label(&left, &right);
-                    let manager = SnapshotManager::new(default_snapshot_dir());
+                    let manager = SnapshotManager::new(
+                        default_snapshot_dir().map_err(FsError::from)?,
+                    );
                     // One snapshot file per side; the file name is the
                     // snapshot UUID, so the session identity is recorded
                     // in the snapshot's labels instead.
@@ -1456,7 +1458,8 @@ pub(crate) fn process_session_action(action: SessionAction) {
             spawn_task(
                 move |app| app.session(id).map(session_to_config),
                 move |config| async move {
-                    let session_dir = default_session_dir();
+                    let session_dir =
+                        default_session_dir().map_err(FsError::from)?;
                     fs_err::tokio::create_dir_all(&session_dir)
                         .await
                         .map_err(|e| TuiError::io(&session_dir, e))?;
@@ -1551,7 +1554,9 @@ pub(crate) fn process_session_action(action: SessionAction) {
             spawn_task(
                 |_| Some(()),
                 |_| async move {
-                    let manager = SnapshotManager::new(default_snapshot_dir());
+                    let manager = SnapshotManager::new(
+                        default_snapshot_dir().map_err(FsError::from)?,
+                    );
                     let mut files = manager.list_snapshot_files().await?;
                     // read_dir order is unspecified; sorting by file name
                     // gives equal-timestamp listings a stable order before
@@ -2863,14 +2868,22 @@ pub(crate) fn dispatch_save_key(key: KeyEvent) -> bool {
 ///
 /// Dispatched by the browser's `Select` on `Enter`.
 pub(crate) fn load_saved_session(name: String) {
-    let path = {
+    {
         let state = APP_STATE.state();
         let mut app = state.write();
         if app.session_browser.is_none() {
             return;
         }
         app.session_browser = None;
-        default_session_dir().join(format!("{name}.toml"))
+    }
+    let path = match default_session_dir() {
+        Ok(dir) => dir.join(format!("{name}.toml")),
+        Err(err) => {
+            report_error(format!(
+                "Cannot determine the session directory: {err}"
+            ));
+            return;
+        }
     };
     process_session_action(SessionAction::LoadSession { path });
 }
@@ -3576,7 +3589,10 @@ fn sanitize_paste(text: &str) -> Option<String> {
 /// sessions in one window); a welcome screen with no tabs writes nothing,
 /// leaving any previously saved workspace in place.
 pub(crate) fn save_workspace() {
-    save_workspace_to(cocomo_lib::workspace::workspace_path());
+    match cocomo_lib::workspace::workspace_path() {
+        Ok(path) => save_workspace_to(path),
+        Err(err) => report_error(format!("Failed to save workspace: {err}")),
+    }
 }
 
 /// Save the open tabs of [`AppState`] as one window at `path`.
@@ -3605,7 +3621,12 @@ fn save_workspace_to(path: PathBuf) {
 /// The last window's active tab is restored; a missing or stale file is
 /// reported and leaves the current tabs untouched.
 pub(crate) fn restore_workspace() {
-    restore_workspace_from(cocomo_lib::workspace::workspace_path());
+    match cocomo_lib::workspace::workspace_path() {
+        Ok(path) => restore_workspace_from(path),
+        Err(err) => {
+            report_error(format!("Failed to restore workspace: {err}"))
+        }
+    }
 }
 
 /// Load the workspace at `path` and replace the tabs with its sessions.

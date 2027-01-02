@@ -55,7 +55,7 @@ impl ProfileManager {
         // though only the path is kept.
         ProfileStore::open_default()?;
         Ok(Self {
-            path: default_store_path(),
+            path: default_store_path()?,
             key: None,
         })
     }

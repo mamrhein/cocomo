@@ -99,6 +99,18 @@ fn main() -> Result<()> {
     // instead of ending the run before any window is opened.
     let pending = Cli::parse().pending_startup();
 
+    // Resolve and validate the configuration directory before gpui setup
+    // or any state writes: an unresolvable or unsafe config directory must
+    // end the process instead of letting secrets land in the working
+    // directory.
+    cocomo_lib::config_dir()?;
+
+    // Record that a run is live and learn whether the last one ended
+    // cleanly. The check happens inside `mark_running`, before the marker
+    // is written, so a fresh launch never mistakes its own marker for a
+    // crash.
+    let crashed = workspace::mark_running()?;
+
     create_application().with_assets(assets::AppAssets).run(
         move |cx: &mut App| {
             gpui::init(cx);
@@ -125,12 +137,6 @@ fn main() -> Result<()> {
             windows::WindowRegistry::init_global(cx);
             // Tracks whether a background auto-save pass is in flight.
             windows::AutoSaveBusy::init_global(cx);
-
-            // Record that a run is live and learn whether the last one ended
-            // cleanly. The check happens inside `mark_running`, before the
-            // marker is written, so a fresh launch never mistakes its own
-            // marker for a crash.
-            let crashed = workspace::mark_running();
 
             // Register global menu action handlers, then build the keymap from
             // the registry so the user's binding overrides apply from the
@@ -187,7 +193,9 @@ fn open_initial_windows(pending: PendingStartup, crashed: bool, cx: &mut App) {
             // The window opens on the Home tab right away: resolving a
             // remote endpoint can take arbitrarily long, and the launch
             // must not hang before it shows anything.
-            let manager = create_window_manager(cx);
+            let Some(manager) = create_window_manager_or_report(cx) else {
+                return;
+            };
             manager.update(cx, |m, cx| m.open_home(cx));
             open_window(manager.clone(), cx, false);
             log::push(LogLevel::Info, "Resolving the startup endpoints…", cx);
@@ -206,10 +214,30 @@ fn open_initial_windows(pending: PendingStartup, crashed: bool, cx: &mut App) {
                 restored = windows::restore_saved_workspace(cx);
             }
             if restored == 0 {
-                let manager = create_window_manager(cx);
+                let Some(manager) = create_window_manager_or_report(cx) else {
+                    return;
+                };
                 manager.update(cx, |m, cx| m.open_home(cx));
                 open_window(manager, cx, crashed);
             }
+        }
+    }
+}
+
+/// Create a window manager, logging the error when the session directory
+/// cannot be resolved.
+fn create_window_manager_or_report(
+    cx: &mut App,
+) -> Option<Entity<GuiSessionManager>> {
+    match create_window_manager(cx) {
+        Ok(manager) => Some(manager),
+        Err(err) => {
+            log::push(
+                LogLevel::Error,
+                format!("Couldn't determine the session directory. {err}"),
+                cx,
+            );
+            None
         }
     }
 }
@@ -456,6 +484,8 @@ mod tests {
         unsafe {
             std::env::set_var("HOME", dir);
             std::env::set_var("XDG_CONFIG_HOME", dir);
+            std::env::set_var("APPDATA", dir);
+            std::env::set_var("USERPROFILE", dir);
         }
     }
 
