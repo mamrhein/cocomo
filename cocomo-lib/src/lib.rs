@@ -33,7 +33,7 @@
 //! - [`ftp`] — [`FtpFs`], the FTP/FTPS provider.
 //! - [`sftp`] — [`SftpFs`], the SFTP (SSH file transfer) provider.
 //! - [`zip`] — [`ZipFs`], the read-only ZIP archive provider.
-//! - [`provider`] — [`Provider`] enum and [`ProviderRegistry`] for unified
+//! - [`provider`] — [`Provider`] enum and [`ProviderKey`] for unified
 //!   access to all backends.
 //! - [`resolver`] — Shared endpoint resolution: turns frontend path/URL
 //!   arguments into live [`Provider`] instances.
@@ -154,9 +154,7 @@ pub use profile::{
     default_master_key, default_store_path, fields_for, has_secret,
     profile_summary, set_compare_defaults, set_copy_defaults,
 };
-pub use provider::{
-    Credentials, Provider, ProviderError, ProviderKey, ProviderRegistry,
-};
+pub use provider::{Credentials, Provider, ProviderError, ProviderKey};
 pub use report::entry_to_json;
 pub use resolver::{
     Endpoint, EndpointIdentity, EndpointPair, LocalEndpoints,

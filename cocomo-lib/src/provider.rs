@@ -7,12 +7,13 @@
 // $Source$
 // $Revision$
 
-//! Provider enum and registry that unify all filesystem backends.
+//! Provider enum that unifies all filesystem backends.
 //!
 //! The [`Provider`] enum wraps every concrete filesystem implementation
 //! ([`LocalFs`], [`FtpFs`], [`SftpFs`] and [`ZipFs`]) behind a single type.
-//! This enables the [`ProviderRegistry`] to store heterogeneous providers
-//! and resolve them from connection profiles.
+//! Each instance carries a [`ProviderKey`] that structurally identifies the
+//! source it was built from, and is resolved from a URL or a connection
+//! profile.
 //!
 //! # Unimplemented schemes
 //!
@@ -31,7 +32,6 @@
 //! requiring type erasure.
 
 use std::{
-    collections::HashMap,
     ffi::OsStr,
     fmt,
     net::{TcpStream, ToSocketAddrs},
@@ -1340,103 +1340,6 @@ impl WritableFileSystem for Provider {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Provider registry
-// ---------------------------------------------------------------------------
-
-/// Stores and manages filesystem provider instances.
-///
-/// Providers are stored as [`Arc<Provider>`] and can be looked up by their
-/// filesystem ID. The registry also supports creating new providers from
-/// connection profiles.
-///
-/// # Thread safety
-///
-/// This type is `Send + Sync` and can be shared across threads.
-pub struct ProviderRegistry {
-    /// Map from filesystem ID to provider instance.
-    providers: parking_lot::RwLock<HashMap<u64, Arc<Provider>>>,
-}
-
-impl ProviderRegistry {
-    /// Create a new empty registry.
-    pub fn new() -> Self {
-        Self {
-            providers: parking_lot::RwLock::new(HashMap::new()),
-        }
-    }
-
-    /// Register a provider instance.
-    ///
-    /// If a provider with the same filesystem ID is already registered, it
-    /// will be replaced.
-    pub fn register(&self, provider: Arc<Provider>) {
-        let id = *provider.id().get();
-        self.providers.write().insert(id, provider);
-    }
-
-    /// Look up a provider by filesystem ID.
-    ///
-    /// Returns `None` if no provider with the given ID is registered.
-    pub fn get(&self, id: &FileSystemId<u64>) -> Option<Arc<Provider>> {
-        self.providers.read().get(id.get()).cloned()
-    }
-
-    /// Look up a provider by filesystem ID, creating one from the given
-    /// profile if it doesn't exist yet.
-    ///
-    /// The created provider is cached in the registry so subsequent lookups
-    /// return the same instance.
-    pub async fn get_or_create(
-        &self,
-        id: &FileSystemId<u64>,
-        profile: &PlainProfile,
-    ) -> std::result::Result<Arc<Provider>, ProviderError> {
-        // Check cache first.
-        if let Some(provider) = self.get(id) {
-            return Ok(provider);
-        }
-
-        // Create from profile.
-        let provider = Arc::new(Provider::from_profile(profile)?);
-        let provider_id = *provider.id().get();
-
-        // Only cache if the ID matches (it should, since providers derive
-        // their ID from their config, not from the profile ID).
-        self.providers.write().insert(provider_id, provider.clone());
-
-        // If the requested ID doesn't match the created provider's ID,
-        // also cache under the requested ID so lookups by profile-derived
-        // ID still work.
-        if provider_id != *id.get() {
-            self.providers.write().insert(*id.get(), provider.clone());
-        }
-
-        Ok(provider)
-    }
-
-    /// Remove a provider from the registry by filesystem ID.
-    pub fn unregister(&self, id: &FileSystemId<u64>) {
-        self.providers.write().remove(id.get());
-    }
-
-    /// List all registered providers.
-    pub fn list(&self) -> Vec<Arc<Provider>> {
-        self.providers.read().values().cloned().collect()
-    }
-
-    /// Check if a provider is registered.
-    pub fn contains(&self, id: &FileSystemId<u64>) -> bool {
-        self.providers.read().contains_key(id.get())
-    }
-}
-
-impl Default for ProviderRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2084,59 +1987,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_register_and_get() {
-        let registry = ProviderRegistry::new();
-        let provider = Arc::new(Provider::Local(LocalFs::new("test")));
-        let id = provider.id();
-        registry.register(provider);
-
-        assert!(registry.contains(&id));
-        let found = registry.get(&id);
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().label(), "test");
-    }
-
-    #[test]
-    fn registry_unregister() {
-        let registry = ProviderRegistry::new();
-        let provider = Arc::new(Provider::Local(LocalFs::new("test")));
-        let id = provider.id();
-        registry.register(provider);
-        registry.unregister(&id);
-
-        assert!(!registry.contains(&id));
-        assert!(registry.get(&id).is_none());
-    }
-
-    #[test]
-    fn registry_list() {
-        let registry = ProviderRegistry::new();
-        // Use different provider types so they have different filesystem IDs.
-        registry.register(Arc::new(Provider::Local(LocalFs::new("a"))));
-        let sftp = Provider::from_profile(&sftp_profile()).unwrap();
-        registry.register(Arc::new(sftp));
-
-        let list = registry.list();
-        assert_eq!(list.len(), 2);
-    }
-
-    #[test]
-    fn registry_replaces_existing() {
-        let registry = ProviderRegistry::new();
-        let provider1 = Arc::new(Provider::Local(LocalFs::new("old")));
-        let id = provider1.id();
-        registry.register(provider1);
-
-        let provider2 = Arc::new(Provider::Local(LocalFs::new("new")));
-        // Force the same ID for testing by using the same underlying fs.
-        // LocalFs always returns the same ID, so this works.
-        registry.register(provider2);
-
-        let found = registry.get(&id).unwrap();
-        assert_eq!(found.label(), "new");
-    }
-
-    #[test]
     fn provider_from_profile_ftp_id_deterministic() {
         let p1 = Provider::from_profile(&secure_ftp_profile()).unwrap();
         let p2 = Provider::from_profile(&secure_ftp_profile()).unwrap();
@@ -2150,51 +2000,6 @@ mod tests {
         assert_eq!(p1.id(), p2.id());
     }
 
-    #[tokio::test]
-    async fn registry_get_or_create_caches_provider() {
-        let registry = ProviderRegistry::new();
-        let profile = sftp_profile();
-
-        // Create a fake filesystem ID that matches the SFTP provider's
-        // deterministic ID.
-        let provider = Provider::from_profile(&profile).unwrap();
-        let id = provider.id();
-
-        let result = registry.get_or_create(&id, &profile).await;
-        assert!(result.is_ok());
-
-        // Second call should return the cached provider.
-        let cached = registry.get(&id);
-        assert!(cached.is_some());
-    }
-
-    #[tokio::test]
-    async fn registry_get_or_create_missing_profile_fails() {
-        let registry = ProviderRegistry::new();
-        // The FTP profile is missing all required fields.
-        let bad_profile = Profile::new("bad-ftp", ProviderType::Ftp);
-        let fake_id = FileSystemId::new(999u64);
-
-        let result = registry.get_or_create(&fake_id, &bad_profile).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn registry_get_or_create_refuses_unimplemented_profile() {
-        // An S3 profile must fail with the same clean error as
-        // `from_profile`, never by handing out a panicking provider.
-        let registry = ProviderRegistry::new();
-        let error = registry
-            .get_or_create(&FileSystemId::new(998u64), &s3_profile())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, ProviderError::Unimplemented { scheme } if scheme
-                == "s3"),
-            "unexpected error for an S3 profile: {error}"
-        );
-    }
-
     #[test]
     fn provider_delegates_label() {
         let provider = Provider::Local(LocalFs::new("my-local"));
@@ -2206,12 +2011,6 @@ mod tests {
         let local = Provider::Local(LocalFs::new("test"));
         let id = local.id();
         assert!(*id.get() > 0);
-    }
-
-    #[test]
-    fn provider_default_registry() {
-        let registry = ProviderRegistry::default();
-        assert!(registry.list().is_empty());
     }
 
     // ── URL-based provider resolution ──
