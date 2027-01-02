@@ -115,7 +115,10 @@ pub mod workspace;
 pub mod zip;
 
 // Re-exports for convenience.
-pub use atomic::{FilePermissions, write_file_atomic};
+pub use atomic::{
+    FilePermissions, create_private_dir, create_private_dir_async,
+    write_file_atomic,
+};
 pub use compare::{
     CompareConfig, DirComparison, DirEntry, DirEntryStatus, EntryInfo,
     StatusColor, SummaryBucket, compare_content_pair_node,
@@ -176,9 +179,10 @@ pub use scan::{
 pub use secrets::{NullPrompter, Prompter, Secrets, TtyPrompter};
 pub use session::{
     ColorOverrides, ProviderRef, Session, SessionConfig, SessionManager,
-    SessionSettings, SessionType, default_session_dir, list_saved_sessions,
-    list_saved_sessions_in, resolve_copy_options, resolve_follow_links,
-    sanitize_session_file_name, session_file_exists, session_file_exists_in,
+    SessionSettings, SessionType, default_session_dir, ensure_session_dir,
+    list_saved_sessions, list_saved_sessions_in, resolve_copy_options,
+    resolve_follow_links, sanitize_session_file_name, session_file_exists,
+    session_file_exists_in,
 };
 pub use sftp::{SftpConfig, SftpDirId, SftpFileId, SftpFs, SftpNodeId};
 pub use snapshot::{

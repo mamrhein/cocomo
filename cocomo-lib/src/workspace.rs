@@ -124,7 +124,7 @@ pub fn save_workspace_to(
         return Ok(());
     }
     if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent).map_err(|e| {
+        atomic::create_private_dir(parent).map_err(|e| {
             error::wrap(e, FsOperation::CreateDir, parent.to_path_buf())
         })?;
     }

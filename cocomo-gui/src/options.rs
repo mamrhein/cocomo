@@ -20,7 +20,7 @@ use std::{collections::HashMap, path::PathBuf};
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
     ColorOverrides, CopyOptions, compare_defaults, copy_defaults,
-    set_compare_defaults, set_copy_defaults,
+    create_private_dir, set_compare_defaults, set_copy_defaults,
 };
 use gpui::{
     AnyElement, App, AppContext as _, ElementId, Entity, FontWeight, Rgba,
@@ -242,7 +242,7 @@ pub fn load_options() -> AppOptions {
 pub fn save_options(options: &AppOptions) -> Result<()> {
     let path = options_path()?;
     if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent).with_context(|| {
+        create_private_dir(parent).with_context(|| {
             format!("failed to create config directory: {:?}", parent)
         })?;
     }

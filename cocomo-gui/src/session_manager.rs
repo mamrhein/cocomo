@@ -36,7 +36,8 @@ use std::{
 use anyhow::{Context as _, Result};
 use cocomo_lib::{
     ConfigDirResult, Endpoint, LocalEndpoints, ProviderRef, Session,
-    SessionConfig, SessionSettings, SessionType, Url, default_session_dir,
+    SessionConfig, SessionSettings, SessionType, Url,
+    create_private_dir_async, default_session_dir, ensure_session_dir,
     sanitize_session_file_name,
 };
 use gpui::{
@@ -214,14 +215,12 @@ impl SavedSessionStore {
             );
             let path = session_dir.join(&file_name);
 
-            tokio::fs::create_dir_all(&session_dir).await.with_context(
-                || {
-                    format!(
-                        "failed to create session directory: {:?}",
-                        session_dir
-                    )
-                },
-            )?;
+            ensure_session_dir(&session_dir).await.with_context(|| {
+                format!(
+                    "failed to create session directory: {:?}",
+                    session_dir
+                )
+            })?;
 
             config.save_to_file(&path).await.with_context(|| {
                 format!("failed to save session to {:?}", path)
@@ -268,14 +267,12 @@ impl SavedSessionStore {
 
         // Spawn the filesystem I/O on the tokio runtime.
         let load_task = crate::runtime::spawn_on_tokio(async move {
-            fs_err::tokio::create_dir_all(&session_dir)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to create session directory: {:?}",
-                        session_dir
-                    )
-                })?;
+            ensure_session_dir(&session_dir).await.with_context(|| {
+                format!(
+                    "failed to create session directory: {:?}",
+                    session_dir
+                )
+            })?;
             reload_saved(&session_dir).await
         });
 
@@ -436,14 +433,14 @@ impl SavedSessionStore {
         };
 
         let join_handle = crate::runtime::spawn_on_tokio(async move {
-            fs_err::tokio::create_dir_all(&history_dir)
-                .await
-                .with_context(|| {
+            create_private_dir_async(&history_dir).await.with_context(
+                || {
                     format!(
                         "failed to create history directory: {:?}",
                         history_dir
                     )
-                })?;
+                },
+            )?;
             task_config.save_to_file(&path).await.with_context(|| {
                 format!("failed to save history snapshot to {:?}", path)
             })?;

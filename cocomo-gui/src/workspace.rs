@@ -24,7 +24,7 @@ use anyhow::{Context as _, Result};
 pub use cocomo_lib::workspace::{
     WindowWorkspace, Workspace, load_workspace, save_workspace, workspace_path,
 };
-use cocomo_lib::{SessionConfig, workspace::config_dir};
+use cocomo_lib::{SessionConfig, create_private_dir, workspace::config_dir};
 
 /// Record that a cocomo run is live and report whether the previous run
 /// left its marker behind.
@@ -45,7 +45,7 @@ pub fn mark_running() -> Result<bool> {
 fn mark_running_in(dir: &Path) -> bool {
     let path = dir.join(".running");
     let crashed = path.exists();
-    let _ = fs_err::create_dir_all(dir);
+    let _ = create_private_dir(dir);
     let _ = fs_err::write(&path, "running");
     crashed
 }
@@ -93,7 +93,7 @@ pub fn snapshot_sessions_to(
     dir: &Path,
     configs: &[SessionConfig],
 ) -> Result<()> {
-    fs_err::create_dir_all(dir).with_context(|| {
+    create_private_dir(dir).with_context(|| {
         format!("failed to create autosave directory: {:?}", dir)
     })?;
     if let Ok(entries) = fs_err::read_dir(dir) {

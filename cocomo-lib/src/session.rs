@@ -408,6 +408,16 @@ pub fn default_session_dir() -> ConfigDirResult<PathBuf> {
     Ok(config_dir()?.join("sessions"))
 }
 
+/// Create the session directory (and its parents) owner-only.
+///
+/// Saved sessions name local paths, so the directory must not be readable
+/// by anyone else, regardless of the process umask.
+pub async fn ensure_session_dir(dir: &Path) -> Result<()> {
+    atomic::create_private_dir_async(dir).await.map_err(|e| {
+        crate::error::wrap(e, FsOperation::CreateDir, dir.to_path_buf())
+    })
+}
+
 /// List the saved session files (`.toml`) in the default session directory.
 pub async fn list_saved_sessions() -> Result<Vec<PathBuf>> {
     let dir = default_session_dir()?;
@@ -1542,5 +1552,23 @@ path = "/y"
             .filter(|e| e.file_name() != std::ffi::OsStr::new("demo.toml"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_session_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+
+        ensure_session_dir(&sessions).await.unwrap();
+
+        assert!(sessions.is_dir());
+        // Saved sessions name local paths, so the directory created for them
+        // must be owner-only, regardless of the process umask.
+        let mode =
+            fs_err::metadata(&sessions).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

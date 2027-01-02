@@ -297,7 +297,7 @@ pub(crate) async fn write_atomic_async(
 /// anyone else, not even momentarily while a file is being created. On
 /// Windows this falls back to the default ACL, which already restricts the
 /// per-user application directories.
-pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -326,6 +326,17 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     {
         fs_err::create_dir_all(dir)
     }
+}
+
+/// Async flavor of [`create_private_dir`].
+///
+/// The filesystem calls block, hence the blocking pool: a save from a
+/// frontend must not park a runtime worker.
+pub async fn create_private_dir_async(dir: &Path) -> io::Result<()> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || create_private_dir(&dir))
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// Build an unguessable temporary file name for the node `base_name`.

@@ -1460,9 +1460,8 @@ pub(crate) fn process_session_action(action: SessionAction) {
                 move |config| async move {
                     let session_dir =
                         default_session_dir().map_err(FsError::from)?;
-                    fs_err::tokio::create_dir_all(&session_dir)
-                        .await
-                        .map_err(|e| TuiError::io(&session_dir, e))?;
+                    cocomo_lib::session::ensure_session_dir(&session_dir)
+                        .await?;
                     // The file name is sanitized like in the GUI, so both
                     // frontends write the same file; the display name in
                     // the config stays raw.
