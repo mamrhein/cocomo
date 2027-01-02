@@ -100,6 +100,10 @@ pub enum ProfileError {
     )]
     InvalidId(String),
 
+    /// The master key supplied to [`ProfileStore::new`] is too short.
+    #[error("master key must be at least 32 bytes, got {len} bytes")]
+    InvalidMasterKey { len: usize },
+
     /// I/O error reading or writing the profile store.
     #[error("profile store I/O error: {0}")]
     Io(#[from] io::Error),
@@ -663,24 +667,26 @@ pub struct ProfileStore {
 impl ProfileStore {
     /// Create a new profile store.
     ///
-    /// `master_key` should be at least 32 bytes of cryptographically random
+    /// `master_key` must be at least 32 bytes of cryptographically random
     /// data. It is used to derive per-profile encryption keys.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `master_key` is shorter than 32 bytes.
+    /// Returns [`ProfileError::InvalidMasterKey`] if `master_key` is shorter
+    /// than 32 bytes.
     pub fn new(
         store_path: PathBuf,
         master_key: Zeroizing<Vec<u8>>,
-    ) -> Self {
-        assert!(
-            master_key.len() >= 32,
-            "master key must be at least 32 bytes"
-        );
-        Self {
+    ) -> ProfileResult<Self> {
+        if master_key.len() < 32 {
+            return Err(ProfileError::InvalidMasterKey {
+                len: master_key.len(),
+            });
+        }
+        Ok(Self {
             store_path,
             master_key,
-        }
+        })
     }
 
     /// Open the profile store at the default location.
@@ -689,7 +695,7 @@ impl ProfileStore {
     /// resolved via [`default_master_key`], so encrypted secrets written by
     /// one run can be decrypted by the next.
     pub fn open_default() -> ProfileResult<Self> {
-        Ok(Self::new(default_store_path()?, default_master_key()?))
+        Self::new(default_store_path()?, default_master_key()?)
     }
 
     /// Load profiles from disk.
@@ -1501,7 +1507,7 @@ mod tests {
             .join(format!("cocomo-profile-test-{}", std::process::id()));
         let path = dir.join("profiles.toml");
         let key = Zeroizing::new(vec![0xAB; 32]);
-        let store = ProfileStore::new(path.clone(), key);
+        let store = ProfileStore::new(path.clone(), key).unwrap();
         (store, dir)
     }
 
@@ -1945,14 +1951,14 @@ mod tests {
 
         // Create profiles in one store instance.
         {
-            let store = ProfileStore::new(path.clone(), key.clone());
+            let store = ProfileStore::new(path.clone(), key.clone()).unwrap();
             let profile = Profile::new("persist-ftp", ProviderType::Ftp);
             store.add(profile).unwrap();
         }
 
         // Load them in a new store instance.
         {
-            let store = ProfileStore::new(path, key);
+            let store = ProfileStore::new(path, key).unwrap();
             let found = store.get("persist-ftp").unwrap();
             assert!(found.is_some());
             assert_eq!(found.unwrap().id, "persist-ftp");
@@ -1987,15 +1993,26 @@ mod tests {
     }
 
     #[test]
-    fn master_key_too_short_panics() {
+    fn profile_store_new_rejects_short_master_key() {
         let dir = std::env::temp_dir().join("cocomo-short-key-test");
         let path = dir.join("profiles.toml");
-        let short_key = Zeroizing::new(vec![0u8; 16]); // Too short.
 
-        let result = std::panic::catch_unwind(|| {
-            ProfileStore::new(path, short_key);
-        });
-        assert!(result.is_err());
+        for len in [16usize, 31] {
+            let key = Zeroizing::new(vec![0u8; len]);
+            let Err(err) = ProfileStore::new(path.clone(), key) else {
+                panic!("expected InvalidMasterKey for a {len}-byte key");
+            };
+            assert!(
+                matches!(
+                    err,
+                    ProfileError::InvalidMasterKey { len: got } if got == len
+                ),
+                "expected InvalidMasterKey for a {len}-byte key, got: {err:?}"
+            );
+        }
+
+        let key = Zeroizing::new(vec![0u8; 32]);
+        assert!(ProfileStore::new(path, key).is_ok());
 
         let _ = fs_err::remove_dir_all(&dir);
     }
@@ -2743,7 +2760,8 @@ mod tests {
         let store = ProfileStore::new(
             store_path.clone(),
             Zeroizing::new(vec![0xAB; 32]),
-        );
+        )
+        .unwrap();
         store
             .add(Profile::new("dir-perm", ProviderType::Local))
             .unwrap();
@@ -2808,7 +2826,8 @@ mod tests {
         let store = ProfileStore::new(
             store_path.clone(),
             Zeroizing::new(vec![0xAB; 32]),
-        );
+        )
+        .unwrap();
         store
             .add(Profile::new("keep-me", ProviderType::Local))
             .unwrap();

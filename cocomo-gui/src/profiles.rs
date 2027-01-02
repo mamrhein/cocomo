@@ -101,10 +101,7 @@ impl ProfilesBody {
     /// resolved per call, so an environment override takes effect
     /// without reopening the dialog.
     fn open_store(&self) -> Result<ProfileStore, ProfileError> {
-        Ok(ProfileStore::new(
-            self.store_path.clone(),
-            default_master_key()?,
-        ))
+        ProfileStore::new(self.store_path.clone(), default_master_key()?)
     }
 
     /// Re-read the profile list from the store.
@@ -644,7 +641,8 @@ mod tests {
         let store = ProfileStore::new(
             store_path.to_path_buf(),
             default_master_key().expect("master key from env"),
-        );
+        )
+        .expect("valid master key");
         store
             .list()
             .expect("store must be readable")
@@ -673,7 +671,8 @@ mod tests {
         let seed = ProfileStore::new(
             store_path.clone(),
             default_master_key().expect("master key from env"),
-        );
+        )
+        .expect("valid master key");
         seed.add(Profile::new("alpha", ProviderType::Ftp))
             .expect("seed the store");
 

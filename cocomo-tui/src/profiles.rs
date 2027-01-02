@@ -142,7 +142,7 @@ impl ProfileManager {
             Some(key) => key.clone(),
             None => default_master_key()?,
         };
-        Ok(ProfileStore::new(self.path.clone(), key))
+        ProfileStore::new(self.path.clone(), key)
     }
 }
 
@@ -176,6 +176,7 @@ mod tests {
             dir.path().join("profiles.toml"),
             Zeroizing::new(vec![0xaau8; 32]),
         )
+        .unwrap()
     }
 
     #[test]
