@@ -22,6 +22,8 @@
 //! - `1` — differences found (comparison commands only)
 //! - `2` — error occurred
 
+#![forbid(unsafe_code)]
+
 mod cli;
 mod dir;
 mod error;

@@ -13,6 +13,8 @@
 //! indicators, and directory tree browsing. Built on gpui for GPU-accelerated
 //! rendering.
 
+#![forbid(unsafe_code)]
+
 mod assets;
 mod chrome;
 mod cli;

@@ -30,6 +30,8 @@
 //! `pub(crate)`: it is wiring (CLI, UI, persistence) or mutates the global
 //! atom and must not be reachable from outside the crate.
 
+#![forbid(unsafe_code)]
+
 pub mod diff_model;
 pub mod keys;
 pub mod menu;

@@ -12,6 +12,8 @@
 //! All logic lives in the `cocomo_tui` library crate (see `src/lib.rs`); this
 //! binary only starts the async runtime and runs [`cocomo_tui::run`].
 
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 
 #[tokio::main]

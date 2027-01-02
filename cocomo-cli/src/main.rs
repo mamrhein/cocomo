@@ -12,6 +12,8 @@
 //! command against the production endpoint resolver, and maps the outcome
 //! to an exit code.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use clap::Parser;
