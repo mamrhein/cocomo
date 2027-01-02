@@ -463,10 +463,13 @@ pub async fn session_file_exists(name: &str) -> Result<bool> {
 
 /// Report whether the named session file (`{name}.toml`) exists in `dir`.
 ///
-/// A missing file — or a directory that does not exist yet — simply means
-/// "not saved"; any other I/O failure is returned with path context.
+/// The name is sanitized with [`sanitize_session_file_name`] before probing,
+/// so path traversal components cannot escape `dir`. A missing file — or a
+/// directory that does not exist yet — simply means "not saved"; any other
+/// I/O failure is returned with path context.
 pub async fn session_file_exists_in(dir: &Path, name: &str) -> Result<bool> {
-    let path = dir.join(format!("{name}.toml"));
+    let stem = sanitize_session_file_name(name);
+    let path = dir.join(format!("{stem}.toml"));
     match fs_err::tokio::try_exists(&path).await {
         Ok(exists) => Ok(exists),
         // `try_exists` reports NotFound when a parent directory is
@@ -1480,6 +1483,37 @@ path = "/y"
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("does-not-exist");
         assert!(!session_file_exists_in(&missing, "demo").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn session_file_exists_in_rejects_path_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        fs_err::tokio::create_dir(&sessions).await.unwrap();
+        // A file outside the session directory must never be probed.
+        fs_err::tokio::write(root.path().join("escape.toml"), "")
+            .await
+            .unwrap();
+        assert!(
+            !session_file_exists_in(&sessions, "../escape").await.unwrap()
+        );
+        // The sanitized stem, with every traversal character replaced, is
+        // found inside the session directory.
+        let stem = sanitize_session_file_name("../escape");
+        assert_eq!(stem, "___escape");
+        fs_err::tokio::write(sessions.join(format!("{stem}.toml")), "")
+            .await
+            .unwrap();
+        assert!(session_file_exists_in(&sessions, "../escape").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn session_file_exists_in_sanitizes_path_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::tokio::write(dir.path().join("a_b.toml"), "")
+            .await
+            .unwrap();
+        assert!(session_file_exists_in(dir.path(), "a/b").await.unwrap());
     }
 
     // -- Atomic write tests --
