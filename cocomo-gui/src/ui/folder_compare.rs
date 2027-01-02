@@ -3119,24 +3119,17 @@ mod tests {
         let local_scope = LocalEndpoints::new();
         use gpui::{px, test::TestWindowExt};
 
+        // The profiles dialog reads and writes its store under the
+        // configured paths; a temporary directory keeps the test off
+        // the user's real config.
+        let dir = tempfile::tempdir().expect("temp config dir");
         cx.update(|cx| {
             gpui::init(cx);
             // The view reads the options global when it renders.
             cx.set_global(crate::options::AppOptions::default());
             cx.set_global(crate::log::LogBuffer::default());
+            crate::paths::AppPaths::init_temp(cx, dir.path());
         });
-
-        // The dialog body reads the default profile store on creation.
-        // A valid env master key keeps the test off the user's real
-        // config: without one, the resolver would generate a key and
-        // persist it. Nextest runs each test in its own process, so
-        // the env write cannot race a sibling test.
-        unsafe {
-            std::env::set_var(
-                cocomo_lib::profile::MASTER_KEY_ENV,
-                "aa".repeat(32),
-            );
-        }
 
         let state = cx.new(|cx| {
             let mut state = AppState::new(

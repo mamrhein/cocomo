@@ -42,8 +42,8 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use cocomo_lib::{
-    Endpoint, LocalEndpoints, Metadata, NodeFileSystem, NullPrompter, Url,
-    resolve_provider,
+    ConfigPaths, Endpoint, LocalEndpoints, Metadata, NodeFileSystem,
+    NullPrompter, Url, resolve_provider_with_paths,
 };
 
 /// How long one startup side may take to resolve and answer its first
@@ -127,21 +127,28 @@ pub(crate) struct StartupSession {
 ///
 /// Local paths are canonicalized so the session shows absolute paths and
 /// symlinks are followed; remote URLs resolve their provider through the
-/// shared resolver chain, authenticated with `profile_id` if given. A
-/// [`NullPrompter`] backs the resolution: the GUI must never block on a
-/// terminal prompt.
+/// shared resolver chain at the configured `paths`, authenticated with
+/// `profile_id` if given. A [`NullPrompter`] backs the resolution: the
+/// GUI must never block on a terminal prompt.
 async fn resolve_startup_side(
     arg: &str,
     profile_id: Option<&str>,
     local: &LocalEndpoints,
+    paths: &ConfigPaths,
 ) -> Result<Endpoint> {
     let url = Url::parse(arg)?;
     if url.scheme == Url::LOCAL_SCHEME {
         let path = fs_err::tokio::canonicalize(&url.path).await?;
         return Ok(local.endpoint(path));
     }
-    let resolved =
-        resolve_provider(&url, local, profile_id, &NullPrompter).await?;
+    let resolved = resolve_provider_with_paths(
+        &url,
+        local,
+        profile_id,
+        &NullPrompter,
+        paths,
+    )
+    .await?;
     Ok(Endpoint::new(resolved.fs, url))
 }
 
@@ -156,9 +163,11 @@ async fn resolve_startup_side_bounded(
     profile_id: Option<&str>,
     timeout: Duration,
     local: &LocalEndpoints,
+    paths: &ConfigPaths,
 ) -> Result<(Endpoint, Metadata)> {
     let resolve = async {
-        let endpoint = resolve_startup_side(arg, profile_id, local).await?;
+        let endpoint =
+            resolve_startup_side(arg, profile_id, local, paths).await?;
         let meta = endpoint.fs().metadata_path(endpoint.path()).await?;
         Ok((endpoint, meta))
     };
@@ -177,11 +186,13 @@ async fn resolve_startup_side_bounded(
 /// Must be called with a tokio runtime entered. Each side gets at most
 /// `timeout` for its resolve-and-stat round trip, so an unreachable
 /// endpoint fails the launch with a named timeout instead of hanging it.
+/// Remote endpoints open the profile store and config from `paths`.
 /// Argument-level problems (an unparsable URL, an endpoint that cannot be
 /// resolved, a mixed directory/file pair) are returned as errors.
 pub(crate) async fn resolve_startup(
     session: PendingStartupSession,
     timeout: Duration,
+    paths: ConfigPaths,
 ) -> Result<StartupSession> {
     let PendingStartupSession {
         left,
@@ -193,7 +204,8 @@ pub(crate) async fn resolve_startup(
     let local = LocalEndpoints::new();
 
     let (left, left_meta) =
-        resolve_startup_side_bounded(&left, profile, timeout, &local).await?;
+        resolve_startup_side_bounded(&left, profile, timeout, &local, &paths)
+            .await?;
 
     // One path: the view opens with only the left side set.
     let Some(right) = right.as_deref() else {
@@ -206,7 +218,8 @@ pub(crate) async fn resolve_startup(
     };
 
     let (right, right_meta) =
-        resolve_startup_side_bounded(right, profile, timeout, &local).await?;
+        resolve_startup_side_bounded(right, profile, timeout, &local, &paths)
+            .await?;
 
     // Validate that both endpoints exist and are of the same type.
     let same_kind = (left_meta.is_dir && right_meta.is_dir)
@@ -248,6 +261,8 @@ impl Cli {
 mod tests {
     use std::time::Duration;
 
+    use cocomo_lib::{Profile, ProfileStore, ProviderType};
+
     use super::*;
 
     /// Resolution budget for the tests: long enough for the local
@@ -256,12 +271,34 @@ mod tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Resolve a parsed CLI into the session its arguments describe,
-    /// bypassing the production timeout.
+    /// bypassing the production timeout, against temporary config paths
+    /// so local-only tests never touch the user's configuration.
     async fn startup_of(cli: &Cli) -> Result<StartupSession> {
         let PendingStartup::Session(session) = cli.pending_startup() else {
             panic!("a CLI without paths must not be resolved");
         };
-        resolve_startup(*session, TEST_TIMEOUT).await
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_dir(dir.path());
+        resolve_startup(*session, TEST_TIMEOUT, paths).await
+    }
+
+    /// Seed a temporary profile store and config with an FTP profile named
+    /// `stalled`, so endpoint resolution draws its credentials from the
+    /// profile instead of the environment.
+    fn seed_stalled_profile(paths: &ConfigPaths, host: &str) {
+        fs_err::write(
+            paths.config_path(),
+            format!("master_key = \"{}\"", "aa".repeat(32)),
+        )
+        .expect("seed the master key config");
+        let key = zeroize::Zeroizing::new(vec![0xaau8; 32]);
+        let store = ProfileStore::new(paths.store_path(), key)
+            .expect("valid master key");
+        let mut profile = Profile::new("stalled", ProviderType::Ftp);
+        profile.set_setting("host".into(), host.into());
+        profile.set_setting("username".into(), "tester".into());
+        profile.secrets.set("password".into(), "secret".into());
+        store.add(profile).expect("seed the profile store");
     }
 
     #[test]
@@ -493,62 +530,57 @@ mod tests {
         // FTP resolution needs credentials to reach the network stage:
         // without them startup fails on authentication before any I/O,
         // so the unbounded metadata await is never exercised.
-        temp_env::async_with_vars(
-            [
-                ("COCOMO_FTP_USER", Some("tester")),
-                ("COCOMO_FTP_PASSWORD", Some("secret")),
-            ],
-            async {
-                // A listener that never accepts: the kernel completes the
-                // TCP handshake from the backlog, but the server never
-                // sends its greeting, so the metadata await stalls.
-                let listener =
-                    std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let port = listener.local_addr().unwrap().port();
-                let cli = Cli::try_parse_from([
-                    "cocomo-gui",
-                    &format!("ftps://127.0.0.1:{port}/pub"),
-                ])
-                .unwrap();
-                let PendingStartup::Session(pending) = cli.pending_startup()
-                else {
-                    panic!("an endpoint argument must start a session");
-                };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_dir(dir.path());
+        seed_stalled_profile(&paths, "127.0.0.1");
 
-                // The budget is the one the launch would pass, made
-                // small so the test does not wait it out.
-                let budget = Duration::from_millis(200);
-                // The guard turns a resolution that ignores its budget
-                // into a visible test failure: the timeout error must
-                // arrive before the guard elapses.
-                let guard = Duration::from_secs(5);
-                let resolved = tokio::time::timeout(
-                    guard,
-                    resolve_startup(*pending, budget),
-                )
-                .await;
-                match resolved {
-                    Ok(Ok(_)) => {
-                        panic!("a stalled endpoint must not resolve");
-                    }
-                    Ok(Err(err)) => {
-                        let message = err.to_string();
-                        assert!(
-                            message.contains("timed out"),
-                            "error should report the timeout: {message}"
-                        );
-                        assert!(
-                            message.contains(&format!("127.0.0.1:{port}")),
-                            "error should name the stalled endpoint: \
-                             {message}"
-                        );
-                    }
-                    Err(_elapsed) => {
-                        panic!("resolution is unbounded: the guard elapsed");
-                    }
-                }
-            },
+        // A listener that never accepts: the kernel completes the TCP
+        // handshake from the backlog, but the server never sends its
+        // greeting, so the metadata await stalls.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cli = Cli::try_parse_from([
+            "cocomo-gui",
+            &format!("ftps://127.0.0.1:{port}/pub"),
+        ])
+        .unwrap();
+        let PendingStartup::Session(mut pending) = cli.pending_startup()
+        else {
+            panic!("an endpoint argument must start a session");
+        };
+        // The credentials come from the seeded profile, not the env.
+        pending.profile = Some("stalled".to_owned());
+
+        // The budget is the one the launch would pass, made small so the
+        // test does not wait it out.
+        let budget = Duration::from_millis(200);
+        // The guard turns a resolution that ignores its budget into a
+        // visible test failure: the timeout error must arrive before the
+        // guard elapses.
+        let guard = Duration::from_secs(5);
+        let resolved = tokio::time::timeout(
+            guard,
+            resolve_startup(*pending, budget, paths),
         )
         .await;
+        match resolved {
+            Ok(Ok(_)) => {
+                panic!("a stalled endpoint must not resolve");
+            }
+            Ok(Err(err)) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("timed out"),
+                    "error should report the timeout: {message}"
+                );
+                assert!(
+                    message.contains(&format!("127.0.0.1:{port}")),
+                    "error should name the stalled endpoint: {message}"
+                );
+            }
+            Err(_elapsed) => {
+                panic!("resolution is unbounded: the guard elapsed");
+            }
+        }
     }
 }

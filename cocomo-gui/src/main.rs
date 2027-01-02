@@ -51,7 +51,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use cocomo_lib::LocalEndpoints;
+use cocomo_lib::{ConfigPaths, LocalEndpoints};
 use gpui::{
     App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, TaskExt as _,
     WeakEntity, WindowBounds, WindowId, WindowOptions,
@@ -300,8 +300,21 @@ fn resolve_startup_in_window(
     cx: &mut App,
 ) {
     let weak = manager.downgrade();
+    // Clone the configured paths out of the app context before spawning:
+    // the background task cannot borrow `cx`.
+    let config_paths = match paths::AppPaths::try_get(cx) {
+        Ok(paths) => ConfigPaths::from_dir(paths.config_dir().to_path_buf()),
+        Err(err) => {
+            report_startup_failure(
+                format!("Couldn't determine the configuration paths. {err}"),
+                weak,
+                cx,
+            );
+            return;
+        }
+    };
     let resolution = crate::runtime::spawn_on_tokio(async move {
-        cli::resolve_startup(session, timeout).await
+        cli::resolve_startup(session, timeout, config_paths).await
     });
     cx.spawn(|cx: &mut AsyncApp| {
         let async_app = cx.clone();
@@ -424,7 +437,7 @@ fn offer_crash_recovery(cx: &mut App) {
 mod tests {
     use std::path::PathBuf;
 
-    use cocomo_lib::SessionType;
+    use cocomo_lib::{Profile, ProfileStore, ProviderType, SessionType};
     use gpui::{Context, IntoElement, Render, TestAppContext, Window, div};
 
     use super::*;
@@ -478,17 +491,24 @@ mod tests {
         rt
     }
 
-    /// Give the FTPS test credentials, so a stalled FTP endpoint reaches
-    /// the network stage instead of failing on authentication first. The
-    /// variables are never restored: nextest runs every test in its own
-    /// process.
-    fn set_ftp_test_credentials() {
-        // SAFETY: nextest runs every test in its own process, and no
-        // other thread reads the environment at this point.
-        unsafe {
-            std::env::set_var("COCOMO_FTP_USER", "tester");
-            std::env::set_var("COCOMO_FTP_PASSWORD", "secret");
-        }
+    /// Seed a temporary profile store and config with an FTP profile named
+    /// `stalled`, so startup resolution draws its credentials from the
+    /// profile instead of the environment.
+    fn seed_stalled_profile(dir: &std::path::Path) {
+        let paths = ConfigPaths::from_dir(dir);
+        fs_err::write(
+            paths.config_path(),
+            format!("master_key = \"{}\"", "aa".repeat(32)),
+        )
+        .expect("seed the master key config");
+        let key = zeroize::Zeroizing::new(vec![0xaau8; 32]);
+        let store = ProfileStore::new(paths.store_path(), key)
+            .expect("valid master key");
+        let mut profile = Profile::new("stalled", ProviderType::Ftp);
+        profile.set_setting("host".into(), "127.0.0.1".into());
+        profile.set_setting("username".into(), "tester".into());
+        profile.secrets.set("password".into(), "secret".into());
+        store.add(profile).expect("seed the profile store");
     }
 
     /// Initialize the globals the startup path reads or writes, with `dir`
@@ -581,7 +601,7 @@ mod tests {
     ) {
         let _rt = init_tokio_handle();
         let dir = tempfile::tempdir().unwrap();
-        set_ftp_test_credentials();
+        seed_stalled_profile(dir.path());
         init_startup_globals(cx, dir.path());
 
         // A listener that never accepts: the kernel completes the TCP
@@ -596,7 +616,7 @@ mod tests {
                 PendingStartupSession {
                     left: format!("ftps://127.0.0.1:{port}/pub"),
                     right: None,
-                    profile: None,
+                    profile: Some("stalled".to_owned()),
                     content: false,
                 },
                 // The budget is the one the launch would pass, made small

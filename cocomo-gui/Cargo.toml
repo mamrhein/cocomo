@@ -50,10 +50,10 @@ rust-embed = { version = "8.13", features = ["include-exclude"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 gpui = { package = "gpui-kit", version = "1", features = ["test-support"] }
-temp-env = { version = "0.3", features = ["async_closure"] }
 tempfile.workspace = true
 
 [target."cfg(windows)".build-dependencies]

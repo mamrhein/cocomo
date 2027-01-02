@@ -22,8 +22,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use cocomo_lib::{
     FieldKind, KINDS, Profile, ProfileError, ProfileStore, ProviderType,
-    default_master_key, default_store_path, fields_for, has_secret,
-    profile_summary,
+    fields_for, has_secret, master_key, profile_summary,
 };
 use gpui::{
     App, ClickEvent, Context, ElementId, Entity, IntoElement, Render,
@@ -42,8 +41,12 @@ use gpui::{
     prelude::*,
     rems,
 };
+use zeroize::Zeroizing;
 
-use crate::log::{self, LogLevel};
+use crate::{
+    log::{self, LogLevel},
+    paths::AppPaths,
+};
 
 /// The dialog body: the profile list plus the editor for the selected
 /// profile.
@@ -51,6 +54,12 @@ struct ProfilesBody {
     /// The profile store file this body reads and writes. Injectable so
     /// tests can point the body at a temporary store.
     store_path: PathBuf,
+    /// The shared config file the master key is resolved from.
+    config_path: PathBuf,
+    /// Test seam: an explicit master key instead of the config-path
+    /// resolution, so unit tests never touch `COCOMO_MASTER_KEY` or the
+    /// user's real config.
+    key: Option<Zeroizing<Vec<u8>>>,
     /// The store snapshot shown in the list (never carries decrypted
     /// secrets).
     profiles: Vec<Profile>,
@@ -73,11 +82,44 @@ struct ProfilesBody {
 impl ProfilesBody {
     fn new(
         store_path: PathBuf,
+        config_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_key(store_path, config_path, None, window, cx)
+    }
+
+    /// Test seam: build a body backed by an explicit config path and a
+    /// fixed master key, mirroring `ProfileManager::new_with_key` in the
+    /// TUI, so tests never touch `COCOMO_MASTER_KEY`.
+    #[cfg(test)]
+    fn new_with_key(
+        store_path: PathBuf,
+        config_path: PathBuf,
+        key: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_key(
+            store_path,
+            config_path,
+            Some(Zeroizing::new(key)),
+            window,
+            cx,
+        )
+    }
+
+    fn with_key(
+        store_path: PathBuf,
+        config_path: PathBuf,
+        key: Option<Zeroizing<Vec<u8>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
             store_path,
+            config_path,
+            key,
             profiles: Vec::new(),
             selected: None,
             creating: false,
@@ -98,10 +140,14 @@ impl ProfilesBody {
     }
 
     /// Open the store at this body's configured path. The master key is
-    /// resolved per call, so an environment override takes effect
-    /// without reopening the dialog.
+    /// resolved per call from the configured config path, so a config
+    /// change takes effect without reopening the dialog.
     fn open_store(&self) -> Result<ProfileStore, ProfileError> {
-        ProfileStore::new(self.store_path.clone(), default_master_key()?)
+        let key = match &self.key {
+            Some(key) => key.clone(),
+            None => master_key(&self.config_path)?,
+        };
+        ProfileStore::new(self.store_path.clone(), key)
     }
 
     /// Re-read the profile list from the store.
@@ -603,8 +649,8 @@ impl Render for ProfilesBody {
 
 /// Open the Profiles dialog (Options menu).
 pub(crate) fn open_profiles_dialog(window: &mut Window, cx: &mut App) {
-    let store_path = match default_store_path() {
-        Ok(path) => path,
+    let (store_path, config_path) = match AppPaths::try_get(cx) {
+        Ok(paths) => (paths.store_path(), paths.config_path()),
         Err(err) => {
             log::push(
                 LogLevel::Error,
@@ -614,7 +660,8 @@ pub(crate) fn open_profiles_dialog(window: &mut Window, cx: &mut App) {
             return;
         }
     };
-    let body = cx.new(|cx| ProfilesBody::new(store_path, window, cx));
+    let body =
+        cx.new(|cx| ProfilesBody::new(store_path, config_path, window, cx));
     window.open_dialog(cx, move |dialog, window, _| {
         // `Dialog::w` takes `Pixels`, so resolve the rem width against
         // the current rem size; the builder re-runs on every layer
@@ -636,13 +683,15 @@ mod tests {
 
     use super::*;
 
+    /// The fixed master key the test store is seeded and opened with.
+    fn test_key() -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(vec![0xaau8; 32])
+    }
+
     /// The profile ids currently on disk at `store_path`.
     fn store_ids(store_path: &std::path::Path) -> Vec<String> {
-        let store = ProfileStore::new(
-            store_path.to_path_buf(),
-            default_master_key().expect("master key from env"),
-        )
-        .expect("valid master key");
+        let store = ProfileStore::new(store_path.to_path_buf(), test_key())
+            .expect("valid master key");
         store
             .list()
             .expect("store must be readable")
@@ -658,21 +707,11 @@ mod tests {
     fn deleting_a_profile_requires_confirmation(cx: &mut TestAppContext) {
         use gpui::test::TestWindowExt as _;
 
-        // Deterministic master key: `default_master_key` reads the
-        // `COCOMO_MASTER_KEY` env var.
-        //
-        // SAFETY: nextest runs each test in its own process, and no
-        // other thread has read the environment at this point.
-        unsafe {
-            std::env::set_var("COCOMO_MASTER_KEY", "aa".repeat(32));
-        }
         let dir = tempfile::tempdir().expect("temp store dir");
         let store_path = dir.path().join("profiles.toml");
-        let seed = ProfileStore::new(
-            store_path.clone(),
-            default_master_key().expect("master key from env"),
-        )
-        .expect("valid master key");
+        let config_path = dir.path().join("config.toml");
+        let seed = ProfileStore::new(store_path.clone(), test_key())
+            .expect("valid master key");
         seed.add(Profile::new("alpha", ProviderType::Ftp))
             .expect("seed the store");
 
@@ -686,7 +725,15 @@ mod tests {
             cx,
             gpui::WindowOptions::default(),
             |window, cx| {
-                cx.new(|cx| ProfilesBody::new(store_path.clone(), window, cx))
+                cx.new(|cx| {
+                    ProfilesBody::new_with_key(
+                        store_path.clone(),
+                        config_path.clone(),
+                        vec![0xaau8; 32],
+                        window,
+                        cx,
+                    )
+                })
             },
         );
 
