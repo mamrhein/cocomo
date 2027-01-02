@@ -63,6 +63,61 @@ mod tests {
     }
 
     #[test]
+    fn config_dir_fallback_uses_home_when_platform_dir_is_absent() {
+        let home = tempfile::tempdir().unwrap();
+        let home_str = home.path().display().to_string();
+        let cwd = std::env::current_dir().unwrap();
+        let env: [(&str, Option<&str>); 3] = [
+            ("HOME", Some(home_str.as_str())),
+            ("XDG_CONFIG_HOME", None),
+            ("APPDATA", None),
+        ];
+        temp_env::with_vars(env, || {
+            let dir = config_dir_from(None);
+            assert!(dir.is_absolute(), "fallback {dir:?} is not absolute");
+            assert_eq!(dir, home.path().join(".cocomo"));
+            assert!(
+                !dir.starts_with(&cwd),
+                "fallback {dir:?} resides under the current working \
+                 directory {cwd:?}",
+            );
+            assert_ne!(
+                dir,
+                PathBuf::from(".cocomo"),
+                "fallback must not be the CWD-relative `.cocomo`",
+            );
+        });
+    }
+
+    #[test]
+    fn config_dir_fallback_without_platform_dir_or_home_is_not_relative() {
+        // Without a platform config directory or a home directory there is
+        // no safe base for the application's state. The infallible resolver
+        // cannot report that yet, so this test asserts the fallback never
+        // degrades to the CWD-relative `.cocomo`; Phase 2 migrates it to
+        // assert an error from the fallible resolver.
+        let env: [(&str, Option<&str>); 4] = [
+            ("HOME", None),
+            ("XDG_CONFIG_HOME", None),
+            ("APPDATA", None),
+            ("USERPROFILE", None),
+        ];
+        temp_env::with_vars(env, || {
+            let dir = config_dir_from(None);
+            assert_ne!(
+                dir,
+                PathBuf::from(".cocomo"),
+                "resolution fell back to the CWD-relative `.cocomo`",
+            );
+            assert!(
+                dir.is_absolute(),
+                "resolution without platform dir or home is not absolute: \
+                 {dir:?}",
+            );
+        });
+    }
+
+    #[test]
     fn config_dir_is_absolute_when_the_platform_reports_one() {
         // On any normal developer machine `dirs::config_dir()` reports a
         // directory, so the default must be absolute.

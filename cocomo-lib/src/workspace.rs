@@ -145,9 +145,12 @@ mod tests {
     use crate::{ProviderRef, SessionSettings, SessionType};
 
     /// Every default path the library derives for its own state must share
-    /// one base directory and never contain a literal `~` component, which
-    /// `PathBuf::join` would not expand but treat as a directory named `~`.
+    /// one base directory, be absolute, never contain a literal `~`
+    /// component (which `PathBuf::join` would not expand but treat as a
+    /// directory named `~`), and never resolve to the relative `.cocomo` or
+    /// a path under the current working directory.
     fn assert_default_paths_share_one_base() {
+        let cwd = std::env::current_dir().unwrap();
         let paths = [
             crate::profile::default_store_path(),
             workspace_path(),
@@ -160,6 +163,18 @@ mod tests {
                 "{} (base {}) does not derive from the shared config dir",
                 path.display(),
                 base.display(),
+            );
+            assert!(path.is_absolute(), "{} is not absolute", path.display());
+            assert_ne!(
+                path.as_path(),
+                Path::new(".cocomo"),
+                "fallback must not be the CWD-relative `.cocomo`",
+            );
+            assert!(
+                !path.starts_with(&cwd),
+                "{} resides under the current working directory {}",
+                path.display(),
+                cwd.display(),
             );
             assert!(
                 !path.components().any(|c| c.as_os_str() == "~"),
@@ -181,6 +196,19 @@ mod tests {
             ],
             assert_default_paths_share_one_base,
         );
+    }
+
+    #[test]
+    fn default_paths_stay_absolute_without_a_platform_config_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let home_str = home.path().display().to_string();
+        let env: [(&str, Option<&str>); 4] = [
+            ("HOME", Some(home_str.as_str())),
+            ("XDG_CONFIG_HOME", None),
+            ("APPDATA", None),
+            ("USERPROFILE", None),
+        ];
+        temp_env::with_vars(env, assert_default_paths_share_one_base);
     }
 
     fn config_named(name: &str) -> SessionConfig {
