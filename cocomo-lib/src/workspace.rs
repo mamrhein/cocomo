@@ -21,9 +21,9 @@ use serde::{Deserialize, Serialize};
 
 // Re-exported so callers that already reach for `workspace::config_dir`
 // keep working; the canonical home of the helper is `crate::config`.
-pub use crate::config::config_dir;
+pub use crate::config::{ConfigDirError, config_dir};
 use crate::{
-    Result, SessionConfig,
+    SessionConfig,
     atomic::{self, FilePermissions},
     error::{self, FsError, FsOperation},
 };
@@ -84,16 +84,18 @@ impl WindowWorkspace {
 }
 
 /// Path of the workspace file, `workspace.json` inside [`config_dir`].
-pub fn workspace_path() -> PathBuf {
-    config_dir().join("workspace.json")
+pub fn workspace_path() -> Result<PathBuf, ConfigDirError> {
+    Ok(config_dir()?.join("workspace.json"))
 }
 
 /// Load the persisted workspace, if any.
 ///
 /// A missing, unreadable, unparseable, or version-mismatched file yields
-/// `None`: a broken workspace must never prevent the app from starting.
-pub fn load_workspace() -> Option<Workspace> {
-    load_workspace_from(&workspace_path())
+/// `Ok(None)`: a broken workspace must never prevent the app from starting.
+/// Resolving the configuration directory can still fail, which callers
+/// must handle instead of falling back to a working-directory path.
+pub fn load_workspace() -> crate::Result<Option<Workspace>> {
+    Ok(load_workspace_from(&workspace_path()?))
 }
 
 /// Load the workspace persisted at `path`, applying the same tolerance as
@@ -108,13 +110,16 @@ pub fn load_workspace_from(path: &Path) -> Option<Workspace> {
 ///
 /// An empty workspace is never written: the last non-empty state stays on
 /// disk, so closing every tab does not erase a restorable workspace.
-pub fn save_workspace(workspace: &Workspace) -> Result<()> {
-    save_workspace_to(workspace, &workspace_path())
+pub fn save_workspace(workspace: &Workspace) -> crate::Result<()> {
+    save_workspace_to(workspace, &workspace_path()?)
 }
 
 /// Persist `workspace` at `path`, applying the same rules as
 /// [`save_workspace`].
-pub fn save_workspace_to(workspace: &Workspace, path: &Path) -> Result<()> {
+pub fn save_workspace_to(
+    workspace: &Workspace,
+    path: &Path,
+) -> crate::Result<()> {
     if workspace.is_empty() {
         return Ok(());
     }
@@ -152,11 +157,11 @@ mod tests {
     fn assert_default_paths_share_one_base() {
         let cwd = std::env::current_dir().unwrap();
         let paths = [
-            crate::profile::default_store_path(),
-            workspace_path(),
-            crate::session::default_session_dir(),
+            crate::profile::default_store_path().unwrap(),
+            workspace_path().unwrap(),
+            crate::session::default_session_dir().unwrap(),
         ];
-        let base = config_dir();
+        let base = config_dir().unwrap();
         for path in &paths {
             assert!(
                 path.starts_with(&base),

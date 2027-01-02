@@ -39,7 +39,7 @@ use uuid::Uuid;
 use crate::{
     Result,
     atomic::{self, FilePermissions},
-    config::config_dir,
+    config::{ConfigDirResult, config_dir},
     error::FsOperation,
     fs::{CopyOptions, NodeFileSystem},
     identity::NodeId,
@@ -404,13 +404,14 @@ impl SessionConfig {
 
 /// Return the default directory for saved session files, `sessions` inside
 /// [`config_dir`].
-pub fn default_session_dir() -> PathBuf {
-    config_dir().join("sessions")
+pub fn default_session_dir() -> ConfigDirResult<PathBuf> {
+    Ok(config_dir()?.join("sessions"))
 }
 
 /// List the saved session files (`.toml`) in the default session directory.
 pub async fn list_saved_sessions() -> Result<Vec<PathBuf>> {
-    list_saved_sessions_in(&default_session_dir()).await
+    let dir = default_session_dir()?;
+    list_saved_sessions_in(&dir).await
 }
 
 /// List the saved session files (`.toml`) in `dir`, sorted by path.
@@ -446,7 +447,8 @@ pub async fn list_saved_sessions_in(dir: &Path) -> Result<Vec<PathBuf>> {
 /// Report whether the named session file (`.toml`) exists in the default
 /// session directory.
 pub async fn session_file_exists(name: &str) -> Result<bool> {
-    session_file_exists_in(&default_session_dir(), name).await
+    let dir = default_session_dir()?;
+    session_file_exists_in(&dir, name).await
 }
 
 /// Report whether the named session file (`{name}.toml`) exists in `dir`.
@@ -1389,8 +1391,23 @@ path = "/y"
 
     #[test]
     fn default_session_dir_ends_in_cocomo_sessions() {
-        let dir = default_session_dir();
-        assert!(dir.ends_with("cocomo/sessions"), "unexpected: {dir:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().display().to_string();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(base.as_str())),
+                ("XDG_CONFIG_HOME", Some(base.as_str())),
+                ("APPDATA", Some(base.as_str())),
+            ],
+            || {
+                let dir = default_session_dir().unwrap();
+                assert!(dir.is_absolute(), "not absolute: {dir:?}");
+                assert!(
+                    dir.ends_with("cocomo/sessions"),
+                    "unexpected: {dir:?}"
+                );
+            },
+        );
     }
 
     #[test]

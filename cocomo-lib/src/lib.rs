@@ -121,7 +121,10 @@ pub use compare::{
     StatusColor, SummaryBucket, compare_content_pair_node,
     compare_directories_node, compare_directories_pair_node,
 };
-pub use config::config_dir;
+pub use config::{
+    ConfigDirError, ConfigDirResult, FallbackKind, PlatformDirUnavailable,
+    ResolvedConfigDir, config_dir, resolve_config_dir,
+};
 pub use error::{FsError, FsOperation, Result};
 pub use file::FsFile;
 pub use format::{

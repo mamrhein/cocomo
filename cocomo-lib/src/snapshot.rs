@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::{
     FsError, FsOperation, Result,
     atomic::{self, FilePermissions},
+    config::ConfigDirResult,
     config_dir,
     error::wrap,
     fs::NodeFileSystem,
@@ -450,8 +451,8 @@ fn collect_scan_entry(
 
 /// Return the default directory for saved snapshot files, `snapshots`
 /// inside [`config_dir`].
-pub fn default_snapshot_dir() -> PathBuf {
-    config_dir().join("snapshots")
+pub fn default_snapshot_dir() -> ConfigDirResult<PathBuf> {
+    Ok(config_dir()?.join("snapshots"))
 }
 
 // ---------------------------------------------------------------------------
@@ -901,7 +902,7 @@ mod tests {
 
     #[test]
     fn default_snapshot_dir_ends_in_cocomo_snapshots() {
-        let dir = default_snapshot_dir();
+        let dir = default_snapshot_dir().unwrap();
         assert!(dir.ends_with("cocomo/snapshots"), "unexpected: {dir:?}");
     }
 

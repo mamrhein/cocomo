@@ -12,6 +12,8 @@
 
 use std::{fmt, io, path::PathBuf, result};
 
+use crate::config::ConfigDirError;
+
 /// The filesystem operation that was attempted when an error occurred.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FsOperation {
@@ -96,6 +98,10 @@ pub enum FsError {
         /// Original OS / provider message, empty when none was available.
         message: String,
     },
+
+    /// The application's configuration directory could not be resolved to
+    /// a safe absolute path.
+    ConfigDir(ConfigDirError),
 
     /// The requested path or node does not exist.
     NotFound {
@@ -245,6 +251,7 @@ impl fmt::Display for FsError {
                 )?;
                 fmt_optional_message(f, message)
             }
+            Self::ConfigDir(err) => write!(f, "{err}"),
             Self::NotFound { path, message } => {
                 write!(f, "not found: {}", path.display())?;
                 fmt_optional_message(f, message)
@@ -296,6 +303,12 @@ impl fmt::Display for FsError {
 }
 
 impl std::error::Error for FsError {}
+
+impl From<ConfigDirError> for FsError {
+    fn from(err: ConfigDirError) -> Self {
+        Self::ConfigDir(err)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Helpers to convert io errors into FsError with operation context

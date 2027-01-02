@@ -68,7 +68,7 @@ use zeroize::Zeroizing;
 use crate::{
     CompareConfig,
     atomic::{self, FilePermissions, create_private_dir},
-    config::config_dir,
+    config::{ConfigDirError, config_dir},
     fs::CopyOptions,
     provider::{Provider, ProviderError},
     secrets::{
@@ -103,6 +103,10 @@ pub enum ProfileError {
     /// I/O error reading or writing the profile store.
     #[error("profile store I/O error: {0}")]
     Io(#[from] io::Error),
+
+    /// The configuration directory could not be resolved to a safe path.
+    #[error(transparent)]
+    ConfigDir(#[from] ConfigDirError),
 
     /// Failed to decrypt secrets (wrong master key or corrupted data).
     #[error("decryption failed for profile \"{profile_id}\": {reason}")]
@@ -685,7 +689,7 @@ impl ProfileStore {
     /// resolved via [`default_master_key`], so encrypted secrets written by
     /// one run can be decrypted by the next.
     pub fn open_default() -> ProfileResult<Self> {
-        Ok(Self::new(default_store_path(), default_master_key()?))
+        Ok(Self::new(default_store_path()?, default_master_key()?))
     }
 
     /// Load profiles from disk.
@@ -979,14 +983,14 @@ fn write_private_file(path: &Path, content: &str) -> io::Result<()> {
 
 /// Return the default profile store path, `profiles.toml` inside
 /// [`config_dir`].
-pub fn default_store_path() -> PathBuf {
-    config_dir().join("profiles.toml")
+pub fn default_store_path() -> Result<PathBuf, ConfigDirError> {
+    Ok(config_dir()?.join("profiles.toml"))
 }
 
 /// Return the default config file path (`cocomo/config.toml` next to
 /// `profiles.toml`).
-pub fn default_config_path() -> PathBuf {
-    default_store_path().with_file_name("config.toml")
+pub fn default_config_path() -> Result<PathBuf, ConfigDirError> {
+    Ok(default_store_path()?.with_file_name("config.toml"))
 }
 
 /// Serialized form of `config.toml`.
@@ -1104,7 +1108,7 @@ impl CompareFile {
 /// (with owner-only permissions) so encrypted secrets stay decryptable on
 /// the next run.
 pub fn default_master_key() -> ProfileResult<Zeroizing<Vec<u8>>> {
-    read_master_key(&default_config_path())
+    read_master_key(&default_config_path()?)
 }
 
 /// Read the master key from one specific config file using the system
@@ -1237,7 +1241,7 @@ fn remove_master_key(config_path: &Path) -> ProfileResult<()> {
 /// [`CopyOptions::default`]; a partially written section resolves its
 /// absent entries to the built-in defaults.
 pub fn copy_defaults() -> ProfileResult<CopyOptions> {
-    read_copy_defaults(&default_config_path())
+    read_copy_defaults(&default_config_path()?)
 }
 
 /// Path-taking variant of [`copy_defaults`] for tests.
@@ -1254,7 +1258,7 @@ fn read_copy_defaults(config_path: &Path) -> ProfileResult<CopyOptions> {
 /// Writes an explicit `[copy]` section with all four options, preserving
 /// the other entries of the file (notably the master key).
 pub fn set_copy_defaults(options: &CopyOptions) -> ProfileResult<()> {
-    write_copy_defaults(&default_config_path(), options)
+    write_copy_defaults(&default_config_path()?, options)
 }
 
 /// Path-taking variant of [`set_copy_defaults`] for tests.
@@ -1274,7 +1278,7 @@ fn write_copy_defaults(
 /// yields [`CompareConfig::default`]'s `follow_links`; a partially
 /// written section resolves its absent entries to the built-in defaults.
 pub fn compare_defaults() -> ProfileResult<bool> {
-    read_compare_defaults(&default_config_path())
+    read_compare_defaults(&default_config_path()?)
 }
 
 /// Path-taking variant of [`compare_defaults`] for tests.
@@ -1292,7 +1296,7 @@ fn read_compare_defaults(config_path: &Path) -> ProfileResult<bool> {
 /// Writes an explicit `[compare]` section, preserving the other entries
 /// of the file (notably the master key and the `[copy]` section).
 pub fn set_compare_defaults(follow_links: bool) -> ProfileResult<()> {
-    write_compare_defaults(&default_config_path(), follow_links)
+    write_compare_defaults(&default_config_path()?, follow_links)
 }
 
 /// Path-taking variant of [`set_compare_defaults`] for tests.
@@ -2166,25 +2170,56 @@ mod tests {
 
     #[test]
     fn default_store_path_is_valid() {
-        let path = default_store_path();
+        let dir = tempdir().unwrap();
+        let base = dir.path().display().to_string();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(base.as_str())),
+                ("XDG_CONFIG_HOME", Some(base.as_str())),
+                ("APPDATA", Some(base.as_str())),
+            ],
+            || {
+                let path = default_store_path().unwrap();
+                assert!(
+                    path.starts_with(dir.path().join("cocomo")),
+                    "unexpected path: {}",
+                    path.display()
+                );
 
-        // The path should contain "cocomo" and end with "profiles.toml".
-        assert!(
-            path.to_string_lossy().contains("cocomo"),
-            "path should contain 'cocomo', got: {}",
-            path.display()
-        );
-        assert_eq!(
-            path.file_name().unwrap().to_str().unwrap(),
-            "profiles.toml"
+                // The path should contain "cocomo" and end with
+                // "profiles.toml".
+                assert!(
+                    path.to_string_lossy().contains("cocomo"),
+                    "path should contain 'cocomo', got: {}",
+                    path.display()
+                );
+                assert_eq!(
+                    path.file_name().unwrap().to_str().unwrap(),
+                    "profiles.toml"
+                );
+            },
         );
     }
 
     #[test]
     fn default_config_path_next_to_store_path() {
-        let config = default_config_path();
-        assert_eq!(config.file_name().unwrap(), "config.toml");
-        assert_eq!(config.parent(), default_store_path().parent());
+        let dir = tempdir().unwrap();
+        let base = dir.path().display().to_string();
+        temp_env::with_vars(
+            [
+                ("HOME", Some(base.as_str())),
+                ("XDG_CONFIG_HOME", Some(base.as_str())),
+                ("APPDATA", Some(base.as_str())),
+            ],
+            || {
+                let config = default_config_path().unwrap();
+                assert_eq!(config.file_name().unwrap(), "config.toml");
+                assert_eq!(
+                    config.parent(),
+                    default_store_path().unwrap().parent()
+                );
+            },
+        );
     }
 
     #[test]
@@ -2214,7 +2249,7 @@ mod tests {
             ],
             || {
                 let keychain = FakeKeyStorage::failing();
-                let path = default_config_path();
+                let path = default_config_path().unwrap();
                 let first =
                     read_master_key_with(&path, &keychain).unwrap();
                 assert_eq!(first.len(), 32);
