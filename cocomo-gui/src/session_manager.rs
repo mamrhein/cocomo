@@ -3048,4 +3048,70 @@ mod tests {
             "the display name must stay raw: {content}"
         );
     }
+
+    /// The directory holding saved sessions must be created owner-only.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn save_config_creates_a_private_sessions_dir(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _rt = init_tokio_handle();
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions");
+        let store = cx.new(|_| SavedSessionStore::new(session_dir.clone()));
+
+        let task = store
+            .update(cx, |s, cx| s.save_config(&config_named("alpha"), cx));
+        cx.spawn(|_| async move {
+            task.await.expect("the save must succeed");
+        })
+        .detach();
+
+        drive_until(cx, |_| session_dir.join("alpha.toml").exists());
+        // Sessions name local paths, so the directory created for them must
+        // be owner-only, regardless of the process umask.
+        let mode =
+            fs_err::metadata(&session_dir).unwrap().permissions().mode()
+                & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    /// The auto-saved history directory, a sibling of the sessions
+    /// directory, must be created owner-only as well.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn record_history_creates_a_private_history_dir(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _rt = init_tokio_handle();
+        cx.executor().allow_parking();
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions");
+        let history_dir = dir.path().join("history");
+        let store = cx.new(|_| SavedSessionStore::new(session_dir));
+
+        store.update(cx, |s, cx| {
+            s.record_history(config_named("alpha"), cx);
+        });
+
+        let snapshot_written = || {
+            fs_err::read_dir(&history_dir).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.path().extension().and_then(|e| e.to_str())
+                        == Some(HISTORY_FILE_EXT)
+                })
+            })
+        };
+        drive_until(cx, |_| snapshot_written());
+        // History snapshots hold the same local paths as saved sessions, so
+        // their directory must be owner-only, regardless of the process
+        // umask.
+        let mode =
+            fs_err::metadata(&history_dir).unwrap().permissions().mode()
+                & 0o777;
+        assert_eq!(mode, 0o700);
+    }
 }

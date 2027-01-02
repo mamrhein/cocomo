@@ -342,6 +342,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn save_workspace_to_creates_private_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("state").join("nested");
+        let path = parent.join("workspace.json");
+
+        save_workspace_to(&workspace_named("alpha"), &path).unwrap();
+
+        // The directory holds a workspace that names local paths, so it must
+        // not be readable by anyone else, regardless of the process umask.
+        let mode =
+            fs_err::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn save_workspace_to_failure_leaves_previous_content() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

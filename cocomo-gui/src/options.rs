@@ -1290,4 +1290,43 @@ mod tests {
         assert_eq!(back.theme, ThemePreference::System);
         assert_eq!(back.last_tab_action, LastTabAction::ShowHome);
     }
+
+    /// The config directory created for the options file must be owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn save_options_creates_private_config_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().display().to_string();
+        // The options file lives in the platform config directory, so the
+        // test redirects every environment variable that could name it.
+        temp_env::with_vars(
+            [
+                ("HOME", Some(base.as_str())),
+                ("XDG_CONFIG_HOME", Some(base.as_str())),
+                ("APPDATA", Some(base.as_str())),
+            ],
+            || {
+                let path = options_path().unwrap();
+                let config_dir = path.parent().unwrap().to_path_buf();
+                assert!(
+                    !config_dir.exists(),
+                    "the config directory must be created by the save"
+                );
+
+                save_options(&AppOptions::default()).unwrap();
+
+                // The directory holds the workspace and the options, which
+                // name local paths, so it must be owner-only, regardless of
+                // the process umask.
+                let mode = fs_err::metadata(&config_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700);
+            },
+        );
+    }
 }

@@ -211,6 +211,23 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_sessions_to_creates_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let autosave = dir.path().join("autosave");
+
+        snapshot_sessions_to(&autosave, &[config_named("alpha")]).unwrap();
+
+        // Snapshots carry local paths, so the directory created for them must
+        // be owner-only, regardless of the process umask.
+        let mode =
+            fs_err::metadata(&autosave).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
     #[test]
     fn mark_running_reports_the_previous_run_as_crashed() {
         let dir = tempfile::tempdir().unwrap();
@@ -224,5 +241,23 @@ mod tests {
         // After a clean quit removes the marker, the next launch is clean.
         fs_err::remove_file(&marker).unwrap();
         assert!(!mark_running_in(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mark_running_in_creates_private_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+
+        assert!(!mark_running_in(&config));
+        assert!(config.join(".running").exists());
+
+        // The config directory holds the workspace and the options, so it
+        // must be owner-only, regardless of the process umask.
+        let mode =
+            fs_err::metadata(&config).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }
