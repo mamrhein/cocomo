@@ -19,7 +19,6 @@
 //! TTL to bound memory usage.
 
 use std::{
-    collections::HashMap,
     hash::{Hash, Hasher as StdHasher},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -27,6 +26,7 @@ use std::{
 
 use blake3::Hash as Blake3Hash;
 use chrono::{DateTime, Utc};
+use indexmap::IndexMap;
 use parking_lot::Mutex;
 
 use crate::{
@@ -178,9 +178,10 @@ pub struct ContentCache {
 }
 
 struct ContentCacheInner {
-    entries: HashMap<CacheKey, CacheEntry>,
-    /// Access order for LRU eviction. Most recent at the end.
-    access_order: Vec<CacheKey>,
+    /// Entries ordered by last access time, least recently used first. The
+    /// insertion order is monotonic in `last_access`, so expired entries
+    /// always form a prefix.
+    entries: IndexMap<CacheKey, CacheEntry>,
 }
 
 impl ContentCache {
@@ -188,8 +189,7 @@ impl ContentCache {
     pub fn new(config: ContentCacheConfig) -> Self {
         Self {
             inner: Mutex::new(ContentCacheInner {
-                entries: HashMap::new(),
-                access_order: Vec::new(),
+                entries: IndexMap::new(),
             }),
             config,
         }
@@ -213,27 +213,17 @@ impl ContentCache {
         let ttl = Duration::from_secs(self.config.ttl_secs);
 
         let mut inner = self.inner.lock();
-
-        // Check existence and expiry first, cloning the data we need.
-        let (expired, content_id) = {
-            let entry = inner.entries.get(&key)?;
-            let expired = now.duration_since(entry.last_access) > ttl;
-            (expired, entry.content_id.clone())
-        };
-
-        if expired {
-            // Entry expired — evict it.
-            inner.entries.remove(&key);
-            inner.access_order.retain(|k| k != &key);
+        let idx = inner.entries.get_index_of(&key)?;
+        if now.duration_since(inner.entries[idx].last_access) > ttl {
+            // Entry expired — evict it. Expired entries form a prefix, so
+            // this entry is the oldest remaining one.
+            inner.entries.shift_remove_index(idx);
             return None;
         }
-
-        // Update access time and move to end (most recent).
-        if let Some(entry) = inner.entries.get_mut(&key) {
-            entry.last_access = now;
-        }
-        inner.access_order.retain(|k| k != &key);
-        inner.access_order.push(key);
+        let content_id = inner.entries[idx].content_id.clone();
+        inner.entries[idx].last_access = now;
+        let last = inner.entries.len() - 1;
+        inner.entries.move_index(idx, last);
         Some(content_id)
     }
 
@@ -241,42 +231,47 @@ impl ContentCache {
     pub fn insert(&self, label: &str, path: &Path, content_id: ContentId) {
         let key = Self::cache_key(label, path);
         let now = Instant::now();
+        let ttl = Duration::from_secs(self.config.ttl_secs);
 
         let mut inner = self.inner.lock();
 
-        // Evict expired entries first.
-        let ttl = Duration::from_secs(self.config.ttl_secs);
-        let expired_keys: Vec<CacheKey> = inner
+        // Evict the expired prefix. Because entries are ordered by
+        // `last_access`, expired entries are contiguous at the front.
+        let expired_count = inner
             .entries
-            .iter()
-            .filter(|(_k, v)| now.duration_since(v.last_access) > ttl)
-            .map(|(k, _v)| k.clone())
-            .collect();
-        for ek in &expired_keys {
-            inner.entries.remove(ek);
+            .values()
+            .take_while(|entry| now.duration_since(entry.last_access) > ttl)
+            .count();
+        if expired_count > 0 {
+            inner.entries.drain(..expired_count);
         }
-        inner.access_order.retain(|k| !expired_keys.contains(k));
 
-        // If still full, evict LRU entries.
+        // Update an existing entry in place without evicting anything.
+        if let Some(idx) = inner.entries.get_index_of(&key) {
+            let entry = &mut inner.entries[idx];
+            entry.content_id = content_id;
+            entry.last_access = now;
+            let last = inner.entries.len() - 1;
+            inner.entries.move_index(idx, last);
+            return;
+        }
+
+        if self.config.max_entries == 0 {
+            return;
+        }
+
+        // If still full, evict LRU entries from the front.
         while inner.entries.len() >= self.config.max_entries {
-            if let Some(lru_key) = inner.access_order.first().cloned() {
-                inner.entries.remove(&lru_key);
-                inner.access_order.remove(0);
-            } else {
-                break;
-            }
+            inner.entries.shift_remove_index(0);
         }
 
-        // Insert or update.
         inner.entries.insert(
-            key.clone(),
+            key,
             CacheEntry {
                 content_id,
                 last_access: now,
             },
         );
-        inner.access_order.retain(|k| k != &key);
-        inner.access_order.push(key);
     }
 
     /// Remove a specific entry from the cache. Used to invalidate after
@@ -284,15 +279,12 @@ impl ContentCache {
     pub fn invalidate(&self, label: &str, path: &Path) {
         let key = Self::cache_key(label, path);
         let mut inner = self.inner.lock();
-        inner.entries.remove(&key);
-        inner.access_order.retain(|k| k != &key);
+        let _ = inner.entries.shift_remove(&key);
     }
 
     /// Clear all cached entries.
     pub fn clear(&self) {
-        let mut inner = self.inner.lock();
-        inner.entries.clear();
-        inner.access_order.clear();
+        self.inner.lock().entries.clear();
     }
 
     /// Return the number of entries currently in the cache.
@@ -420,6 +412,143 @@ mod tests {
         assert!(cache.get("l", Path::new("/a")).is_none());
         assert!(cache.get("l", Path::new("/b")).is_some());
         assert!(cache.get("l", Path::new("/c")).is_some());
+    }
+
+    fn cid(tag: &str) -> ContentId {
+        ContentId::new(1, Utc::now(), tag.to_string())
+    }
+
+    #[test]
+    fn cache_lru_get_promotes_entry() {
+        let config = ContentCacheConfig {
+            max_entries: 2,
+            ttl_secs: 300,
+        };
+        let cache = ContentCache::new(config);
+        cache.insert("l", Path::new("/a"), cid("a"));
+        cache.insert("l", Path::new("/b"), cid("b"));
+
+        // Accessing /a moves it to MRU, so /b becomes the eviction candidate.
+        assert!(cache.get("l", Path::new("/a")).is_some());
+        cache.insert("l", Path::new("/c"), cid("c"));
+
+        assert!(cache.get("l", Path::new("/a")).is_some());
+        assert!(cache.get("l", Path::new("/b")).is_none());
+        assert!(cache.get("l", Path::new("/c")).is_some());
+    }
+
+    #[test]
+    fn cache_update_existing_does_not_evict() {
+        let config = ContentCacheConfig {
+            max_entries: 2,
+            ttl_secs: 300,
+        };
+        let cache = ContentCache::new(config);
+        let cid_b = cid("b");
+        cache.insert("l", Path::new("/a"), cid("a"));
+        cache.insert("l", Path::new("/b"), cid_b.clone());
+
+        let updated = ContentId::new(99, Utc::now(), "new".to_string());
+        cache.insert("l", Path::new("/a"), updated.clone());
+        assert_eq!(cache.len(), 2);
+
+        // Updating /a refreshes its access time without evicting /b.
+        assert_eq!(cache.get("l", Path::new("/b")), Some(cid_b));
+        assert_eq!(cache.get("l", Path::new("/a")), Some(updated));
+        cache.insert("l", Path::new("/c"), cid("c"));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("l", Path::new("/a")).is_some());
+        assert!(cache.get("l", Path::new("/b")).is_none());
+        assert!(cache.get("l", Path::new("/c")).is_some());
+    }
+
+    #[test]
+    fn cache_ttl_expiry_on_get() {
+        let config = ContentCacheConfig {
+            max_entries: 10,
+            ttl_secs: 0,
+        };
+        let cache = ContentCache::new(config);
+        cache.insert("l", Path::new("/a"), cid("a"));
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(cache.get("l", Path::new("/a")).is_none());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn cache_ttl_expired_prefix_drained_on_insert() {
+        let config = ContentCacheConfig {
+            max_entries: 10,
+            ttl_secs: 0,
+        };
+        let cache = ContentCache::new(config);
+        cache.insert("l", Path::new("/a"), cid("a"));
+        std::thread::sleep(Duration::from_millis(1));
+        cache.insert("l", Path::new("/b"), cid("b"));
+        // The expired /a was drained by the insert; only /b remains.
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn cache_max_entries_zero_stays_empty() {
+        let config = ContentCacheConfig {
+            max_entries: 0,
+            ttl_secs: 300,
+        };
+        let cache = ContentCache::new(config);
+        cache.insert("l", Path::new("/a"), cid("a"));
+        assert!(cache.is_empty());
+        assert!(cache.get("l", Path::new("/a")).is_none());
+    }
+
+    #[test]
+    fn cache_invalidate_preserves_order() {
+        let config = ContentCacheConfig {
+            max_entries: 3,
+            ttl_secs: 300,
+        };
+        let cache = ContentCache::new(config);
+        cache.insert("l", Path::new("/a"), cid("a"));
+        cache.insert("l", Path::new("/b"), cid("b"));
+        cache.insert("l", Path::new("/c"), cid("c"));
+        cache.invalidate("l", Path::new("/b"));
+        assert_eq!(cache.len(), 2);
+
+        // The remaining order is [/a, /c]; filling up keeps all three, and
+        // inserting /e then evicts the oldest entry /a.
+        cache.insert("l", Path::new("/d"), cid("d"));
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get("l", Path::new("/a")).is_some());
+        assert!(cache.get("l", Path::new("/c")).is_some());
+        assert!(cache.get("l", Path::new("/d")).is_some());
+        cache.insert("l", Path::new("/e"), cid("e"));
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get("l", Path::new("/a")).is_none());
+        assert!(cache.get("l", Path::new("/b")).is_none());
+        assert!(cache.get("l", Path::new("/c")).is_some());
+        assert!(cache.get("l", Path::new("/d")).is_some());
+        assert!(cache.get("l", Path::new("/e")).is_some());
+    }
+
+    #[test]
+    fn cache_clear_resets_ordering() {
+        let config = ContentCacheConfig {
+            max_entries: 2,
+            ttl_secs: 300,
+        };
+        let cache = ContentCache::new(config);
+        cache.insert("l", Path::new("/a"), cid("a"));
+        cache.insert("l", Path::new("/b"), cid("b"));
+        cache.clear();
+        assert!(cache.is_empty());
+
+        // After clear the cache starts fresh; two inserts fit without
+        // eviction.
+        cache.insert("l", Path::new("/x"), cid("x"));
+        cache.insert("l", Path::new("/y"), cid("y"));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("l", Path::new("/x")).is_some());
+        assert!(cache.get("l", Path::new("/y")).is_some());
     }
 
     #[test]

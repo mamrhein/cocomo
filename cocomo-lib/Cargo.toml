@@ -34,6 +34,7 @@ globset.workspace = true
 hex = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
+indexmap = "2"
 jiff = "1"
 parking_lot = "0.13"
 regex.workspace = true
