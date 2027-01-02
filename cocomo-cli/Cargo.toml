@@ -23,6 +23,9 @@ tokio.workspace = true
 
 [dev-dependencies]
 assert_cmd = "2"
+# Enable the `test-support` feature of `cocomo-lib` for the integration tests
+# that use `MockFs`.
+cocomo-lib = { workspace = true, features = ["test-support"] }
 predicates = "3"
 tempfile.workspace = true
 # Test helper only: the CLI tests build small archives to exercise the

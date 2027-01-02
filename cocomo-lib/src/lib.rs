@@ -43,8 +43,11 @@
 //! - [`compare`] — Directory comparison engine that merges two scanned trees.
 //! - [`filter`] — Name, display, and content filters for comparison results.
 //! - [`text`] — Line-based text comparison engine.
-//! - [`mockfs`] — [`MockFs`], an in-memory node-based filesystem double for
-//!   tests.
+#![cfg_attr(
+    any(test, feature = "test-support"),
+    doc = "- [`mockfs`] — [`MockFs`], an in-memory node-based filesystem \
+           double\n  for tests."
+)]
 //! - [`mutation`] — Endpoint-level mutation helpers (touch, rename, exchange,
 //!   folder creation) shared by the frontends.
 //! - [`patch`] — Unified diff generation and patch application.
@@ -83,6 +86,7 @@ pub mod identity;
 pub mod local;
 pub mod merge;
 pub mod meta;
+#[cfg(any(test, feature = "test-support"))]
 pub mod mockfs;
 pub mod mutation;
 pub mod node;
@@ -138,6 +142,7 @@ pub use identity::{DirId, FileId, FileSystemId, NodeId};
 pub use local::LocalFs;
 pub use merge::{MergeKind, MergeResult, MergeSection, merge_texts};
 pub use meta::Metadata;
+#[cfg(any(test, feature = "test-support"))]
 pub use mockfs::{MockFile, MockFs, MockWritableFile};
 pub use mutation::{
     create_folder, create_folder_named, exchange, rename, touch,
